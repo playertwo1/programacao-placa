@@ -3,6 +3,7 @@
 #include "wifi_ui.h"
 #include <stdio.h>
 #include <string.h>
+#include "fonts.h"
 #include "lvgl.h"
 #include "net.h"
 
@@ -24,7 +25,7 @@ static void close_panel(void)
 static lv_obj_t *text(lv_obj_t *parent, const char *t, lv_color_t color)
 {
     lv_obj_t *l = lv_label_create(parent);
-    lv_obj_set_style_text_font(l, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_font(l, &font_inter_20, 0);
     lv_obj_set_style_text_color(l, color, 0);
     lv_label_set_text(l, t);
     return l;
@@ -68,13 +69,14 @@ static void build_password_view(void)
     char title[64];
     snprintf(title, sizeof(title), "Senha de %s", s_chosen);
     lv_obj_t *t = text(s_panel, title, lv_color_hex(0xF3EEE6));
+    lv_obj_set_style_text_font(t, &font_inter_24, 0);
     lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 24);
 
     lv_obj_t *ta = lv_textarea_create(s_panel);
     lv_textarea_set_one_line(ta, true);
     lv_textarea_set_max_length(ta, 64);
     lv_obj_set_width(ta, 420);
-    lv_obj_set_style_text_font(ta, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_font(ta, &font_inter_20, 0);
     lv_obj_align(ta, LV_ALIGN_TOP_MID, 0, 70);
     lv_obj_add_state(ta, LV_STATE_FOCUSED);
 
@@ -117,10 +119,10 @@ static void on_poll(lv_timer_t *t)
     lv_label_set_text(s_status, "Toque na sua rede:");
     for (int i = 0; i < n; i++) {
         char line[128];
-        const char *bars = s_aps[i].rssi > -60 ? "forte" : s_aps[i].rssi > -75 ? "medio" : "fraco";
-        snprintf(line, sizeof(line), "%.32s%s  (%.6s)", s_aps[i].ssid, s_aps[i].known ? " *" : "", bars);
+        const char *bars = s_aps[i].rssi > -60 ? "forte" : s_aps[i].rssi > -75 ? "médio" : "fraco";
+        snprintf(line, sizeof(line), "%.32s%s  (%.7s)", s_aps[i].ssid, s_aps[i].known ? " *" : "", bars);
         lv_obj_t *b = lv_list_add_button(s_list, s_aps[i].secure ? LV_SYMBOL_WIFI : LV_SYMBOL_WIFI " ", line);
-        lv_obj_set_style_text_font(b, &lv_font_montserrat_20, 0);
+        lv_obj_set_style_text_font(b, &font_inter_20, 0);
         lv_obj_set_style_bg_color(b, lv_color_black(), 0);
         lv_obj_set_style_text_color(b, lv_color_hex(0xF3EEE6), 0);
         lv_obj_set_style_min_height(b, 56, 0);  // alvo de toque confortável
@@ -137,6 +139,7 @@ static void build_list_view(void)
     if (s_poll) lv_timer_delete(s_poll);
 
     lv_obj_t *t = text(s_panel, "Redes Wi-Fi", lv_color_hex(0xF3EEE6));
+    lv_obj_set_style_text_font(t, &font_inter_24, 0);
     lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 20);
     s_status = text(s_panel, "Procurando redes...", lv_color_hex(0xAAA6A0));
     lv_obj_align(s_status, LV_ALIGN_TOP_MID, 0, 56);

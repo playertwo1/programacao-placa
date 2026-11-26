@@ -16,6 +16,8 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
+#include "fonts.h"
+#include "mochi_ui.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
 #include "freertos/task.h"
@@ -254,6 +256,23 @@ static void handle_line(const char *line)
     } else if (strncmp(line, "ask ", 4) == 0) {
         if (ai_ask_text(line + 4)) usj_printf("OK ask\n");
         else usj_printf("ERR busy_or_off\n");
+    } else if (strcmp(line, "mochi off") == 0) {
+        bsp_display_lock(-1);
+        mochi_showcase_close();
+        bsp_display_unlock();
+        usj_printf("OK mochi off\n");
+    } else if (sscanf(line, "mochi %d %d", &x1, &y1) >= 1) {
+        int n = sscanf(line, "mochi %d %d", &x1, &y1);
+        if (n < 2) y1 = 1;
+        x1 = clamp_int(x1, 0, mochi_character_count() - 1);
+        y1 = clamp_int(y1, 0, 3);
+        bsp_display_lock(-1);
+        if (!mochi_showcase_is_open()) {
+            mochi_showcase_open(&font_inter_24, &font_inter_20);
+        }
+        mochi_showcase_set(x1, (mochi_face_state_t)y1);
+        bsp_display_unlock();
+        usj_printf("OK mochi %d %d %s\n", x1, y1, mochi_character_name(x1));
     } else if (sscanf(line, "tap %d %d %d", &x1, &y1, &ms) >= 2) {
         int n = sscanf(line, "tap %d %d %d", &x1, &y1, &ms);
         if (n < 3) ms = 80;
@@ -336,7 +355,7 @@ void harness_start(lv_display_t *disp)
     lv_indev_set_read_cb(s_indev, indev_read_cb);
     bsp_display_unlock();
 
-    BaseType_t ok = xTaskCreateWithCaps(harness_task, "harness", 6144, NULL, 2, NULL,
+    BaseType_t ok = xTaskCreateWithCaps(harness_task, "harness", 16384, NULL, 2, NULL,
                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (ok != pdPASS) {
         ESP_LOGE(TAG, "sem PSRAM para tarefa do harness");

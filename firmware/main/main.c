@@ -14,7 +14,9 @@
 #include "nvs_flash.h"
 #include "audio.h"
 #include "battery.h"
+#include "fonts.h"
 #include "harness.h"
+#include "mochi_ui.h"
 #include "net.h"
 #include "wifi_ui.h"
 
@@ -24,6 +26,7 @@ static lv_obj_t *s_clock, *s_date, *s_wifi, *s_batt, *s_meter, *s_rec_label;
 static bool s_has_pmu, s_has_audio, s_has_ai;
 
 static void on_wifi(lv_event_t *e) { wifi_ui_open(); }
+static void on_mochi(lv_event_t *e) { (void)e; mochi_showcase_open(&font_inter_24, &font_inter_20); }
 
 static void on_recorded(const int16_t *pcm, int samples, int rate) { ai_ask(pcm, samples, rate); }
 
@@ -34,39 +37,11 @@ static void on_ask(lv_event_t *e)
     else audio_record_and_play();
 }
 
-// A fonte Montserrat embutida no LVGL não tem acentos (V1 troca a fonte):
-// por enquanto troca as letras acentuadas do português pela letra sem acento.
-static void strip_accents(char *s)
-{
-    // Segundo byte UTF-8 depois de 0xC3 -> letra sem acento (minúsculas e maiúsculas).
-    static const char from[] = "\xa0\xa1\xa2\xa3\xa4" "\xa7" "\xa8\xa9\xaa\xab" "\xac\xad\xae\xaf" "\xb1"
-                               "\xb2\xb3\xb4\xb5\xb6" "\xb9\xba\xbb\xbc"
-                               "\x80\x81\x82\x83\x84" "\x87" "\x88\x89\x8a\x8b" "\x8c\x8d\x8e\x8f" "\x91"
-                               "\x92\x93\x94\x95\x96" "\x99\x9a\x9b\x9c";
-    static const char to[] = "aaaaa" "c" "eeee" "iiii" "n" "ooooo" "uuuu"
-                             "AAAAA" "C" "EEEE" "IIII" "N" "OOOOO" "UUUU";
-    _Static_assert(sizeof(from) == sizeof(to), "tabelas de acento desalinhadas");
-    char *w = s;
-    for (const char *r = s; *r; r++) {
-        if ((unsigned char)r[0] == 0xC3 && r[1]) {
-            const char *p = strchr(from, r[1]);
-            *w++ = p ? to[p - from] : '?';
-            r++;
-        } else if ((unsigned char)r[0] >= 0x80) {
-            // outro caractere fora do ASCII: pula os bytes de continuação
-            if (((unsigned char)r[0] & 0xC0) == 0xC0) *w++ = ' ';
-        } else {
-            *w++ = *r;
-        }
-    }
-    *w = '\0';
-}
-
 static void refresh_audio(lv_timer_t *t)
 {
     static ai_state_t last = AI_OFF;
     if (!s_has_audio) {
-        lv_label_set_text(s_rec_label, LV_SYMBOL_WARNING " audio indisponivel");
+        lv_label_set_text(s_rec_label, LV_SYMBOL_WARNING " áudio indisponível");
         return;
     }
     lv_bar_set_value(s_meter, audio_level(), LV_ANIM_OFF);
@@ -90,7 +65,6 @@ static void refresh_audio(lv_timer_t *t)
         ai_texts(heard, sizeof(heard), answer, sizeof(answer));
         snprintf(text, sizeof(text), "\"%s\"\n%s", heard,
                  answer[0] ? answer : (st == AI_THINKING ? "Pensando..." : ""));
-        strip_accents(text);
         lv_label_set_text(s_rec_label, text);
         break;
     default:
@@ -105,8 +79,7 @@ static void refresh(lv_timer_t *t)
     struct tm tm;
     localtime_r(&now, &tm);
     if (net_time_synced()) {
-        // A fonte Montserrat embutida no LVGL não tem acentos: textos da tela sem acento.
-        static const char *dias[] = {"dom", "seg", "ter", "qua", "qui", "sex", "sab"};
+        static const char *dias[] = {"dom", "seg", "ter", "qua", "qui", "sex", "sáb"};
         lv_label_set_text_fmt(s_clock, "%02d:%02d", tm.tm_hour, tm.tm_min);
         lv_label_set_text_fmt(s_date, "%s, %02d/%02d/%04d", dias[tm.tm_wday], tm.tm_mday,
                               tm.tm_mon + 1, tm.tm_year + 1900);
@@ -164,21 +137,19 @@ static void build_ui(void)
     // Tela quadrada 480x480: tudo centralizado em coluna.
     lv_obj_t *col = lv_obj_create(scr);
     lv_obj_remove_style_all(col);
-    lv_obj_set_size(col, 360, 400);
+    lv_obj_set_size(col, 440, 440);
     lv_obj_center(col);
     lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(col, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_row(col, 14, 0);
+    lv_obj_set_style_pad_row(col, 12, 0);
 
     lv_color_t dim = lv_color_hex(0x9AA0A6);
-    s_batt = label(col, &lv_font_montserrat_20, dim);
-    s_clock = label(col, &lv_font_montserrat_48, lv_color_white());
-    lv_obj_set_style_transform_scale(s_clock, 384, 0);  // 1,5x
-    lv_obj_set_style_transform_pivot_x(s_clock, LV_PCT(50), 0);
-    lv_obj_set_style_transform_pivot_y(s_clock, LV_PCT(50), 0);
-    lv_obj_set_style_pad_ver(s_clock, 14, 0);
-    s_date = label(col, &lv_font_montserrat_20, dim);
-    s_wifi = label(col, &lv_font_montserrat_20, dim);
+    s_batt = label(col, &font_inter_20, dim);
+    s_clock = label(col, &font_inter_80, lv_color_hex(0xF3EEE6));
+    lv_obj_add_flag(s_clock, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_clock, on_mochi, LV_EVENT_CLICKED, NULL);
+    s_date = label(col, &font_inter_20, dim);
+    s_wifi = label(col, &font_inter_20, dim);
 
     // Medidor de volume do microfone
     s_meter = lv_bar_create(col);
@@ -186,15 +157,15 @@ static void build_ui(void)
     lv_bar_set_range(s_meter, 0, 100);
     lv_obj_set_style_bg_color(s_meter, lv_color_hex(0x2A2A2A), LV_PART_MAIN);
     lv_obj_set_style_bg_color(s_meter, lv_color_hex(0x43A047), LV_PART_INDICATOR);
-    s_rec_label = label(col, &lv_font_montserrat_20, dim);
-    lv_obj_set_width(s_rec_label, 330);
+    s_rec_label = label(col, &font_inter_24, lv_color_hex(0xF3EEE6));
+    lv_obj_set_width(s_rec_label, 420);
     lv_label_set_long_mode(s_rec_label, LV_LABEL_LONG_MODE_WRAP);
     lv_obj_set_style_text_align(s_rec_label, LV_TEXT_ALIGN_CENTER, 0);
 
     // Dois botões lado a lado
     lv_obj_t *row = lv_obj_create(col);
     lv_obj_remove_style_all(row);
-    lv_obj_set_size(row, 340, 60);
+    lv_obj_set_size(row, 360, 60);
     lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     static const struct { const char *text; uint32_t color; lv_event_cb_t cb; } btns[] = {
@@ -203,11 +174,11 @@ static void build_ui(void)
     };
     for (int i = 0; i < 2; i++) {
         lv_obj_t *btn = lv_button_create(row);
-        lv_obj_set_size(btn, 160, 56);
+        lv_obj_set_size(btn, 170, 56);
         lv_obj_set_style_radius(btn, 28, 0);
         lv_obj_set_style_bg_color(btn, lv_color_hex(btns[i].color), 0);
         lv_obj_add_event_cb(btn, btns[i].cb, LV_EVENT_CLICKED, NULL);
-        lv_obj_t *l = label(btn, &lv_font_montserrat_20, lv_color_white());
+        lv_obj_t *l = label(btn, &font_inter_20, lv_color_black());
         lv_label_set_text(l, btns[i].text);
         lv_obj_center(l);
     }

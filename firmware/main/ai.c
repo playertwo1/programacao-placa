@@ -306,7 +306,7 @@ static char *build_request(const char *heard)
     }
     char instr[512];
     snprintf(instr, sizeof(instr),
-             "Você é o assistente de voz de uma pequena tela redonda na mesa do usuário. "
+             "Você é o assistente de voz de uma pequena tela quadrada na mesa do usuário. "
              "Responda em português do Brasil, de forma simpática e direta, em 1 a 3 frases curtas, "
              "sem markdown, listas ou emojis.%s",
              when);
@@ -405,8 +405,8 @@ static int respond(const char *heard, int64_t *t_first)
 static const char *http_error_text(int status)
 {
     switch (status) {
-    case -1: return "Sem conexao com o ChatGPT.";
-    case 401: case 403: return "Login do ChatGPT recusado. Refaca o login no PC.";
+    case -1: return "Sem conexão com o ChatGPT.";
+    case 401: case 403: return "Login do ChatGPT recusado. Refaça o login no PC.";
     case 429: return "Limite da assinatura atingido. Tente mais tarde.";
     default: return NULL;
     }
@@ -427,7 +427,7 @@ static void ai_task(void *arg)
             set_state(AI_TRANSCRIBING);
 
             if (!token_ensure()) {
-                fail("Nao consegui renovar o login do ChatGPT. Refaca o login no PC.");
+                fail("Não consegui renovar o login do ChatGPT. Refaça o login no PC.");
                 continue;
             }
             st = transcribe();
@@ -442,13 +442,13 @@ static void ai_task(void *arg)
                 continue;
             }
         } else if (!token_ensure()) {
-            fail("Nao consegui renovar o login do ChatGPT. Refaca o login no PC.");
+            fail("Não consegui renovar o login do ChatGPT. Refaça o login no PC.");
             continue;
         }
         char heard[HEARD_MAX], unused[4];
         ai_texts(heard, sizeof(heard), unused, sizeof(unused));
         if (!heard[0]) {
-            fail("Nao ouvi nada. Toque e fale de novo.");
+            fail("Não ouvi nada. Toque e fale de novo.");
             continue;
         }
 

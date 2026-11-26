@@ -12,7 +12,7 @@ Este arquivo é só um índice. Para trabalhar numa fase, leia apenas o document
 |---|---|---|---|---|
 | V0 | A placa transcreve e recebe resposta em texto pela assinatura | CP0 | Concluída 26/11 | [V0 — Conexão com a IA](assistente-de-voz/V0-CONEXAO.md) |
 | V1 | Relay na Cloudflare testado; token do ChatGPT sai da placa se passar | CP1 | Concluída 26/11 (bloqueado: token fica na placa) | [V1 — Relay](assistente-de-voz/V1-RELAY.md) |
-| V2 | Telas quadradas no design Segunda Mente, com o personagem como rosto | CP2 | Em andamento (V2.1 e V2.2 feitas) | [V2 — Telas e personagem](assistente-de-voz/V2-TELAS.md) |
+| V2 | Telas quadradas no design Segunda Mente, com o personagem como rosto | CP2 | Em andamento (V2.1–V2.3 feitas; V2.4 na placa) | [V2 — Telas e personagem](assistente-de-voz/V2-TELAS.md) |
 | V3 | Conversa segurando para falar, com progresso na tela | CP3 | Não iniciada | [V3 — Conversa](assistente-de-voz/V3-CONVERSA.md) |
 | V4 | Anotar, listar e concluir tarefas por voz | CP4 | Não iniciada | [V4 — Tarefas](assistente-de-voz/V4-TAREFAS.md) |
 | V5 | Persona e memória que sobrevive ao reinício | CP5 | Não iniciada | [V5 — Persona e memória](assistente-de-voz/V5-PERSONA-MEMORIA.md) |
