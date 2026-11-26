@@ -48,7 +48,7 @@ Firmware base feito com ESP-IDF v6.1.1, LVGL 9 e o pacote oficial da Waveshare p
 - bateria: porcentagem, tensão e se está carregando (lido direto do AXP2101);
 - um botão "Toque aqui" que conta os toques, para testar o touch.
 
-Testado na placa em 26/11/2026: tela, toque e leitura da bateria funcionando. Com uma rede inexistente o Wi-Fi tenta reconectar sem travar. A conexão a uma rede de verdade ainda não foi testada.
+Testado na placa em 26/11/2026: tela, toque, leitura da bateria, conexão Wi-Fi (rede 2,4 GHz) e hora pela internet funcionando. Com uma rede inexistente o Wi-Fi tenta reconectar sem travar.
 
 ### Compilar e gravar
 
