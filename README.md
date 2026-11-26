@@ -46,9 +46,13 @@ Firmware base feito com ESP-IDF v6.1.1, LVGL 9 e o pacote oficial da Waveshare p
 - relógio e data (horário de Brasília, acertado pela internet);
 - estado do Wi-Fi e o IP;
 - bateria: porcentagem, tensão e se está carregando (lido direto do AXP2101);
-- um botão "Toque aqui" que conta os toques, para testar o touch.
+- medidor de volume do microfone (barra);
+- botão **Bipe**: toca um tom de 880 Hz no alto-falante;
+- botão **Gravar**: grava 3 s do microfone e toca de volta.
 
-Testado na placa em 26/11/2026: tela, toque, leitura da bateria, conexão Wi-Fi (rede 2,4 GHz) e hora pela internet funcionando. Com uma rede inexistente o Wi-Fi tenta reconectar sem travar.
+Áudio: 22050 Hz, mono, 16 bits (padrão do pacote da placa), ES8311 na saída e ES7210 na entrada, código em `firmware/main/audio.c`.
+
+Testado na placa em 26/11/2026: tela, toque, leitura da bateria, conexão Wi-Fi (rede 2,4 GHz), hora pela internet, bipe, medidor e gravação com reprodução funcionando. Com uma rede inexistente o Wi-Fi tenta reconectar sem travar.
 
 ### Compilar e gravar
 

@@ -7,22 +7,41 @@
 #include "freertos/FreeRTOS.h"
 #include "lvgl.h"
 #include "nvs_flash.h"
+#include "audio.h"
 #include "battery.h"
 #include "net.h"
 
 static const char *TAG = "main";
 
-static lv_obj_t *s_clock, *s_date, *s_wifi, *s_batt, *s_taps_label;
-static int s_taps;
-static bool s_has_pmu;
+static lv_obj_t *s_clock, *s_date, *s_wifi, *s_batt, *s_meter, *s_rec_label;
+static bool s_has_pmu, s_has_audio;
 
-static void on_tap(lv_event_t *e)
+static void on_beep(lv_event_t *e) { audio_beep(); }
+static void on_record(lv_event_t *e) { audio_record_and_play(); }
+
+static void refresh_audio(void)
 {
-    lv_label_set_text_fmt(s_taps_label, "Toques: %d", ++s_taps);
+    if (!s_has_audio) {
+        lv_label_set_text(s_rec_label, LV_SYMBOL_WARNING " audio indisponivel");
+        return;
+    }
+    lv_bar_set_value(s_meter, audio_level(), LV_ANIM_OFF);
+    switch (audio_state()) {
+    case AUDIO_RECORDING:
+        lv_label_set_text_fmt(s_rec_label, LV_SYMBOL_AUDIO " Gravando... %d.%d s",
+                              audio_record_ms() / 1000, (audio_record_ms() % 1000) / 100);
+        break;
+    case AUDIO_PLAYING:
+        lv_label_set_text(s_rec_label, LV_SYMBOL_PLAY " Tocando...");
+        break;
+    default:
+        lv_label_set_text(s_rec_label, LV_SYMBOL_AUDIO " Fale perto da placa");
+    }
 }
 
 static void refresh(lv_timer_t *t)
 {
+    refresh_audio();
     time_t now = time(NULL);
     struct tm tm;
     localtime_r(&now, &tm);
@@ -97,14 +116,34 @@ static void build_ui(void)
     s_date = label(col, &lv_font_montserrat_20, dim);
     s_wifi = label(col, &lv_font_montserrat_20, dim);
 
-    lv_obj_t *btn = lv_button_create(col);
-    lv_obj_set_size(btn, 220, 64);
-    lv_obj_set_style_radius(btn, 32, 0);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(0x1E88E5), 0);
-    lv_obj_add_event_cb(btn, on_tap, LV_EVENT_CLICKED, NULL);
-    s_taps_label = label(btn, &lv_font_montserrat_20, lv_color_white());
-    lv_label_set_text(s_taps_label, "Toque aqui");
-    lv_obj_center(s_taps_label);
+    // Medidor de volume do microfone
+    s_meter = lv_bar_create(col);
+    lv_obj_set_size(s_meter, 300, 14);
+    lv_bar_set_range(s_meter, 0, 100);
+    lv_obj_set_style_bg_color(s_meter, lv_color_hex(0x2A2A2A), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_meter, lv_color_hex(0x43A047), LV_PART_INDICATOR);
+    s_rec_label = label(col, &lv_font_montserrat_20, dim);
+
+    // Dois botões lado a lado
+    lv_obj_t *row = lv_obj_create(col);
+    lv_obj_remove_style_all(row);
+    lv_obj_set_size(row, 340, 60);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    static const struct { const char *text; uint32_t color; lv_event_cb_t cb; } btns[] = {
+        {LV_SYMBOL_VOLUME_MAX " Bipe", 0x1E88E5, on_beep},
+        {LV_SYMBOL_AUDIO " Gravar", 0xE53935, on_record},
+    };
+    for (int i = 0; i < 2; i++) {
+        lv_obj_t *btn = lv_button_create(row);
+        lv_obj_set_size(btn, 160, 56);
+        lv_obj_set_style_radius(btn, 28, 0);
+        lv_obj_set_style_bg_color(btn, lv_color_hex(btns[i].color), 0);
+        lv_obj_add_event_cb(btn, btns[i].cb, LV_EVENT_CLICKED, NULL);
+        lv_obj_t *l = label(btn, &lv_font_montserrat_20, lv_color_white());
+        lv_label_set_text(l, btns[i].text);
+        lv_obj_center(l);
+    }
 
     refresh(NULL);
     lv_timer_create(refresh, 1000, NULL);
@@ -131,6 +170,8 @@ void app_main(void)
         s_has_pmu = false;
         ESP_LOGE(TAG, "AXP2101 não respondeu");
     }
+
+    s_has_audio = audio_start();
 
     net_start();
 
