@@ -331,6 +331,13 @@ def build_parser() -> argparse.ArgumentParser:
     mochi_p.add_argument("target", type=str, help="'off' or character index (0..3)")
     mochi_p.add_argument("state", type=int, nargs="?", default=1, help="State index (0..3, default: 1)")
 
+    ui_p = subparsers.add_parser("ui", help="Send !ui <mode> to force or reset UI mode")
+    ui_p.add_argument(
+        "mode",
+        choices=("idle", "listening", "thinking", "speaking", "tasks", "err_wifi", "err_ai", "err_limit", "auto"),
+        help="Target UI mode",
+    )
+
     return parser
 
 
@@ -393,6 +400,9 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "mochi":
             send_command(ser, mochi_cmd)
             print(expect_ok(ser, "OK mochi", args.timeout))
+        elif args.command == "ui":
+            send_command(ser, f"!ui {args.mode}")
+            print(expect_ok(ser, "OK ui", args.timeout))
         else:
             parser.error(f"Unknown command: {args.command}")
     except (RuntimeError, ValueError, serial.SerialException) as exc:

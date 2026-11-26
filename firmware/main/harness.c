@@ -18,6 +18,8 @@
 #include "esp_vfs_fat.h"
 #include "fonts.h"
 #include "mochi_ui.h"
+#include "tasks_ui.h"
+#include "ui_state.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
 #include "freertos/task.h"
@@ -273,6 +275,41 @@ static void handle_line(const char *line)
         mochi_showcase_set(x1, (mochi_face_state_t)y1);
         bsp_display_unlock();
         usj_printf("OK mochi %d %d %s\n", x1, y1, mochi_character_name(x1));
+    } else if (strncmp(line, "ui ", 3) == 0) {
+        const char *m = line + 3;
+        if (strcmp(m, "tasks") == 0) {
+            bsp_display_lock(-1);
+            mochi_showcase_close();
+            tasks_ui_open();
+            bsp_display_unlock();
+            usj_printf("OK ui tasks\n");
+            return;
+        }
+        static const struct {
+            const char *name;
+            ui_preview_mode_t mode;
+        } modes[] = {
+            {"auto", UI_PREVIEW_NONE},
+            {"idle", UI_PREVIEW_IDLE},
+            {"listening", UI_PREVIEW_LISTENING},
+            {"thinking", UI_PREVIEW_THINKING},
+            {"speaking", UI_PREVIEW_SPEAKING},
+            {"err_wifi", UI_PREVIEW_ERR_WIFI},
+            {"err_ai", UI_PREVIEW_ERR_AI},
+            {"err_limit", UI_PREVIEW_ERR_LIMIT},
+        };
+        for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+            if (strcmp(m, modes[i].name) == 0) {
+                bsp_display_lock(-1);
+                mochi_showcase_close();
+                tasks_ui_close();
+                ui_set_preview(modes[i].mode);
+                bsp_display_unlock();
+                usj_printf("OK ui %s\n", modes[i].name);
+                return;
+            }
+        }
+        usj_printf("ERR bad_ui_mode\n");
     } else if (sscanf(line, "tap %d %d %d", &x1, &y1, &ms) >= 2) {
         int n = sscanf(line, "tap %d %d %d", &x1, &y1, &ms);
         if (n < 3) ms = 80;
