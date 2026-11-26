@@ -22,6 +22,9 @@ bool ai_start(void);
 // Devolve false se já estiver ocupado ou desligado.
 bool ai_ask(const int16_t *pcm, int samples, int sample_rate);
 
+// Envia uma pergunta em texto diretamente ao assistente (sem transcrição de áudio).
+bool ai_ask_text(const char *prompt);
+
 ai_state_t ai_state(void);
 
 // Copia o que foi ouvido e a resposta (ou a mensagem de erro) até agora.

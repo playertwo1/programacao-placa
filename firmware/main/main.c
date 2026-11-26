@@ -5,8 +5,10 @@
 #include <time.h>
 #include "ai.h"
 #include "bsp/esp-bsp.h"
+#include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
 #include "lvgl.h"
 #include "nvs_flash.h"
@@ -72,7 +74,7 @@ static void refresh_audio(lv_timer_t *t)
     if (st != last && (st == AI_DONE || st == AI_ERROR)) audio_beep();  // D17: bipe ao responder
     last = st;
 
-    static char heard[512], answer[2048], text[2700];
+    static EXT_RAM_BSS_ATTR char heard[512], answer[2048], text[2700];
     if (audio_state() == AUDIO_RECORDING) {
         lv_label_set_text_fmt(s_rec_label, LV_SYMBOL_AUDIO " Ouvindo... %d.%d s",
                               audio_record_ms() / 1000, (audio_record_ms() % 1000) / 100);
@@ -264,6 +266,18 @@ void app_main(void)
     }
 
     s_has_audio = audio_start();
+
+    esp_err_t sd_err = bsp_sdcard_mount();
+    if (sd_err == ESP_OK) {
+        uint64_t total = 0, free_b = 0;
+        esp_vfs_fat_info(BSP_SD_MOUNT_POINT, &total, &free_b);
+        ESP_LOGI(TAG, "cartão SD montado em %s: %llu MB livres de %llu MB",
+                 BSP_SD_MOUNT_POINT,
+                 (unsigned long long)(free_b / (1024 * 1024)),
+                 (unsigned long long)(total / (1024 * 1024)));
+    } else {
+        ESP_LOGW(TAG, "cartão SD não montado (%s)", esp_err_to_name(sd_err));
+    }
 
     net_start();
     s_has_ai = ai_start();

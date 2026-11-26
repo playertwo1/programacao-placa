@@ -8,12 +8,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "ai.h"
 #include "bsp/esp-bsp.h"
 #include "driver/usb_serial_jtag.h"
 #include "driver/usb_serial_jtag_vfs.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
 #include "freertos/task.h"
@@ -175,7 +177,7 @@ static void cmd_snap(void)
     vTaskDelay(pdMS_TO_TICKS(10));
 
     usj_printf("\n!SNAP %d %d %u %08x\n", SCREEN_W, SCREEN_H, (unsigned)rle_len, (unsigned)fnv);
-    char blk[320];
+    char blk[240];
     size_t blk_len = 0;
     for (size_t off = 0; off < rle_len; off += 57) {
         size_t chunk = rle_len - off;
@@ -223,6 +225,35 @@ static void handle_line(const char *line)
                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     } else if (strcmp(line, "snap") == 0) {
         cmd_snap();
+    } else if (strcmp(line, "sd") == 0) {
+        uint64_t total = 0, free_b = 0;
+        bool mounted = (bsp_sdcard != NULL) &&
+                       (esp_vfs_fat_info(BSP_SD_MOUNT_POINT, &total, &free_b) == ESP_OK);
+        int rw = 0;
+        if (mounted) {
+            const char *p = BSP_SD_MOUNT_POINT "/.harness_tmp";
+            FILE *f = fopen(p, "wb");
+            if (f) {
+                bool w_ok = fwrite("ok", 1, 2, f) == 2;
+                fclose(f);
+                char buf[2] = {0};
+                f = w_ok ? fopen(p, "rb") : NULL;
+                if (f) {
+                    if (fread(buf, 1, 2, f) == 2 && memcmp(buf, "ok", 2) == 0) rw = 1;
+                    fclose(f);
+                }
+                remove(p);
+            }
+        }
+        usj_printf("OK sd mounted=%d rw=%d total_mb=%llu free_mb=%llu free_int=%u min_int=%u\n",
+                   mounted ? 1 : 0, rw,
+                   (unsigned long long)(total / (1024 * 1024)),
+                   (unsigned long long)(free_b / (1024 * 1024)),
+                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                   (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+    } else if (strncmp(line, "ask ", 4) == 0) {
+        if (ai_ask_text(line + 4)) usj_printf("OK ask\n");
+        else usj_printf("ERR busy_or_off\n");
     } else if (sscanf(line, "tap %d %d %d", &x1, &y1, &ms) >= 2) {
         int n = sscanf(line, "tap %d %d %d", &x1, &y1, &ms);
         if (n < 3) ms = 80;
@@ -285,8 +316,8 @@ void harness_start(lv_display_t *disp)
     s_disp = disp;
 
     usb_serial_jtag_driver_config_t cfg = {
-        .tx_buffer_size = 1024,
-        .rx_buffer_size = 256,
+        .tx_buffer_size = 512,
+        .rx_buffer_size = 128,
     };
     esp_err_t err = usb_serial_jtag_driver_install(&cfg);
     if (err == ESP_OK) {

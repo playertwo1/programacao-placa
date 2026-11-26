@@ -4,6 +4,7 @@
 #include <string.h>
 #include <time.h>
 #include "cJSON.h"
+#include "esp_attr.h"
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
@@ -33,7 +34,7 @@ static const char *TAG = "ai";
 static SemaphoreHandle_t s_lock;
 static TaskHandle_t s_task;
 static volatile ai_state_t s_state = AI_OFF;
-static char s_heard[HEARD_MAX], s_answer[ANSWER_MAX];
+static EXT_RAM_BSS_ATTR char s_heard[HEARD_MAX], s_answer[ANSWER_MAX];
 
 static uint8_t *s_wav;  // PSRAM: cabeçalho WAV + PCM
 static int s_wav_len;
@@ -416,23 +417,32 @@ static void ai_task(void *arg)
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         int64_t t0 = esp_timer_get_time();
-        set_heard("");
-        set_answer("");
-        set_state(AI_TRANSCRIBING);
+        bool text_only = (s_wav == NULL || s_wav_len == 0);
+        int64_t t1 = t0;
+        int st;
 
-        if (!token_ensure()) {
+        if (!text_only) {
+            set_heard("");
+            set_answer("");
+            set_state(AI_TRANSCRIBING);
+
+            if (!token_ensure()) {
+                fail("Nao consegui renovar o login do ChatGPT. Refaca o login no PC.");
+                continue;
+            }
+            st = transcribe();
+            if (st == 401 && token_refresh()) st = transcribe();
+            t1 = esp_timer_get_time();
+            if (st != 200) {
+                char msg[96];
+                const char *t = http_error_text(st);
+                snprintf(msg, sizeof(msg), "%s", t ? t : "Falha ao transcrever.");
+                if (!t) snprintf(msg, sizeof(msg), "Falha ao transcrever (HTTP %d).", st);
+                fail(msg);
+                continue;
+            }
+        } else if (!token_ensure()) {
             fail("Nao consegui renovar o login do ChatGPT. Refaca o login no PC.");
-            continue;
-        }
-        int st = transcribe();
-        if (st == 401 && token_refresh()) st = transcribe();
-        int64_t t1 = esp_timer_get_time();
-        if (st != 200) {
-            char msg[96];
-            const char *t = http_error_text(st);
-            snprintf(msg, sizeof(msg), "%s", t ? t : "Falha ao transcrever.");
-            if (!t) snprintf(msg, sizeof(msg), "Falha ao transcrever (HTTP %d).", st);
-            fail(msg);
             continue;
         }
         char heard[HEARD_MAX], unused[4];
@@ -493,6 +503,20 @@ bool ai_ask(const int16_t *pcm, int samples, int rate)
     wav_header(s_wav, samples, rate);
     memcpy(s_wav + 44, pcm, samples * 2);
     set_state(AI_TRANSCRIBING);
+    xTaskNotifyGive(s_task);
+    return true;
+}
+
+bool ai_ask_text(const char *prompt)
+{
+    ai_state_t st = s_state;
+    if (st == AI_OFF || st == AI_TRANSCRIBING || st == AI_THINKING || !prompt || !prompt[0]) return false;
+    free(s_wav);
+    s_wav = NULL;
+    s_wav_len = 0;
+    set_heard(prompt);
+    set_answer("");
+    set_state(AI_THINKING);
     xTaskNotifyGive(s_task);
     return true;
 }

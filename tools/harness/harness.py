@@ -322,6 +322,15 @@ def build_parser() -> argparse.ArgumentParser:
     snap_p = subparsers.add_parser("snap", help="Capture framebuffer and save as PNG")
     snap_p.add_argument("output", type=pathlib.Path, help="Output PNG file path")
 
+    subparsers.add_parser("sd", help="Send !sd and check SD card status")
+
+    ask_p = subparsers.add_parser("ask", help="Send !ask <prompt> and print response")
+    ask_p.add_argument("prompt", type=str, help="Question text to send")
+
+    mochi_p = subparsers.add_parser("mochi", help="Send !mochi off or !mochi <char_idx> [state_idx]")
+    mochi_p.add_argument("target", type=str, help="'off' or character index (0..3)")
+    mochi_p.add_argument("state", type=int, nargs="?", default=1, help="State index (0..3, default: 1)")
+
     return parser
 
 
@@ -336,6 +345,26 @@ def main(argv: list[str] | None = None) -> int:
     if not args.command:
         parser.print_help(sys.stderr)
         return 2
+
+    prompt_clean = ""
+    mochi_cmd = ""
+    if args.command == "ask":
+        if not args.prompt.strip():
+            parser.error("prompt must not be empty")
+        prompt_clean = args.prompt.replace("\r", " ").replace("\n", " ")
+    elif args.command == "mochi":
+        if args.target == "off":
+            mochi_cmd = "!mochi off"
+        else:
+            try:
+                char_idx = int(args.target)
+            except ValueError:
+                parser.error(f"invalid mochi target: {args.target!r} (expected 'off' or 0..3)")
+            if not (0 <= char_idx <= 3):
+                parser.error(f"char_idx must be in 0..3, got {char_idx}")
+            if not (0 <= args.state <= 3):
+                parser.error(f"state_idx must be in 0..3, got {args.state}")
+            mochi_cmd = f"!mochi {char_idx} {args.state}"
 
     try:
         ser = open_serial(args.port, args.timeout)
@@ -355,6 +384,15 @@ def main(argv: list[str] | None = None) -> int:
             print(expect_ok(ser, "OK swipe ", args.timeout))
         elif args.command == "snap":
             print(cmd_snap(ser, args.output, args.timeout))
+        elif args.command == "sd":
+            send_command(ser, "!sd")
+            print(expect_ok(ser, "OK sd ", args.timeout))
+        elif args.command == "ask":
+            send_command(ser, f"!ask {prompt_clean}")
+            print(expect_ok(ser, "OK ask", args.timeout))
+        elif args.command == "mochi":
+            send_command(ser, mochi_cmd)
+            print(expect_ok(ser, "OK mochi", args.timeout))
         else:
             parser.error(f"Unknown command: {args.command}")
     except (RuntimeError, ValueError, serial.SerialException) as exc:

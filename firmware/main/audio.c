@@ -7,6 +7,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
 
@@ -55,7 +56,7 @@ static void play(const int16_t *data, int samples)
 static void do_beep(void)
 {
     const int n = SAMPLE_RATE * 3 / 10;  // 300 ms
-    int16_t *buf = heap_caps_malloc(n * sizeof(int16_t), MALLOC_CAP_DEFAULT);
+    int16_t *buf = heap_caps_malloc(n * sizeof(int16_t), MALLOC_CAP_SPIRAM);
     if (!buf) return;
     for (int i = 0; i < n; i++) {
         // 880 Hz com rampa de entrada e saída para não estalar
@@ -147,7 +148,11 @@ bool audio_start(void)
         ESP_LOGE(TAG, "sem memória");
         return false;
     }
-    xTaskCreate(audio_task, "audio", 6144, NULL, 5, NULL);
+    if (xTaskCreateWithCaps(audio_task, "audio", 6144, NULL, 5, NULL,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        ESP_LOGE(TAG, "sem PSRAM para tarefa de áudio");
+        return false;
+    }
     ESP_LOGI(TAG, "áudio pronto: %d Hz, mono, 16 bits", SAMPLE_RATE);
     return true;
 }

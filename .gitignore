@@ -8,3 +8,6 @@ tools/chatgpt_oauth/auth.json
 
 # Relay (V1): chave e endereço do Worker
 tools/relay/segredo.json
+
+__pycache__/
+*.pyc
