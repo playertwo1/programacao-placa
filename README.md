@@ -39,6 +39,41 @@ I2S0: WS = GPIO45, BCLK = GPIO9, DOUT = GPIO8, DIN = GPIO10. Amplificador (PA) e
 | factory | app | 0x200000 | 8 MB |
 | storage | dados (0x82) | 0xA00000 | 6 MB |
 
+## Firmware próprio (`firmware/`)
+
+Firmware base feito com ESP-IDF v6.1.1, LVGL 9 e o pacote oficial da Waveshare para a placa (`waveshare/esp32_s3_touch_amoled_2_16`). Na tela redonda mostra:
+
+- relógio e data (horário de Brasília, acertado pela internet);
+- estado do Wi-Fi e o IP;
+- bateria: porcentagem, tensão e se está carregando (lido direto do AXP2101);
+- um botão "Toque aqui" que conta os toques, para testar o touch.
+
+Testado na placa em 26/11/2026: tela, toque e leitura da bateria funcionando. Com uma rede inexistente o Wi-Fi tenta reconectar sem travar. A conexão a uma rede de verdade ainda não foi testada.
+
+### Compilar e gravar
+
+```powershell
+. $HOME\esp\esp-idf-v6.1.1\export.ps1
+```
+
+```powershell
+cd firmware
+```
+
+```powershell
+idf.py -p COM7 -b 921600 build flash monitor
+```
+
+Para sair do `monitor`: `Ctrl+]`.
+
+### Configurar o Wi-Fi
+
+```powershell
+idf.py menuconfig
+```
+
+Entre em **Rede Wi-Fi**, preencha nome e senha, salve e grave de novo. Os dados ficam em `firmware/sdkconfig`, que está fora do git. Com o nome vazio o Wi-Fi fica desligado.
+
 ## Backup do firmware de fábrica
 
 Cópia da flash inteira, feita em 26/11/2026 antes de qualquer gravação e conferida contra a placa (`verify-flash`):

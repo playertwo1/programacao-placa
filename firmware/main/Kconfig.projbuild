@@ -1,0 +1,13 @@
+menu "Rede Wi-Fi"
+
+    config WIFI_SSID
+        string "Nome da rede (SSID)"
+        default ""
+        help
+            Vazio = Wi-Fi desligado. Fica salvo em sdkconfig, que está fora do git.
+
+    config WIFI_PASSWORD
+        string "Senha da rede"
+        default ""
+
+endmenu
