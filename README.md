@@ -45,6 +45,7 @@ Cópia da flash inteira, feita em 26/11/2026 antes de qualquer gravação e conf
 
 - Arquivo local: `backup/flash-fabrica-16MB.bin` (16 MB; fica fora do git, `*.bin` está no `.gitignore`)
 - SHA256: `DD43282DDB1E011EBBFA69DD644B93F557383A6EFBA7BD24AF841649F4133217`
+- Cópia no Google Drive (zip com o `.bin` dentro, 6,6 MB): [pasta esp32-s3-amoled-2-16](https://drive.google.com/drive/folders/1DD-trnKRvFtmTfTKoJPYJws0xRUZibnh), arquivo [flash-fabrica-16MB.zip](https://drive.google.com/file/d/139-a-XzcF8yHZcq3U8Gj1_l4bBiBu5hn/view)
 
 Para voltar ao firmware de fábrica:
 
