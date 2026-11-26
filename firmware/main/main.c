@@ -12,6 +12,7 @@
 #include "nvs_flash.h"
 #include "audio.h"
 #include "battery.h"
+#include "harness.h"
 #include "net.h"
 #include "wifi_ui.h"
 
@@ -270,4 +271,6 @@ void app_main(void)
     bsp_display_lock(-1);
     build_ui();
     bsp_display_unlock();
+
+    harness_start(disp);
 }
