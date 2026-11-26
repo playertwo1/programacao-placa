@@ -2,12 +2,32 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-// Conecta no Wi-Fi de wifi_secrets.h e acerta o relógio pela internet (SNTP).
-// Sem wifi_secrets.h não faz nada.
+// Wi-Fi com várias redes guardadas na NVS (D18): conecta sozinho à rede conhecida de
+// melhor sinal. A rede do menuconfig, se houver, entra na lista no primeiro boot.
+// Também acerta o relógio pela internet (SNTP).
 void net_start(void);
 
-bool net_configured(void);
+bool net_configured(void);  // há ao menos uma rede guardada
 bool net_connected(void);
 bool net_time_synced(void);
 // IP atual em texto, ou "" sem conexão.
 void net_ip(char *buf, size_t len);
+// Rede atual ou a que está tentando, ou "".
+void net_ssid(char *buf, size_t len);
+
+typedef struct {
+    char ssid[33];
+    int rssi;
+    bool secure;
+    bool known;
+} net_ap_t;
+
+// Procura redes para a tela de Wi-Fi. net_scan_results devolve -1 enquanto procura.
+void net_scan(void);
+int net_scan_results(net_ap_t *out, int max);
+
+// Conecta a uma rede nova; ela só é guardada depois de conectar.
+void net_connect_new(const char *ssid, const char *password);
+
+typedef enum { NET_NEW_NONE, NET_NEW_TRYING, NET_NEW_OK, NET_NEW_FAILED } net_new_state_t;
+net_new_state_t net_new_state(void);

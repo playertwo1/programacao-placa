@@ -5,3 +5,5 @@ dependencies:
   lvgl/lvgl:
     version: "9.*"
     public: true
+  espressif/cjson:
+    version: "^1.7.19"

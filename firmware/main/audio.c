@@ -12,12 +12,13 @@
 
 #define SAMPLE_RATE   22050            // padrão do BSP: mono, 16 bits
 #define CHUNK_SAMPLES 441              // 20 ms
-#define RECORD_SECS   3
+#define RECORD_SECS   4
 #define REC_SAMPLES   (SAMPLE_RATE * RECORD_SECS)
 #define SPK_VOLUME    70               // 0-100
 #define MIC_GAIN_DB   30.0f
 
-typedef enum { CMD_BEEP, CMD_RECORD } cmd_t;
+typedef enum { CMD_BEEP, CMD_RECORD, CMD_RECORD_CB } cmd_t;
+static audio_recorded_cb s_rec_cb;
 
 static const char *TAG = "audio";
 static esp_codec_dev_handle_t s_spk, s_mic;
@@ -65,7 +66,7 @@ static void do_beep(void)
     free(buf);
 }
 
-static void do_record_and_play(void)
+static void record(void)
 {
     s_state = AUDIO_RECORDING;
     s_rec_samples = 0;
@@ -78,11 +79,24 @@ static void do_record_and_play(void)
         s_level = level_from_samples(dst, CHUNK_SAMPLES);
         s_rec_samples += CHUNK_SAMPLES;
     }
-    int got = s_rec_samples;
-    if (got > 0) {
-        play(s_rec, got);
+}
+
+static void do_record_and_play(void)
+{
+    record();
+    if (s_rec_samples > 0) {
+        play(s_rec, s_rec_samples);
     }
     s_state = AUDIO_IDLE;
+}
+
+static void do_record_cb(void)
+{
+    record();
+    s_state = AUDIO_IDLE;
+    if (s_rec_cb && s_rec_samples > 0) {
+        s_rec_cb(s_rec, s_rec_samples, SAMPLE_RATE);
+    }
 }
 
 static void audio_task(void *arg)
@@ -92,6 +106,7 @@ static void audio_task(void *arg)
         cmd_t cmd;
         if (xQueueReceive(s_cmds, &cmd, 0) == pdTRUE) {
             if (cmd == CMD_BEEP) do_beep();
+            else if (cmd == CMD_RECORD_CB) do_record_cb();
             else do_record_and_play();
             continue;
         }
@@ -147,6 +162,11 @@ static void send(cmd_t c)
 
 void audio_beep(void) { send(CMD_BEEP); }
 void audio_record_and_play(void) { send(CMD_RECORD); }
+void audio_record(audio_recorded_cb cb)
+{
+    s_rec_cb = cb;
+    send(CMD_RECORD_CB);
+}
 audio_state_t audio_state(void) { return s_state; }
 int audio_level(void) { return s_level; }
 int audio_record_ms(void) { return s_rec_samples * 1000 / SAMPLE_RATE; }

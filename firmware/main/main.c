@@ -1,8 +1,11 @@
 // Firmware base para a Waveshare ESP32-S3-Touch-AMOLED-2.16:
-// tela redonda com relógio, estado do Wi-Fi, bateria e um botão para testar o toque.
+// tela quadrada com relógio, estado do Wi-Fi, bateria e um botão para testar o toque.
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
+#include "ai.h"
 #include "bsp/esp-bsp.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "lvgl.h"
@@ -10,38 +13,91 @@
 #include "audio.h"
 #include "battery.h"
 #include "net.h"
+#include "wifi_ui.h"
 
 static const char *TAG = "main";
 
 static lv_obj_t *s_clock, *s_date, *s_wifi, *s_batt, *s_meter, *s_rec_label;
-static bool s_has_pmu, s_has_audio;
+static bool s_has_pmu, s_has_audio, s_has_ai;
 
-static void on_beep(lv_event_t *e) { audio_beep(); }
-static void on_record(lv_event_t *e) { audio_record_and_play(); }
+static void on_wifi(lv_event_t *e) { wifi_ui_open(); }
 
-static void refresh_audio(void)
+static void on_recorded(const int16_t *pcm, int samples, int rate) { ai_ask(pcm, samples, rate); }
+
+static void on_ask(lv_event_t *e)
 {
+    // Sem assistente configurado, o botão volta a ser o teste de gravar e tocar.
+    if (s_has_ai) audio_record(on_recorded);
+    else audio_record_and_play();
+}
+
+// A fonte Montserrat embutida no LVGL não tem acentos (V1 troca a fonte):
+// por enquanto troca as letras acentuadas do português pela letra sem acento.
+static void strip_accents(char *s)
+{
+    // Segundo byte UTF-8 depois de 0xC3 -> letra sem acento (minúsculas e maiúsculas).
+    static const char from[] = "\xa0\xa1\xa2\xa3\xa4" "\xa7" "\xa8\xa9\xaa\xab" "\xac\xad\xae\xaf" "\xb1"
+                               "\xb2\xb3\xb4\xb5\xb6" "\xb9\xba\xbb\xbc"
+                               "\x80\x81\x82\x83\x84" "\x87" "\x88\x89\x8a\x8b" "\x8c\x8d\x8e\x8f" "\x91"
+                               "\x92\x93\x94\x95\x96" "\x99\x9a\x9b\x9c";
+    static const char to[] = "aaaaa" "c" "eeee" "iiii" "n" "ooooo" "uuuu"
+                             "AAAAA" "C" "EEEE" "IIII" "N" "OOOOO" "UUUU";
+    _Static_assert(sizeof(from) == sizeof(to), "tabelas de acento desalinhadas");
+    char *w = s;
+    for (const char *r = s; *r; r++) {
+        if ((unsigned char)r[0] == 0xC3 && r[1]) {
+            const char *p = strchr(from, r[1]);
+            *w++ = p ? to[p - from] : '?';
+            r++;
+        } else if ((unsigned char)r[0] >= 0x80) {
+            // outro caractere fora do ASCII: pula os bytes de continuação
+            if (((unsigned char)r[0] & 0xC0) == 0xC0) *w++ = ' ';
+        } else {
+            *w++ = *r;
+        }
+    }
+    *w = '\0';
+}
+
+static void refresh_audio(lv_timer_t *t)
+{
+    static ai_state_t last = AI_OFF;
     if (!s_has_audio) {
         lv_label_set_text(s_rec_label, LV_SYMBOL_WARNING " audio indisponivel");
         return;
     }
     lv_bar_set_value(s_meter, audio_level(), LV_ANIM_OFF);
-    switch (audio_state()) {
-    case AUDIO_RECORDING:
-        lv_label_set_text_fmt(s_rec_label, LV_SYMBOL_AUDIO " Gravando... %d.%d s",
+    ai_state_t st = ai_state();
+    if (st != last && (st == AI_DONE || st == AI_ERROR)) audio_beep();  // D17: bipe ao responder
+    last = st;
+
+    static char heard[512], answer[2048], text[2700];
+    if (audio_state() == AUDIO_RECORDING) {
+        lv_label_set_text_fmt(s_rec_label, LV_SYMBOL_AUDIO " Ouvindo... %d.%d s",
                               audio_record_ms() / 1000, (audio_record_ms() % 1000) / 100);
+        return;
+    }
+    switch (st) {
+    case AI_TRANSCRIBING:
+        lv_label_set_text(s_rec_label, "Transcrevendo...");
         break;
-    case AUDIO_PLAYING:
-        lv_label_set_text(s_rec_label, LV_SYMBOL_PLAY " Tocando...");
+    case AI_THINKING:
+    case AI_DONE:
+    case AI_ERROR:
+        ai_texts(heard, sizeof(heard), answer, sizeof(answer));
+        snprintf(text, sizeof(text), "\"%s\"\n%s", heard,
+                 answer[0] ? answer : (st == AI_THINKING ? "Pensando..." : ""));
+        strip_accents(text);
+        lv_label_set_text(s_rec_label, text);
         break;
     default:
-        lv_label_set_text(s_rec_label, LV_SYMBOL_AUDIO " Fale perto da placa");
+        if (audio_state() == AUDIO_PLAYING) lv_label_set_text(s_rec_label, LV_SYMBOL_PLAY " Tocando...");
+        else lv_label_set_text(s_rec_label, s_has_ai ? "Toque em Perguntar e fale" : LV_SYMBOL_AUDIO " Fale perto da placa");
     }
 }
 
 static void refresh(lv_timer_t *t)
 {
-    refresh_audio();
     time_t now = time(NULL);
     struct tm tm;
     localtime_r(&now, &tm);
@@ -56,14 +112,19 @@ static void refresh(lv_timer_t *t)
         lv_label_set_text(s_date, "aguardando hora da internet");
     }
 
-    char ip[16];
+    char ip[16], ssid[33];
     net_ip(ip, sizeof(ip));
-    if (!net_configured()) {
-        lv_label_set_text(s_wifi, LV_SYMBOL_WIFI " sem rede configurada");
+    net_ssid(ssid, sizeof(ssid));
+    if (net_new_state() == NET_NEW_FAILED && !ip[0]) {
+        lv_label_set_text(s_wifi, LV_SYMBOL_WARNING " senha errada ou rede longe");
     } else if (ip[0]) {
-        lv_label_set_text_fmt(s_wifi, LV_SYMBOL_WIFI " %s", ip);
+        lv_label_set_text_fmt(s_wifi, LV_SYMBOL_WIFI " %s", ssid);
+    } else if (ssid[0]) {
+        lv_label_set_text_fmt(s_wifi, LV_SYMBOL_WIFI " conectando a %s...", ssid);
+    } else if (!net_configured()) {
+        lv_label_set_text(s_wifi, LV_SYMBOL_WIFI " sem rede: toque em Wi-Fi");
     } else {
-        lv_label_set_text(s_wifi, LV_SYMBOL_WIFI " conectando...");
+        lv_label_set_text(s_wifi, LV_SYMBOL_WIFI " procurando rede conhecida...");
     }
 
     battery_status_t b;
@@ -97,7 +158,7 @@ static void build_ui(void)
     lv_obj_set_style_bg_color(scr, lv_color_black(), 0);  // preto = pixel apagado no AMOLED
     lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 
-    // A tela é redonda: tudo centralizado em coluna, longe das bordas.
+    // Tela quadrada 480x480: tudo centralizado em coluna.
     lv_obj_t *col = lv_obj_create(scr);
     lv_obj_remove_style_all(col);
     lv_obj_set_size(col, 360, 400);
@@ -123,6 +184,9 @@ static void build_ui(void)
     lv_obj_set_style_bg_color(s_meter, lv_color_hex(0x2A2A2A), LV_PART_MAIN);
     lv_obj_set_style_bg_color(s_meter, lv_color_hex(0x43A047), LV_PART_INDICATOR);
     s_rec_label = label(col, &lv_font_montserrat_20, dim);
+    lv_obj_set_width(s_rec_label, 330);
+    lv_label_set_long_mode(s_rec_label, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_align(s_rec_label, LV_TEXT_ALIGN_CENTER, 0);
 
     // Dois botões lado a lado
     lv_obj_t *row = lv_obj_create(col);
@@ -131,8 +195,8 @@ static void build_ui(void)
     lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     static const struct { const char *text; uint32_t color; lv_event_cb_t cb; } btns[] = {
-        {LV_SYMBOL_VOLUME_MAX " Bipe", 0x1E88E5, on_beep},
-        {LV_SYMBOL_AUDIO " Gravar", 0xE53935, on_record},
+        {LV_SYMBOL_WIFI " Wi-Fi", 0xAAA6A0, on_wifi},
+        {LV_SYMBOL_AUDIO " Perguntar", 0xE99A3D, on_ask},
     };
     for (int i = 0; i < 2; i++) {
         lv_obj_t *btn = lv_button_create(row);
@@ -147,6 +211,32 @@ static void build_ui(void)
 
     refresh(NULL);
     lv_timer_create(refresh, 1000, NULL);
+    lv_timer_create(refresh_audio, 150, NULL);
+}
+
+// O BSP da Waveshare põe os buffers de desenho na PSRAM. O SPI não manda PSRAM direto:
+// a cada pedaço ele aloca uma cópia na memória interna, e isso falha (ESP_ERR_NO_MEM)
+// quando o TLS ocupa a memória interna durante as chamadas à IA. Buffers internos com DMA,
+// reservados no boot antes do Wi-Fi, dispensam essa cópia.
+#define DRAW_LINES 20
+
+static void use_internal_draw_buffers(lv_display_t *disp)
+{
+    const size_t bytes = BSP_LCD_H_RES * DRAW_LINES * sizeof(uint16_t);
+    const uint32_t caps = MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL;
+    void *a = heap_caps_aligned_alloc(LV_DRAW_BUF_ALIGN, bytes, caps);
+    void *b = heap_caps_aligned_alloc(LV_DRAW_BUF_ALIGN, bytes, caps);
+    if (!a || !b) {
+        heap_caps_free(a);
+        heap_caps_free(b);
+        ESP_LOGW(TAG, "sem memória interna para os buffers de desenho; ficam na PSRAM");
+        return;
+    }
+    bsp_display_lock(-1);
+    lv_display_set_buffers(disp, a, b, bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
+    bsp_display_unlock();
+    ESP_LOGI(TAG, "buffers de desenho internos: 2 x %u bytes, memória interna livre %u",
+             (unsigned)bytes, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 }
 
 void app_main(void)
@@ -158,7 +248,8 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(err);
 
-    bsp_display_start();
+    lv_display_t *disp = bsp_display_start();
+    if (disp) use_internal_draw_buffers(disp);
     bsp_display_brightness_set(80);
 
     s_has_pmu = battery_init(bsp_i2c_get_handle()) == ESP_OK;
@@ -174,6 +265,7 @@ void app_main(void)
     s_has_audio = audio_start();
 
     net_start();
+    s_has_ai = ai_start();
 
     bsp_display_lock(-1);
     build_ui();

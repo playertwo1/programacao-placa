@@ -4,3 +4,4 @@ sdkconfig.old
 *.bin
 .vscode/
 sdkconfig
+tools/chatgpt_oauth/auth.json

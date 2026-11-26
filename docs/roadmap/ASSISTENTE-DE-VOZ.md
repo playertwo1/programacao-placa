@@ -1,26 +1,31 @@
 # Etapa: Assistente de voz
 
-**Estado:** V0 não iniciada. Atualizado em 26/11/2026.
+**Estado:** CP0 aprovado; próxima fase V1 (relay). Atualizado em 26/11/2026.
 
-**Objetivo:** a placa, na mesa, conversa por voz em português do Brasil depois de um toque na tela, anota tarefas, lembra das conversas e mostra tudo numa tela no estilo Segunda Mente. Sucesso: dizer "anota comprar leite" e ter resposta em até 3 segundos.
+**Objetivo:** a placa, na mesa, conversa em português do Brasil segurando para falar, anota tarefas, lembra das conversas e mostra o progresso com um personagem como rosto. Funciona sozinha e, com o Lumen por perto (mesma rede ou pelo relay), responde com voz pela placa; com o celular perto, troca tarefas e notificações com o Segunda Mente. Depois vira central da mesa: painel dos agentes, relógio com clima e agenda, lembretes.
 
-**Decisões:** [questionário 2026-11-26](../questionario/2026-11-26-assistente-de-voz.md). **Princípio:** a placa fala direto com o serviço de IA (D4); a chave é exclusiva da placa, com limite de gasto e fora do git (D5).
+**Decisões:** [questionário inicial](../questionario/2026-11-26-assistente-de-voz.md) (D1–D18) e [revisão pelos projetos de referência](../questionario/2026-11-26-revisao-referencias.md) (D19–D40). **Princípio:** assistente primeiro (D21); tokens fora da placa quando o relay funcionar (D22).
 
 Este arquivo é só um índice. Para trabalhar numa fase, leia apenas o documento dela.
 
 | Fase | Resultado | Checkpoint | Estado | Documento |
 |---|---|---|---|---|
-| V0 | Serviço de voz escolhido; a placa conecta e toca uma resposta | CP0 | Não iniciada | [V0 — Conexão com a IA](assistente-de-voz/V0-CONEXAO.md) |
-| V1 | Telas no design Segunda Mente, a partir das imagens de referência | CP1 | Não iniciada | [V1 — Telas](assistente-de-voz/V1-TELAS.md) |
-| V2 | Conversa por toque com tempo de resposta medido | CP2 | Não iniciada | [V2 — Conversa](assistente-de-voz/V2-CONVERSA.md) |
-| V3 | Anotar, listar e concluir tarefas por voz | CP3 | Não iniciada | [V3 — Tarefas](assistente-de-voz/V3-TAREFAS.md) |
-| V4 | Personagem e memória que sobrevive ao reinício | CP4 | Não iniciada | [V4 — Persona e memória](assistente-de-voz/V4-PERSONA-MEMORIA.md) |
-| V5 | Cartão SD em uso pelo assistente | CP5 | Não iniciada | [V5 — Cartão SD](assistente-de-voz/V5-CARTAO-SD.md) |
-| V6 | Lembretes com aviso na hora | CP6 | Não iniciada | [V6 — Lembretes](assistente-de-voz/V6-LEMBRETES.md) |
-| V7 | Extras: casa, música, web, vários personagens | CP7 | Não iniciada | [V7 — Extras](assistente-de-voz/V7-EXTRAS.md) |
+| V0 | A placa transcreve e recebe resposta em texto pela assinatura | CP0 | Concluída 26/11 | [V0 — Conexão com a IA](assistente-de-voz/V0-CONEXAO.md) |
+| V1 | Relay na Cloudflare testado; token do ChatGPT sai da placa se passar | CP1 | Não iniciada | [V1 — Relay](assistente-de-voz/V1-RELAY.md) |
+| V2 | Telas quadradas no design Segunda Mente, com o personagem como rosto | CP2 | Em andamento (V2.1 feita) | [V2 — Telas e personagem](assistente-de-voz/V2-TELAS.md) |
+| V3 | Conversa segurando para falar, com progresso na tela | CP3 | Não iniciada | [V3 — Conversa](assistente-de-voz/V3-CONVERSA.md) |
+| V4 | Anotar, listar e concluir tarefas por voz | CP4 | Não iniciada | [V4 — Tarefas](assistente-de-voz/V4-TAREFAS.md) |
+| V5 | Persona e memória que sobrevive ao reinício | CP5 | Não iniciada | [V5 — Persona e memória](assistente-de-voz/V5-PERSONA-MEMORIA.md) |
+| V6 | Ponte com o Lumen: voz pela placa, tarefas no Lumen, local ou pelo relay | CP6 | Não iniciada | [V6 — Ponte com o Lumen](assistente-de-voz/V6-PONTE-LUMEN.md) |
+| V7 | Ponte com o celular: tarefas com o Segunda Mente, notificações e configuração pelo app | CP7 | Não iniciada | [V7 — Ponte com o celular](assistente-de-voz/V7-PONTE-CELULAR.md) |
+| V8 | Painel dos agentes: sua vez e aprovar ações (cota vem do Painel de uso) | CP8 | Não iniciada | [V8 — Painel dos agentes](assistente-de-voz/V8-PAINEL-AGENTES.md) |
+| V9 | Relógio: clima, agenda do Google e configurar pelo celular | CP9 | Não iniciada | [V9 — Relógio](assistente-de-voz/V9-RELOGIO.md) |
+| V10 | Lembretes e alarme com aviso na hora | CP10 | Não iniciada | [V10 — Lembretes e alarme](assistente-de-voz/V10-LEMBRETES.md) |
+| V11 | Cartão SD em uso pelo assistente | CP11 | Não iniciada | [V11 — Cartão SD](assistente-de-voz/V11-CARTAO-SD.md) |
+| V12 | Extras: casa, música, web, vários personagens | CP12 | Não iniciada | [V12 — Extras](assistente-de-voz/V12-EXTRAS.md) |
 
 ## Regras da etapa
 - Os checkpoints são aprovados em ordem; o usuário testa na placa (COM7) antes de fechar cada um.
-- Nenhuma chave, senha ou rede Wi-Fi entra no git: tudo fica em `firmware/sdkconfig` (menuconfig).
-- Se V2 não chegar a 3 segundos, parar e reabrir o questionário antes de V3 (D13).
+- Nenhum token, senha ou rede Wi-Fi entra no git: tudo fica em `firmware/sdkconfig` (menuconfig), na flash da placa ou nos segredos do Worker.
+- Sem meta de tempo de resposta (D23): cada fase com voz mede o tempo no log e mostra o progresso na tela.
 - Cada checkpoint fechado vira um commit no main, com a evidência no arquivo da fase.

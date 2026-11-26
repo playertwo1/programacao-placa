@@ -1,38 +1,211 @@
 #include "net.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_netif_sntp.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "nvs.h"
 
 #include "sdkconfig.h"
 
-// Rede configurada em "idf.py menuconfig" > Rede Wi-Fi (fica em sdkconfig, fora do git).
-#define HAVE_WIFI (sizeof(CONFIG_WIFI_SSID) > 1)
+#define MAX_KNOWN    8
+#define MAX_SCAN     20
+#define RETRIES      3          // tentativas na mesma rede antes de procurar outra
+#define RESCAN_US    (10 * 1000 * 1000)
+
+typedef struct {
+    char ssid[33];
+    char pass[65];
+} known_t;
 
 static const char *TAG = "net";
-static volatile bool s_connected;
 static esp_netif_t *s_netif;
+static SemaphoreHandle_t s_lock;
+static esp_timer_handle_t s_rescan;
 
-static void on_time_sync(struct timeval *tv)
+static known_t s_known[MAX_KNOWN];
+static int s_known_n;
+
+static volatile bool s_connected, s_started;
+static char s_cur_ssid[33];
+static int s_tries;
+
+static net_ap_t s_scan[MAX_SCAN];
+static volatile int s_scan_n = 0;  // -1 = procurando
+static volatile bool s_user_scan;
+
+static known_t s_new;  // rede que o usuário digitou
+static volatile net_new_state_t s_new_state;
+
+// ---------- redes guardadas ----------
+
+static void known_load(void)
 {
-    ESP_LOGI(TAG, "hora sincronizada");
+    nvs_handle_t h;
+    size_t len = sizeof(s_known);
+    s_known_n = 0;
+    if (nvs_open("wifi", NVS_READONLY, &h) == ESP_OK) {
+        if (nvs_get_blob(h, "known", s_known, &len) == ESP_OK) s_known_n = len / sizeof(known_t);
+        nvs_close(h);
+    }
 }
+
+static void known_save(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("wifi", NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_blob(h, "known", s_known, s_known_n * sizeof(known_t));
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+// Põe a rede no topo da lista (substitui a senha se já existia).
+static void known_add(const char *ssid, const char *pass)
+{
+    int i;
+    for (i = 0; i < s_known_n && strcmp(s_known[i].ssid, ssid) != 0; i++) {}
+    if (i == s_known_n) i = s_known_n < MAX_KNOWN ? s_known_n++ : MAX_KNOWN - 1;
+    memmove(&s_known[1], &s_known[0], i * sizeof(known_t));
+    strlcpy(s_known[0].ssid, ssid, sizeof(s_known[0].ssid));
+    strlcpy(s_known[0].pass, pass, sizeof(s_known[0].pass));
+    known_save();
+}
+
+static const known_t *known_find(const char *ssid)
+{
+    for (int i = 0; i < s_known_n; i++) {
+        if (strcmp(s_known[i].ssid, ssid) == 0) return &s_known[i];
+    }
+    return NULL;
+}
+
+// ---------- conexão ----------
+
+static void connect_to(const char *ssid, const char *pass)
+{
+    wifi_config_t cfg = {0};
+    strlcpy((char *)cfg.sta.ssid, ssid, sizeof(cfg.sta.ssid));
+    strlcpy((char *)cfg.sta.password, pass, sizeof(cfg.sta.password));
+    strlcpy(s_cur_ssid, ssid, sizeof(s_cur_ssid));
+    s_tries = 0;
+    esp_wifi_disconnect();
+    esp_wifi_set_config(WIFI_IF_STA, &cfg);
+    ESP_LOGI(TAG, "conectando a \"%s\"", ssid);
+    esp_wifi_connect();
+}
+
+static void start_scan(bool user)
+{
+    if (user) s_user_scan = true;
+    s_scan_n = -1;
+    wifi_scan_config_t sc = {.show_hidden = false};
+    esp_err_t err = esp_wifi_scan_start(&sc, false);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "não consegui procurar redes (%s)", esp_err_to_name(err));
+        s_scan_n = 0;
+        esp_timer_start_once(s_rescan, RESCAN_US);
+    }
+}
+
+static void on_rescan(void *arg)
+{
+    if (!s_connected && s_new_state != NET_NEW_TRYING) start_scan(false);
+}
+
+static void on_scan_done(void)
+{
+    uint16_t n = MAX_SCAN;
+    wifi_ap_record_t *recs = calloc(MAX_SCAN, sizeof(wifi_ap_record_t));
+    if (!recs || esp_wifi_scan_get_ap_records(&n, recs) != ESP_OK) n = 0;
+
+    // Resultados para a tela (sem repetir a mesma rede de vários roteadores)
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    int out = 0;
+    for (int i = 0; i < n; i++) {
+        const char *ssid = (const char *)recs[i].ssid;
+        if (!ssid[0]) continue;
+        bool dup = false;
+        for (int j = 0; j < out; j++) dup |= strcmp(s_scan[j].ssid, ssid) == 0;
+        if (dup) continue;
+        strlcpy(s_scan[out].ssid, ssid, sizeof(s_scan[out].ssid));
+        s_scan[out].rssi = recs[i].rssi;
+        s_scan[out].secure = recs[i].authmode != WIFI_AUTH_OPEN;
+        s_scan[out].known = known_find(ssid) != NULL;
+        out++;
+    }
+    s_scan_n = out;
+    s_user_scan = false;
+    xSemaphoreGive(s_lock);
+
+    // Sem conexão: escolhe a rede conhecida de melhor sinal (a lista vem ordenada por sinal).
+    if (!s_connected && s_new_state != NET_NEW_TRYING) {
+        const known_t *best = NULL;
+        for (int i = 0; i < n && !best; i++) best = known_find((const char *)recs[i].ssid);
+        if (best) connect_to(best->ssid, best->pass);
+        else if (s_known_n) {
+            ESP_LOGW(TAG, "nenhuma rede conhecida ao alcance");
+            esp_timer_start_once(s_rescan, RESCAN_US);
+        }
+    }
+    free(recs);
+}
+
+static bool is_auth_failure(uint8_t reason)
+{
+    return reason == WIFI_REASON_AUTH_FAIL || reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT ||
+           reason == WIFI_REASON_HANDSHAKE_TIMEOUT || reason == WIFI_REASON_CONNECTION_FAIL ||
+           reason == WIFI_REASON_AUTH_EXPIRE;
+}
+
+static void on_time_sync(struct timeval *tv) { ESP_LOGI(TAG, "hora sincronizada"); }
 
 static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
-        esp_wifi_connect();
+        s_started = true;
+        if (s_known_n) start_scan(false);
+        else ESP_LOGW(TAG, "nenhuma rede guardada: cadastre pela tela");
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
+        on_scan_done();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        const wifi_event_sta_disconnected_t *d = data;
+        bool was = s_connected;
         s_connected = false;
-        ESP_LOGW(TAG, "Wi-Fi caiu, tentando de novo");
-        esp_wifi_connect();
+        if (d->reason == WIFI_REASON_ASSOC_LEAVE) return;  // nós mesmos desconectamos para trocar de rede
+        ESP_LOGW(TAG, "Wi-Fi caiu (motivo %d)", d->reason);
+        if (s_new_state == NET_NEW_TRYING) {
+            if (is_auth_failure(d->reason) || ++s_tries >= RETRIES) {
+                ESP_LOGW(TAG, "rede nova não conectou");
+                s_new_state = NET_NEW_FAILED;
+                s_cur_ssid[0] = '\0';
+                start_scan(false);  // volta às redes guardadas
+            } else {
+                esp_wifi_connect();
+            }
+        } else if (s_user_scan && s_scan_n == -1) {
+            // a tela está procurando redes; o fim da busca decide a próxima conexão
+        } else if (was || ++s_tries < RETRIES) {
+            if (was) s_tries = 0;
+            esp_wifi_connect();
+        } else {
+            s_cur_ssid[0] = '\0';
+            start_scan(false);  // procura outra rede conhecida
+        }
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         s_connected = true;
-        ESP_LOGI(TAG, "conectado");
+        s_tries = 0;
+        ESP_LOGI(TAG, "conectado a \"%s\"", s_cur_ssid);
+        if (s_new_state == NET_NEW_TRYING) {
+            known_add(s_new.ssid, s_new.pass);
+            s_new_state = NET_NEW_OK;
+        }
     }
 }
 
@@ -41,24 +214,34 @@ void net_start(void)
     // Horário de Brasília (UTC-3, sem horário de verão)
     setenv("TZ", "<-03>3", 1);
     tzset();
-    if (!HAVE_WIFI) {
-        ESP_LOGW(TAG, "nenhuma rede configurada: Wi-Fi desligado");
-        return;
+    s_lock = xSemaphoreCreateMutex();
+
+    known_load();
+    if (sizeof(CONFIG_WIFI_SSID) > 1 && !known_find(CONFIG_WIFI_SSID)) {
+        // A rede do menuconfig entra no fim da lista, sem passar à frente das cadastradas.
+        if (s_known_n < MAX_KNOWN) {
+            strlcpy(s_known[s_known_n].ssid, CONFIG_WIFI_SSID, sizeof(s_known[0].ssid));
+            strlcpy(s_known[s_known_n].pass, CONFIG_WIFI_PASSWORD, sizeof(s_known[0].pass));
+            s_known_n++;
+            known_save();
+        }
     }
+    ESP_LOGI(TAG, "%d rede(s) guardada(s)", s_known_n);
+
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     s_netif = esp_netif_create_default_wifi_sta();
 
     wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&init));
+    ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));  // as redes ficam na nossa lista
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_event, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_event, NULL));
 
-    wifi_config_t cfg = {0};
-    strlcpy((char *)cfg.sta.ssid, CONFIG_WIFI_SSID, sizeof(cfg.sta.ssid));
-    strlcpy((char *)cfg.sta.password, CONFIG_WIFI_PASSWORD, sizeof(cfg.sta.password));
+    const esp_timer_create_args_t t = {.callback = on_rescan, .name = "wifi_rescan"};
+    ESP_ERROR_CHECK(esp_timer_create(&t, &s_rescan));
+
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &cfg));
     ESP_ERROR_CHECK(esp_wifi_start());
 
     esp_sntp_config_t sntp = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
@@ -66,7 +249,7 @@ void net_start(void)
     ESP_ERROR_CHECK(esp_netif_sntp_init(&sntp));
 }
 
-bool net_configured(void) { return HAVE_WIFI; }
+bool net_configured(void) { return s_known_n > 0; }
 bool net_connected(void) { return s_connected; }
 
 bool net_time_synced(void)
@@ -83,3 +266,35 @@ void net_ip(char *buf, size_t len)
         snprintf(buf, len, IPSTR, IP2STR(&info.ip));
     }
 }
+
+void net_ssid(char *buf, size_t len) { strlcpy(buf, s_cur_ssid, len); }
+
+void net_scan(void)
+{
+    if (!s_started) return;
+    if (!s_connected) esp_wifi_disconnect();  // não dá para procurar enquanto tenta conectar
+    esp_timer_stop(s_rescan);
+    start_scan(true);
+}
+
+int net_scan_results(net_ap_t *out, int max)
+{
+    if (s_scan_n < 0) return -1;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    int n = s_scan_n < max ? s_scan_n : max;
+    memcpy(out, s_scan, n * sizeof(net_ap_t));
+    xSemaphoreGive(s_lock);
+    return n;
+}
+
+void net_connect_new(const char *ssid, const char *password)
+{
+    strlcpy(s_new.ssid, ssid, sizeof(s_new.ssid));
+    strlcpy(s_new.pass, password, sizeof(s_new.pass));
+    s_new_state = NET_NEW_TRYING;
+    s_user_scan = false;
+    esp_timer_stop(s_rescan);
+    connect_to(s_new.ssid, s_new.pass);
+}
+
+net_new_state_t net_new_state(void) { return s_new_state; }

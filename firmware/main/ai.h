@@ -1,0 +1,28 @@
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+// Assistente pela assinatura do ChatGPT (D14): fala -> texto -> resposta em texto.
+// Sem voz na resposta: a tela mostra o texto e toca um bipe (D17).
+
+typedef enum {
+    AI_OFF,           // sem token em menuconfig
+    AI_IDLE,
+    AI_TRANSCRIBING,
+    AI_THINKING,
+    AI_DONE,
+    AI_ERROR,
+} ai_state_t;
+
+// Liga a tarefa do assistente. Devolve false se não houver token configurado.
+bool ai_start(void);
+
+// Copia o áudio (PCM 16 bits mono) e começa a transcrever e responder.
+// Devolve false se já estiver ocupado ou desligado.
+bool ai_ask(const int16_t *pcm, int samples, int sample_rate);
+
+ai_state_t ai_state(void);
+
+// Copia o que foi ouvido e a resposta (ou a mensagem de erro) até agora.
+void ai_texts(char *heard, size_t heard_len, char *answer, size_t answer_len);
