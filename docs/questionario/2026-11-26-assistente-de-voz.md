@@ -131,7 +131,7 @@ Combinado: tamanho estimado 10 a 15 perguntas · ritmo normal · nenhuma delega�
 
 D5 recebe: substituída por D14. D6 recebe: invalidada por D14 (a voz para voz não existe pela assinatura até prova em contrário; a V0 testa).
 
-- Status: condicional — substituída por D22 de [2026-11-26-revisao-referencias.md](2026-11-26-revisao-referencias.md) se o teste do relay passar
+- Status: continua valendo — o teste do relay (D22) falhou em 2026-11-26; ver D41 de [2026-11-26-revisao-referencias.md](2026-11-26-revisao-referencias.md)
 
 ### D15 - Placa sozinha com ponte opcional para o Lumen (revisa D3, 2026-11-26)
 - Fato novo: o pacote anterior propunha a placa como terminal do Lumen; a prova da V0 mostrou que a assinatura ChatGPT não devolve voz.

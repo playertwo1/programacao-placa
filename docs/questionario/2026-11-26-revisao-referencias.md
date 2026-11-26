@@ -45,6 +45,7 @@ Combinado: estimadas 10 a 12 perguntas, feitas 13 · ritmo normal · numeração
 - Por quê: risco — a conta inteira deixa de ficar legível na memória da placa.
 - Descartado: manter o token na placa sem testar (mais simples, mas expõe a conta); token só no PC pelo Lumen (contradiz D15, placa independente).
 - Revisar se: o teste do relay falhar, ou a latência do relay deixar a resposta bem mais lenta que a chamada direta.
+- Status: o teste falhou (V1, 2026-11-26); substituída por D41 — continua a D14.
 
 ### D23 - Sem meta de tempo, só mostrar progresso (revisa D13, 2026-11-26)
 - Fato novo: no teste da V0 a placa sozinha levou 6 e 9 s; só a transcrição pelo ChatGPT levou de 2,3 a 5,5 s.
@@ -163,6 +164,14 @@ Combinado: estimadas 10 a 12 perguntas, feitas 13 · ritmo normal · numeração
 - Decisão: logo depois da ponte com o Lumen, antes do painel dos agentes e do relógio.
 - Por quê: reaproveita o pareamento e a sincronização de tarefas da ponte com o Lumen; as tarefas com o Segunda Mente fazem parte do assistente (D2, D21).
 - Descartado: logo depois das tarefas (pareamento feito duas vezes); no fim, depois do relógio.
+
+### D41 - Token do ChatGPT continua na placa (resultado da D22, 2026-11-26)
+- Fato novo: no teste da V1, o chatgpt.com respondeu HTTP 403 ("Unable to load site ... VPN") a todas as chamadas vindas do Worker da Cloudflare; direto do PC, 3/3 funcionaram. A renovação do token em auth.openai.com pelo Worker funcionou.
+- Pergunta: não feita — a D22 já dizia o que fazer se o teste falhasse.
+- Decisão: continua a D14 (token do ChatGPT na placa). O relay na Cloudflare segue para o que não passa pelo chatgpt.com: ponte com o Lumen em redes diferentes (D27) e agenda do Google (D32, ainda não testada pelo Worker).
+- Por quê: regra da D22; contornar a proteção contra robôs do chatgpt.com não é uma opção.
+- Descartado: insistir no relay para o ChatGPT; mover o token para o PC (contradiz D15).
+- Decidido por: Claude, padrão (vete se errado)
 
 ## Suposições (confirmar)
 - O usuário usa o Google Agenda como calendário — se estiver errado: muda a fonte da agenda na D32.
