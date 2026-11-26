@@ -16,6 +16,7 @@
 
 ## Aceite (CP1)
 Aprovado em 26/11/2026 com o resultado "bloqueado": o teste está registrado com os tempos (V1.3), e nenhum segredo foi para o git ou para o log. Não contornar o bloqueio do chatgpt.com (é proteção contra robôs).
+Limpeza em 26/11/2026: o repasse ao ChatGPT saiu do Worker, a migração v2 apagou o TokenStore com o token guardado, e os segredos CHATGPT_REFRESH_TOKEN e CHATGPT_ACCOUNT_ID foram apagados; resta só RELAY_KEY (`/v1/ping` 200, `/v1/responses` 404).
 
 - Teste registrado com o resultado (aceito ou bloqueado) e os tempos medidos.
 - Se aceito: 3 perguntas seguidas na placa pelo Worker, e nenhum token do ChatGPT na flash da placa (busca na NVS lida pela serial).

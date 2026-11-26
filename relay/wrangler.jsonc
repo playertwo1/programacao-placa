@@ -4,8 +4,9 @@
   "main": "src/index.js",
   "compatibility_date": "2026-11-01",
   "observability": { "enabled": true },
-  "durable_objects": {
-    "bindings": [{ "name": "TOKENS", "class_name": "TokenStore" }]
-  },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["TokenStore"] }]
+  // v1 criou o TokenStore (token do ChatGPT); v2 o apaga junto com os dados guardados (D41).
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["TokenStore"] },
+    { "tag": "v2", "deleted_classes": ["TokenStore"] }
+  ]
 }
