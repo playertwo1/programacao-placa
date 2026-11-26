@@ -1,0 +1,50 @@
+# esp32-s3-amoled-2-16
+
+Projetos e firmware para a placa **Waveshare ESP32-S3-Touch-AMOLED-2.16**.
+
+## Hardware (lido da própria placa)
+
+Dados obtidos com `esptool` e com o log de boot da porta serial.
+
+| Item | Valor |
+|---|---|
+| Chip | ESP32-S3 (QFN56), revisão v0.2, dual core 240 MHz |
+| Rádio | Wi-Fi + Bluetooth 5 (LE) |
+| Flash | 16 MB (QIO, 80 MHz) |
+| PSRAM | 8 MB octal (AP, 3,3 V) |
+| Tela | AMOLED 480×480, controlador CO5300 (SPI) |
+| Toque | CST9217 (I2C, endereço 0xB4 no log) |
+| Áudio | codec de saída ES8311 + ADC de microfone ES7210 (3 microfones, TDM) |
+| Energia | PMU AXP2101 |
+| RTC | PCF85063A |
+| USB | USB-Serial/JTAG nativo (VID 303A, PID 1001) |
+
+### Pinos de áudio vistos no log
+
+I2S0: WS = GPIO45, BCLK = GPIO9, DOUT = GPIO8, DIN = GPIO10. Amplificador (PA) em GPIO46.
+
+## Firmware de fábrica
+
+- Projeto: `esp32-s3-touch-amoled-2-16-broo` (ESP-Brookesia), versão `v1.0.1-14-ga795c78`
+- ESP-IDF v6.1
+- Tabela de partições:
+
+| Nome | Tipo | Offset | Tamanho |
+|---|---|---|---|
+| nvsfactory | nvs | 0x009000 | 200 KB |
+| nvs | nvs | 0x03B000 | 840 KB |
+| otadata | ota | 0x10D000 | 8 KB |
+| phy_init | phy | 0x10F000 | 4 KB |
+| model | dados (0x82) | 0x110000 | 960 KB |
+| factory | app | 0x200000 | 8 MB |
+| storage | dados (0x82) | 0xA00000 | 6 MB |
+
+## Conexão
+
+No Windows a placa aparece como **Dispositivo Serial USB (COM7)**.
+
+Ler dados do chip:
+
+```powershell
+python -m esptool --port COM7 flash-id
+```
