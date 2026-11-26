@@ -39,6 +39,19 @@ I2S0: WS = GPIO45, BCLK = GPIO9, DOUT = GPIO8, DIN = GPIO10. Amplificador (PA) e
 | factory | app | 0x200000 | 8 MB |
 | storage | dados (0x82) | 0xA00000 | 6 MB |
 
+## Backup do firmware de fábrica
+
+Cópia da flash inteira, feita em 26/11/2026 antes de qualquer gravação e conferida contra a placa (`verify-flash`):
+
+- Arquivo local: `backup/flash-fabrica-16MB.bin` (16 MB; fica fora do git, `*.bin` está no `.gitignore`)
+- SHA256: `DD43282DDB1E011EBBFA69DD644B93F557383A6EFBA7BD24AF841649F4133217`
+
+Para voltar ao firmware de fábrica:
+
+```powershell
+python -m esptool --port COM7 --baud 921600 write-flash 0 backup\flash-fabrica-16MB.bin
+```
+
 ## Conexão
 
 No Windows a placa aparece como **Dispositivo Serial USB (COM7)**.
