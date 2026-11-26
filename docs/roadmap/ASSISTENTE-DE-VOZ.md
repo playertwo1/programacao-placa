@@ -1,6 +1,6 @@
 # Etapa: Assistente de voz
 
-**Estado:** CP0 e CP1 aprovados; próxima fase V2 (telas e personagem). Atualizado em 26/11/2026.
+**Estado:** CP0, CP1 e CP2 aprovados; próxima fase V3 (conversa). Atualizado em 26/11/2026.
 
 **Objetivo:** a placa, na mesa, conversa em português do Brasil segurando para falar, anota tarefas, lembra das conversas e mostra o progresso com um personagem como rosto. Funciona sozinha e, com o Lumen por perto (mesma rede ou pelo relay), responde com voz pela placa; com o celular perto, troca tarefas e notificações com o Segunda Mente. Depois vira central da mesa: painel dos agentes, relógio com clima e agenda, lembretes.
 
@@ -12,7 +12,7 @@ Este arquivo é só um índice. Para trabalhar numa fase, leia apenas o document
 |---|---|---|---|---|
 | V0 | A placa transcreve e recebe resposta em texto pela assinatura | CP0 | Concluída 26/11 | [V0 — Conexão com a IA](assistente-de-voz/V0-CONEXAO.md) |
 | V1 | Relay na Cloudflare testado; token do ChatGPT sai da placa se passar | CP1 | Concluída 26/11 (bloqueado: token fica na placa) | [V1 — Relay](assistente-de-voz/V1-RELAY.md) |
-| V2 | Telas quadradas no design Segunda Mente, com o personagem como rosto | CP2 | Em andamento (V2.1–V2.3 e V2.5–V2.8 feitas; falta escolha V2.4 / CP2) | [V2 — Telas e personagem](assistente-de-voz/V2-TELAS.md) |
+| V2 | Telas quadradas no design Segunda Mente, com o personagem como rosto | CP2 | Concluída 26/11 | [V2 — Telas e personagem](assistente-de-voz/V2-TELAS.md) |
 | V3 | Conversa segurando para falar, com progresso na tela | CP3 | Não iniciada | [V3 — Conversa](assistente-de-voz/V3-CONVERSA.md) |
 | V4 | Anotar, listar e concluir tarefas por voz | CP4 | Não iniciada | [V4 — Tarefas](assistente-de-voz/V4-TAREFAS.md) |
 | V5 | Persona e memória que sobrevive ao reinício | CP5 | Não iniciada | [V5 — Persona e memória](assistente-de-voz/V5-PERSONA-MEMORIA.md) |
