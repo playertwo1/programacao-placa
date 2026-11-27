@@ -11,13 +11,16 @@
 #include "nvs.h"
 #include "sdcard_store.h"
 
-#define NVS_NS  "memory"
-#define NVS_KEY "list"
+#define NVS_NS        "memory"
+#define NVS_KEY       "list"
+#define NVS_KEY_TURNS "turns"
 
 static const char *TAG = "memory";
 
 static EXT_RAM_BSS_ATTR char s_items[MEMORY_MAX_ITEMS][MEMORY_ITEM_MAX];
 static int s_mem_count = 0;
+static EXT_RAM_BSS_ATTR memory_turn_t s_turns[MEMORY_RECENT_TURNS];
+static int s_turn_count = 0;
 static SemaphoreHandle_t s_lock;
 static esp_timer_handle_t s_save_timer;
 
@@ -25,26 +28,45 @@ static void on_save_timer(void *arg)
 {
     (void)arg;
     cJSON *arr = cJSON_CreateArray();
-    if (!arr) return;
+    cJSON *tarr = cJSON_CreateArray();
+    if (!arr || !tarr) {
+        cJSON_Delete(arr);
+        cJSON_Delete(tarr);
+        return;
+    }
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
     for (int i = 0; i < s_mem_count; i++) {
         cJSON_AddItemToArray(arr, cJSON_CreateString(s_items[i]));
     }
+    for (int i = 0; i < s_turn_count; i++) {
+        cJSON *obj = cJSON_CreateObject();
+        cJSON_AddStringToObject(obj, "u", s_turns[i].user);
+        cJSON_AddStringToObject(obj, "a", s_turns[i].assistant);
+        cJSON_AddItemToArray(tarr, obj);
+    }
     xSemaphoreGive(s_lock);
 
     char *json = cJSON_PrintUnformatted(arr);
+    char *tjson = cJSON_PrintUnformatted(tarr);
     cJSON_Delete(arr);
-    if (!json) return;
+    cJSON_Delete(tarr);
 
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_str(h, NVS_KEY, json);
+        if (json) nvs_set_str(h, NVS_KEY, json);
+        if (tjson) nvs_set_str(h, NVS_KEY_TURNS, tjson);
         nvs_commit(h);
         nvs_close(h);
     }
-    sdcard_store_save_json("memory", json);
-    free(json);
+    if (json) {
+        sdcard_store_save_json("memory", json);
+        free(json);
+    }
+    if (tjson) {
+        sdcard_store_save_json("turns", tjson);
+        free(tjson);
+    }
 }
 
 static void schedule_save(void)
@@ -70,7 +92,9 @@ void memory_init(void)
     }
 
     s_mem_count = 0;
+    s_turn_count = 0;
     char *json = NULL;
+    char *tjson = NULL;
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
         size_t len = 0;
@@ -81,11 +105,24 @@ void memory_init(void)
                 json = NULL;
             }
         }
+        size_t tlen = 0;
+        if (nvs_get_str(h, NVS_KEY_TURNS, NULL, &tlen) == ESP_OK && tlen > 1 && tlen < 8192) {
+            tjson = heap_caps_malloc(tlen, MALLOC_CAP_SPIRAM);
+            if (tjson && nvs_get_str(h, NVS_KEY_TURNS, tjson, &tlen) != ESP_OK) {
+                free(tjson);
+                tjson = NULL;
+            }
+        }
         nvs_close(h);
     }
     if (!json) {
         char *sd = heap_caps_malloc(4096, MALLOC_CAP_SPIRAM);
         if (sd && sdcard_store_load_json("memory", sd, 4096)) json = sd;
+        else free(sd);
+    }
+    if (!tjson) {
+        char *sd = heap_caps_malloc(8192, MALLOC_CAP_SPIRAM);
+        if (sd && sdcard_store_load_json("turns", sd, 8192)) tjson = sd;
         else free(sd);
     }
     if (json) {
@@ -102,7 +139,25 @@ void memory_init(void)
         cJSON_Delete(arr);
         free(json);
     }
-    ESP_LOGI(TAG, "memorias carregadas: %d", s_mem_count);
+    if (tjson) {
+        cJSON *tarr = cJSON_Parse(tjson);
+        if (cJSON_IsArray(tarr)) {
+            int n = cJSON_GetArraySize(tarr);
+            for (int i = 0; i < n && s_turn_count < MEMORY_RECENT_TURNS; i++) {
+                cJSON *obj = cJSON_GetArrayItem(tarr, i);
+                const char *u = cJSON_GetStringValue(cJSON_GetObjectItem(obj, "u"));
+                const char *a = cJSON_GetStringValue(cJSON_GetObjectItem(obj, "a"));
+                if (u && u[0] && a && a[0]) {
+                    strlcpy(s_turns[s_turn_count].user, u, MEMORY_TURN_U_MAX);
+                    strlcpy(s_turns[s_turn_count].assistant, a, MEMORY_TURN_A_MAX);
+                    s_turn_count++;
+                }
+            }
+        }
+        cJSON_Delete(tarr);
+        free(tjson);
+    }
+    ESP_LOGI(TAG, "memorias carregadas: %d, turnos recentes: %d", s_mem_count, s_turn_count);
 }
 
 const char *persona_card_for(int char_idx)
@@ -215,11 +270,40 @@ int memory_dump_lines(char *buf, size_t len)
     return c;
 }
 
+void memory_add_turn(const char *user_text, const char *assistant_text)
+{
+    if (!user_text || !user_text[0] || !assistant_text || !assistant_text[0] || !s_lock) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_turn_count >= MEMORY_RECENT_TURNS) {
+        memmove(&s_turns[0], &s_turns[1], (size_t)(MEMORY_RECENT_TURNS - 1) * sizeof(memory_turn_t));
+        s_turn_count = MEMORY_RECENT_TURNS - 1;
+    }
+    strlcpy(s_turns[s_turn_count].user, user_text, MEMORY_TURN_U_MAX);
+    strlcpy(s_turns[s_turn_count].assistant, assistant_text, MEMORY_TURN_A_MAX);
+    s_turn_count++;
+    xSemaphoreGive(s_lock);
+    schedule_save();
+}
+
+int memory_get_recent_turns(memory_turn_t *out, int max_turns)
+{
+    if (!out || max_turns <= 0 || !s_lock) return 0;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    int n = s_turn_count < max_turns ? s_turn_count : max_turns;
+    int start = s_turn_count - n;
+    for (int i = 0; i < n; i++) {
+        out[i] = s_turns[start + i];
+    }
+    xSemaphoreGive(s_lock);
+    return n;
+}
+
 void memory_clear_all(void)
 {
     if (!s_lock) return;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_mem_count = 0;
+    s_turn_count = 0;
     xSemaphoreGive(s_lock);
     schedule_save();
 }

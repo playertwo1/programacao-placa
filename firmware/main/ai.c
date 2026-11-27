@@ -828,17 +828,31 @@ static int stream_request(const char *body, int timeout_ms, sse_ctx_t *ctx, char
     return status;
 }
 
+static void add_chat_msg(cJSON *input, const char *role, const char *part_type, const char *text)
+{
+    cJSON *msg = cJSON_CreateObject();
+    cJSON_AddStringToObject(msg, "role", role);
+    cJSON *content = cJSON_AddArrayToObject(msg, "content");
+    cJSON *part = cJSON_CreateObject();
+    cJSON_AddStringToObject(part, "type", part_type);
+    cJSON_AddStringToObject(part, "text", text);
+    cJSON_AddItemToArray(content, part);
+    cJSON_AddItemToArray(input, msg);
+}
+
 static int respond(const char *heard, int64_t *t_first)
 {
     cJSON *input = cJSON_CreateArray();
-    cJSON *msg = cJSON_CreateObject();
-    cJSON_AddStringToObject(msg, "role", "user");
-    cJSON *content = cJSON_AddArrayToObject(msg, "content");
-    cJSON *part = cJSON_CreateObject();
-    cJSON_AddStringToObject(part, "type", "input_text");
-    cJSON_AddStringToObject(part, "text", heard);
-    cJSON_AddItemToArray(content, part);
-    cJSON_AddItemToArray(input, msg);
+    memory_turn_t *recent = heap_caps_malloc(sizeof(memory_turn_t) * MEMORY_RECENT_TURNS, MALLOC_CAP_SPIRAM);
+    if (recent) {
+        int nturns = memory_get_recent_turns(recent, MEMORY_RECENT_TURNS);
+        for (int i = 0; i < nturns; i++) {
+            add_chat_msg(input, "user", "input_text", recent[i].user);
+            add_chat_msg(input, "assistant", "output_text", recent[i].assistant);
+        }
+        free(recent);
+    }
+    add_chat_msg(input, "user", "input_text", heard);
 
     *t_first = 0;
     set_answer("");
@@ -917,12 +931,12 @@ static void summarize_conversation(const char *heard, const char *answer)
 
     static const char *sum_instr =
         "Resuma esta conversa em UMA frase curta em português do Brasil (máximo 110 caracteres) "
-        "guardando fatos sobre o usuário, pedidos, preferências ou contexto útil para lembrar depois. "
-        "Se for apenas pergunta de horas ou cumprimento vazio, responda exatamente: NADA";
+        "guardando fatos sobre o usuário, assuntos perguntados, pedidos, preferências ou contexto útil para lembrar depois. "
+        "Só responda exatamente NADA se for apenas cumprimento vazio (ex.: oi) ou pergunta simples de horas.";
     char *body = build_request_json(input, false, sum_instr);
     cJSON_Delete(input);
 
-    int st = body ? stream_request(body, 8000, NULL, sum_buf, 256) : -1;
+    int st = body ? stream_request(body, 12000, NULL, sum_buf, 256) : -1;
     free(body);
     free(prompt);
 
@@ -969,7 +983,9 @@ static void ai_task(void *arg)
         int64_t t1 = t0;
         int st;
 
-        if (hub_bridge_mode() == HUB_BRIDGE_LAN) {
+        // Quando ha token do ChatGPT na placa, respond() preserva memoria de conversas,
+        // turnos recentes e todas as ferramentas locais; a ponte Lumen fica como fallback sem token.
+        if (!HAVE_TOKEN && hub_bridge_mode() == HUB_BRIDGE_LAN) {
             char *b_heard = heap_caps_calloc(1, HEARD_MAX, MALLOC_CAP_SPIRAM);
             char *b_ans = heap_caps_calloc(1, ANSWER_MAX, MALLOC_CAP_SPIRAM);
             bool used_bridge = false;
@@ -988,6 +1004,7 @@ static void ai_task(void *arg)
                 if (used_bridge && b_ans[0]) {
                     set_answer(b_ans);
                     set_state(AI_DONE);
+                    memory_add_turn(b_heard, b_ans);
                     sdcard_store_append_turn(mochi_character_name(mochi_get_character()), b_heard, b_ans);
                     ESP_LOGI(TAG, "ponte Lumen respondeu em %d ms", (int)((esp_timer_get_time() - t0) / 1000));
                     free(b_heard);
@@ -1064,16 +1081,17 @@ static void ai_task(void *arg)
                  (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
         set_state(AI_DONE);
 
-        if (!s_req_pending) {
-            char *ans_copy = heap_caps_malloc(ANSWER_MAX, MALLOC_CAP_SPIRAM);
-            if (ans_copy) {
-                ai_texts(heard, sizeof(heard), ans_copy, ANSWER_MAX);
-                sdcard_store_append_turn(mochi_character_name(mochi_get_character()), heard, ans_copy);
+        char *ans_copy = heap_caps_malloc(ANSWER_MAX, MALLOC_CAP_SPIRAM);
+        if (ans_copy) {
+            ai_texts(heard, sizeof(heard), ans_copy, ANSWER_MAX);
+            memory_add_turn(heard, ans_copy);
+            sdcard_store_append_turn(mochi_character_name(mochi_get_character()), heard, ans_copy);
+            if (!s_req_pending) {
                 s_mem_busy = true;
                 summarize_conversation(heard, ans_copy);
                 s_mem_busy = false;
-                free(ans_copy);
             }
+            free(ans_copy);
         }
     }
 }
