@@ -370,7 +370,8 @@ static char *build_instructions(bool with_tools)
              with_tools
                  ? " Use sempre as ferramentas anotar_tarefa, listar_tarefas, concluir_tarefa, "
                    "agendar_lembrete, configurar_alarme, clima_cidade, trocar_personagem, "
-                   "pesquisar_web, controlar_casa e controlar_musica quando o usuário pedir."
+                   "pesquisar_web, controlar_casa, controlar_musica e buscar_memoria quando o usuário pedir "
+                   "ou perguntar sobre conversas e fatos antigos."
                  : "",
              weather_ctx, tasks_ctx, alarms_ctx, mem_ctx);
     free(tasks_ctx);
@@ -446,6 +447,9 @@ static char *build_request_json(cJSON *input_arr, bool with_tools, const char *o
         static const tool_arg_t a_mus[] = {
             {"acao", "'tocar', 'pausar', 'alternar', 'proxima', 'anterior', 'volume_mais' ou 'volume_menos'", true},
         };
+        static const tool_arg_t a_mem[] = {
+            {"termo", "Palavra-chave do assunto antigo para buscar", true},
+        };
         add_tool_schema_ex(tools, "anotar_tarefa", "Anota uma nova tarefa pendente na lista da placa.", a_add, 1);
         add_tool_schema_ex(tools, "listar_tarefas", "Lista as tarefas atuais guardadas na placa.", NULL, 0);
         add_tool_schema_ex(tools, "concluir_tarefa", "Marca uma tarefa existente como concluída pelo nome ou número.", a_done, 1);
@@ -456,6 +460,7 @@ static char *build_request_json(cJSON *input_arr, bool with_tools, const char *o
         add_tool_schema_ex(tools, "pesquisar_web", "Pesquisa informações gerais na web em português.", a_web, 1);
         add_tool_schema_ex(tools, "controlar_casa", "Lista ou aciona aparelhos da casa no Home Assistant.", a_casa, 2);
         add_tool_schema_ex(tools, "controlar_musica", "Controla reprodução de música/mídia ou volume do alto-falante.", a_mus, 1);
+        add_tool_schema_ex(tools, "buscar_memoria", "Busca fatos e conversas antigas no histórico do cartão SD e da memória.", a_mem, 1);
     }
     cJSON_AddBoolToObject(req, "stream", true);
     cJSON_AddBoolToObject(req, "store", false);
@@ -718,6 +723,14 @@ static void exec_tool_call(sse_ctx_t *ctx, cJSON *item)
         cJSON_AddBoolToObject(res, "ok", ok);
         cJSON_AddStringToObject(res, "musica", mbuf);
         append_fallback(ctx, mbuf);
+    } else if (strcmp(name, "buscar_memoria") == 0) {
+        const char *termo = args ? cJSON_GetStringValue(cJSON_GetObjectItem(args, "termo")) : NULL;
+        char *mbuf = heap_caps_malloc(768, MALLOC_CAP_SPIRAM);
+        int cnt = (mbuf && termo) ? memory_search(termo, mbuf, 768) : 0;
+        cJSON_AddBoolToObject(res, "ok", cnt > 0);
+        cJSON_AddStringToObject(res, "resultados", cnt > 0 ? mbuf : "Nada encontrado no histórico.");
+        append_fallback(ctx, cnt > 0 ? mbuf : "Não encontrei nada sobre isso no histórico.");
+        free(mbuf);
     } else {
         cJSON_AddBoolToObject(res, "ok", false);
         cJSON_AddStringToObject(res, "erro", "ferramenta desconhecida");

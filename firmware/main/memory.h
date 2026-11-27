@@ -21,5 +21,6 @@ bool memory_add(const char *summary);
 void memory_add_turn(const char *user_text, const char *assistant_text);
 int memory_get_recent_turns(memory_turn_t *out, int max_turns);
 void memory_format_for_prompt(char *buf, size_t len);
+int memory_search(const char *query, char *out, size_t out_len);
 int memory_dump_lines(char *buf, size_t len);
 void memory_clear_all(void);

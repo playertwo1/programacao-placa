@@ -1,4 +1,5 @@
 #include "memory.h"
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -263,6 +264,47 @@ void memory_format_for_prompt(char *buf, size_t len)
         pos += (size_t)n;
     }
     xSemaphoreGive(s_lock);
+}
+
+int memory_search(const char *query, char *out, size_t out_len)
+{
+    if (!out || out_len == 0) return 0;
+    out[0] = '\0';
+    if (!query || !query[0]) return 0;
+
+    int found = 0;
+    size_t pos = 0;
+    if (s_lock) {
+        char qcopy[64];
+        strlcpy(qcopy, query, sizeof(qcopy));
+        const char *tok = strtok(qcopy, " \t\r\n,.;:?!");
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        for (int i = s_mem_count - 1; i >= 0 && pos + 8 < out_len; i--) {
+            if (!tok) break;
+            bool match = false;
+            for (const char *p = s_items[i]; *p && !match; p++) {
+                size_t k = 0;
+                while (tok[k] && p[k] &&
+                       tolower((unsigned char)p[k]) == tolower((unsigned char)tok[k])) {
+                    k++;
+                }
+                if (!tok[k]) match = true;
+            }
+            if (match) {
+                int n = snprintf(out + pos, out_len - pos, "- %s\n", s_items[i]);
+                if (n > 0 && (size_t)n < out_len - pos) {
+                    pos += (size_t)n;
+                    found++;
+                }
+            }
+        }
+        xSemaphoreGive(s_lock);
+    }
+
+    if (pos + 24 < out_len) {
+        found += sdcard_store_search_turns(query, out + pos, out_len - pos);
+    }
+    return found;
 }
 
 int memory_dump_lines(char *buf, size_t len)

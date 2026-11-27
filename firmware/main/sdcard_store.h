@@ -22,6 +22,7 @@ void sdcard_get_probe_info(char *fs_out, size_t fs_len, char *name_out, size_t n
 bool sdcard_store_save_json(const char *name, const char *json);
 bool sdcard_store_load_json(const char *name, char *buf, size_t cap);
 bool sdcard_store_append_turn(const char *persona, const char *heard, const char *answer);
+int sdcard_store_search_turns(const char *query, char *out, size_t out_len);
 
 void sdcard_ui_open(void);
 void sdcard_ui_close(void);

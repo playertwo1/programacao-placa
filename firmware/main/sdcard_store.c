@@ -426,6 +426,104 @@ bool sdcard_store_append_turn(const char *persona, const char *heard, const char
     return ok;
 }
 
+static bool ci_has_sub(const char *hay, const char *needle)
+{
+    size_t nlen = strlen(needle);
+    if (nlen == 0) return true;
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
+int sdcard_store_search_turns(const char *query, char *out, size_t out_len)
+{
+    if (!out || out_len == 0) return 0;
+    out[0] = '\0';
+    if (!sdcard_is_mounted() || !query || !query[0]) return 0;
+    ensure_lock();
+    if (!s_lock) return 0;
+
+    char qcopy[96];
+    strlcpy(qcopy, query, sizeof(qcopy));
+    const char *toks[4];
+    int ntok = 0;
+    char *tok = strtok(qcopy, " \t\r\n,.;:?!");
+    while (tok && ntok < 4) {
+        if (strlen(tok) >= 2) toks[ntok++] = tok;
+        tok = strtok(NULL, " \t\r\n,.;:?!");
+    }
+    if (ntok == 0) return 0;
+
+    enum { K_LINE = 640, K_TOP = 4 };
+    char *line = heap_caps_malloc(K_LINE, MALLOC_CAP_SPIRAM);
+    char (*hits)[K_LINE] = heap_caps_malloc(K_TOP * K_LINE, MALLOC_CAP_SPIRAM);
+    int scores[K_TOP] = {0};
+    int count = 0;
+    if (!line || !hits) {
+        free(line);
+        free(hits);
+        return 0;
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    FILE *f = fopen(SD_DIR "/conversas.jsonl", "rb");
+    if (f) {
+        while (fgets(line, K_LINE, f)) {
+            int sc = 0;
+            for (int t = 0; t < ntok; t++) {
+                if (ci_has_sub(line, toks[t])) sc++;
+            }
+            if (sc == 0) continue;
+            if (count < K_TOP) {
+                strlcpy(hits[count], line, K_LINE);
+                scores[count] = sc;
+                count++;
+            } else {
+                // Substitui o item com menor score (ou o mais antigo em empate).
+                int rep = 0;
+                for (int i = 1; i < K_TOP; i++) {
+                    if (scores[i] < scores[rep]) rep = i;
+                }
+                if (sc >= scores[rep]) {
+                    memmove(hits[rep], hits[rep + 1], (size_t)(K_TOP - 1 - rep) * K_LINE);
+                    memmove(&scores[rep], &scores[rep + 1], (size_t)(K_TOP - 1 - rep) * sizeof(int));
+                    strlcpy(hits[K_TOP - 1], line, K_LINE);
+                    scores[K_TOP - 1] = sc;
+                }
+            }
+        }
+        fclose(f);
+    }
+    xSemaphoreGive(s_lock);
+
+    size_t pos = 0;
+    int formatted = 0;
+    for (int i = 0; i < count && pos + 16 < out_len; i++) {
+        cJSON *j = cJSON_Parse(hits[i]);
+        if (!j) continue;
+        const char *h = cJSON_GetStringValue(cJSON_GetObjectItem(j, "heard"));
+        const char *a = cJSON_GetStringValue(cJSON_GetObjectItem(j, "answer"));
+        if (h && h[0]) {
+            int n = snprintf(out + pos, out_len - pos, "- U: %.90s | A: %.110s\n",
+                             h, a ? a : "");
+            if (n > 0 && (size_t)n < out_len - pos) {
+                pos += (size_t)n;
+                formatted++;
+            }
+        }
+        cJSON_Delete(j);
+    }
+    free(line);
+    free(hits);
+    return formatted;
+}
+
 static lv_obj_t *make_lbl(lv_obj_t *parent, const lv_font_t *font, uint32_t hex, const char *txt)
 {
     lv_obj_t *l = lv_label_create(parent);
