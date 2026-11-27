@@ -22,4 +22,4 @@
 ### 3. Decisões abertas e repositórios externos
 - **PC (`U1.2`, `V6`, `V8.2`):** decidir se `tools/tokenserver/tokenserver.py` e `tools/lumen_bridge/bridge.py` rodam pelo Agendador de Tarefas do Windows ou embutidos no app `coucou`/`lumen`, e ativar `tools/tokenserver/hook.py` em `~/.claude/settings.json` quando desejar aprovar comandos pela placa.
 - **Agenda (`V9.3`):** confirmar se o calendário definitivo é o Google Agenda e configurar a URL ICS privada (`npx wrangler secret put GCAL_ICS_URL`) no Worker.
-- **Apps externos (`V6`, `V7`, `V12`):** conectar o cliente BLE no app Android `segundamente` ao serviço GATT `6e400001-b5a3-f393-e0a9-e50e24dcca9e` e, se quiser controle real de casa, preencher `ha_url` + `ha_token` do Home Assistant no portal da placa.
+- **Apps externos (`V6`, `V7`, `V12`):** publicados em 27/11/2026: `casaviva` (`42b3307`, endpoints REST do Home Assistant), `segundamente` (`737c7f73`, cliente BLE F16 com testes de unidade/widget; build Gradle e S25 `NOT_RUN`) e `coucou` (`1bcdfb47`, L9, por outra sessão). Falta validar o BLE no S25 com a placa e, se quiser controle real de casa, preencher `ha_url` + `ha_token` no portal da placa.
