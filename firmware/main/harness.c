@@ -468,6 +468,42 @@ static void handle_line(const char *line)
     } else if (strcmp(line, "portal off") == 0) {
         portal_stop();
         usj_printf("OK portal off\n");
+    } else if (strcmp(line, "hub status") == 0) {
+        char u[128] = "", b[128] = "", r[128] = "";
+        hub_get_urls(u, sizeof(u), b, sizeof(b), r, sizeof(r));
+        usj_printf("OK hub b_url=%s u_url=%s r_url=%s paired=%d mode=%s code=%s\n",
+                   b[0] ? b : "none", u[0] ? u : "none", r[0] ? r : "none",
+                   hub_is_paired() ? 1 : 0, hub_bridge_mode_label(), hub_pair_code());
+    } else if (strncmp(line, "hub set ", 8) == 0) {
+        const char *args = line + 8;
+        char b[128] = "", u[160] = "";
+        const char *sp = strchr(args, ' ');
+        if (sp) {
+            size_t bl = (size_t)(sp - args);
+            if (bl >= sizeof(b)) bl = sizeof(b) - 1;
+            memcpy(b, args, bl);
+            b[bl] = '\0';
+            strlcpy(u, sp + 1, sizeof(u));
+        } else {
+            strlcpy(b, args, sizeof(b));
+            snprintf(u, sizeof(u), "%s/api/tokens", b);
+        }
+        hub_set_urls(u, b, NULL, NULL);
+        usj_printf("OK hub set b_url=%s u_url=%s\n", b, u);
+    } else if (strncmp(line, "hub relay ", 10) == 0) {
+        const char *args = line + 10;
+        const char *sp = strchr(args, ' ');
+        if (!sp || !sp[1]) {
+            usj_printf("ERR hub_relay_args\n");
+        } else {
+            char r_url[128] = "";
+            size_t ul = (size_t)(sp - args);
+            if (ul >= sizeof(r_url)) ul = sizeof(r_url) - 1;
+            memcpy(r_url, args, ul);
+            r_url[ul] = '\0';
+            hub_set_urls(NULL, NULL, r_url, sp + 1);
+            usj_printf("OK hub relay r_url=%s\n", r_url);
+        }
     } else if (strcmp(line, "hub test") == 0) {
         char rep[256] = "";
         bool ok = hub_run_self_test(rep, sizeof(rep));
