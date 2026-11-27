@@ -51,3 +51,21 @@ menu "Hub (PC / Relay / Casa)"
         default ""
 
 endmenu
+
+menu "MQTT"
+
+    config MQTT_BROKER_URI
+        string "Broker MQTT (ex.: mqtts://xxxx.s1.eu.hivemq.cloud:8883)"
+        default ""
+        help
+            Vazio = MQTT desligado. Valor padrão: a NVS (portal/harness) tem prioridade.
+
+    config MQTT_USER
+        string "Usuário do broker"
+        default ""
+
+    config MQTT_PASS
+        string "Senha do broker"
+        default ""
+
+endmenu

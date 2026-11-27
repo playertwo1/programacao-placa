@@ -6,16 +6,13 @@
 #include "cJSON.h"
 #include "esp_attr.h"
 #include "esp_log.h"
-#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
-#include "nvs.h"
+#include "persist.h"
 #include "sdcard_store.h"
 
-#define NVS_NS        "memory"
-#define NVS_KEY       "list"
-#define NVS_KEY_TURNS "turns"
-#define NVS_KEY_TBLOB "turns_v2"
+#define ITEMS_JSON_MAX 4096
+#define TURNS_JSON_MAX 16384
 
 static const char *TAG = "memory";
 
@@ -24,11 +21,13 @@ static int s_mem_count = 0;
 static EXT_RAM_BSS_ATTR memory_turn_t s_turns[MEMORY_RECENT_TURNS];
 static int s_turn_count = 0;
 static SemaphoreHandle_t s_lock;
-static esp_timer_handle_t s_save_timer;
+static persist_debounce_t s_save_db;
+static const persist_legacy_t k_legacy_items = { .ns = "memory", .key = "list", .is_blob = false };
+// Turnos: blob "turns_v2" e, mais antigo, string "turns".
+static const persist_legacy_t k_legacy_turns = { .ns = "memory", .key = "turns_v2", .is_blob = true, .key_alt = "turns" };
 
-static void on_save_timer(void *arg)
+static void on_save_timer(void)
 {
-    (void)arg;
     cJSON *arr = cJSON_CreateArray();
     cJSON *tarr = cJSON_CreateArray();
     if (!arr || !tarr) {
@@ -54,90 +53,32 @@ static void on_save_timer(void *arg)
     cJSON_Delete(arr);
     cJSON_Delete(tarr);
 
-    nvs_handle_t h;
-    if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
-        if (json) nvs_set_str(h, NVS_KEY, json);
-        if (tjson) {
-            size_t tsz = strlen(tjson) + 1;
-            if (nvs_set_blob(h, NVS_KEY_TBLOB, tjson, tsz) != ESP_OK) {
-                ESP_LOGW(TAG, "nvs_set_blob turns_v2 falhou (%u bytes)", (unsigned)tsz);
-            }
-        }
-        nvs_commit(h);
-        nvs_close(h);
-    }
     if (json) {
-        sdcard_store_save_json("memory", json);
+        if (persist_save("memory", json)) persist_drop_legacy(&k_legacy_items);
+        else ESP_LOGW(TAG, "falha ao salvar memoria");
         free(json);
     }
     if (tjson) {
-        sdcard_store_save_json("turns", tjson);
+        if (persist_save("turns", tjson)) persist_drop_legacy(&k_legacy_turns);
+        else ESP_LOGW(TAG, "falha ao salvar turnos (%u bytes)", (unsigned)strlen(tjson));
         free(tjson);
     }
 }
 
 static void schedule_save(void)
 {
-    if (s_save_timer) {
-        (void)esp_timer_stop(s_save_timer);
-        esp_timer_start_once(s_save_timer, 80000);
-    }
+    persist_debounce_kick(&s_save_db);
 }
 
 void memory_init(void)
 {
     if (!s_lock) s_lock = xSemaphoreCreateMutex();
-    if (!s_save_timer) {
-        const esp_timer_create_args_t args = {
-            .callback = on_save_timer,
-            .arg = NULL,
-            .dispatch_method = ESP_TIMER_TASK,
-            .name = "mem_save",
-            .skip_unhandled_events = false,
-        };
-        esp_timer_create(&args, &s_save_timer);
-    }
+    persist_debounce_init(&s_save_db, "mem_save", on_save_timer);
 
     s_mem_count = 0;
     s_turn_count = 0;
-    char *json = NULL;
-    char *tjson = NULL;
-    nvs_handle_t h;
-    if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
-        size_t len = 0;
-        if (nvs_get_str(h, NVS_KEY, NULL, &len) == ESP_OK && len > 1 && len < 4096) {
-            json = heap_caps_malloc(len, MALLOC_CAP_SPIRAM);
-            if (json && nvs_get_str(h, NVS_KEY, json, &len) != ESP_OK) {
-                free(json);
-                json = NULL;
-            }
-        }
-        size_t tlen = 0;
-        if (nvs_get_blob(h, NVS_KEY_TBLOB, NULL, &tlen) == ESP_OK && tlen > 1 && tlen < 16384) {
-            tjson = heap_caps_malloc(tlen, MALLOC_CAP_SPIRAM);
-            if (tjson && nvs_get_blob(h, NVS_KEY_TBLOB, tjson, &tlen) != ESP_OK) {
-                free(tjson);
-                tjson = NULL;
-            }
-        } else if (nvs_get_str(h, NVS_KEY_TURNS, NULL, &tlen) == ESP_OK && tlen > 1 && tlen < 8192) {
-            tjson = heap_caps_malloc(tlen, MALLOC_CAP_SPIRAM);
-            if (tjson && nvs_get_str(h, NVS_KEY_TURNS, tjson, &tlen) != ESP_OK) {
-                free(tjson);
-                tjson = NULL;
-            }
-        }
-        nvs_close(h);
-    }
-    if (!json) {
-        char *sd = heap_caps_malloc(4096, MALLOC_CAP_SPIRAM);
-        if (sd && sdcard_store_load_json("memory", sd, 4096)) json = sd;
-        else free(sd);
-    }
-    if (!tjson) {
-        char *sd = heap_caps_malloc(16384, MALLOC_CAP_SPIRAM);
-        if (sd && sdcard_store_load_json("turns", sd, 16384)) tjson = sd;
-        else free(sd);
-    }
+    char *json = persist_load("memory", ITEMS_JSON_MAX, &k_legacy_items);
+    char *tjson = persist_load("turns", TURNS_JSON_MAX, &k_legacy_turns);
     if (json) {
         cJSON *arr = cJSON_Parse(json);
         if (cJSON_IsArray(arr)) {
@@ -175,21 +116,9 @@ void memory_init(void)
 
 const char *persona_card_for(int char_idx)
 {
-    switch (char_idx) {
-    case 1:
-        return "Você é Sprout, companheiro curioso, leve e encorajador da mesa do usuário (estilo Segunda Mente). "
-               "Ajuda a tirar ideias e tarefas do papel com energia tranquila e objetiva.";
-    case 2:
-        return "Você é Peach, companheiro gentil, atento e prático da mesa do usuário (estilo Segunda Mente). "
-               "Cuida das prioridades do dia com clareza calorosa e simples.";
-    case 3:
-        return "Você é Nimbus, companheiro sereno, observador e conciso da mesa do usuário (estilo Segunda Mente). "
-               "Prefere respostas enxutas, calmas e precisas.";
-    case 0:
-    default:
-        return "Você é Mochi, companheiro calmo, acolhedor e direto da mesa do usuário (estilo Segunda Mente). "
-               "Organiza ideias sem pressa e fala sem enrolação.";
-    }
+    (void)char_idx;  // só existe o Mochi
+    return "Você é Mochi, companheiro calmo, acolhedor e direto da mesa do usuário (estilo Segunda Mente). "
+           "Organiza ideias sem pressa e fala sem enrolação.";
 }
 
 int memory_count(void)

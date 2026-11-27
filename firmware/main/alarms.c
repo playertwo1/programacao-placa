@@ -6,17 +6,14 @@
 #include "cJSON.h"
 #include "esp_attr.h"
 #include "esp_log.h"
-#include "esp_timer.h"
 #include "fonts.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "lvgl.h"
-#include "nvs.h"
-#include "sdcard_store.h"
+#include "persist.h"
 
 #define MAX_ALARMS 12
-#define NVS_NS     "alarms"
-#define NVS_KEY    "list"
+#define JSON_MAX   8192
 
 typedef struct {
     uint32_t id;
@@ -34,7 +31,8 @@ static EXT_RAM_BSS_ATTR alarm_item_t s_alarms[MAX_ALARMS];
 static int s_count = 0;
 static uint32_t s_next_id = 1;
 static SemaphoreHandle_t s_lock;
-static esp_timer_handle_t s_save_timer;
+static persist_debounce_t s_save_db;
+static const persist_legacy_t k_legacy = { .ns = "alarms", .key = "list", .is_blob = false };
 
 static lv_obj_t *s_panel = NULL;
 static lv_obj_t *s_list = NULL;
@@ -79,9 +77,8 @@ static void format_repeat(uint8_t days_mask, char *out, size_t len)
     }
 }
 
-static void on_save_timer(void *arg)
+static void on_save_timer(void)
 {
-    (void)arg;
     cJSON *root = cJSON_CreateObject();
     if (!root) return;
 
@@ -105,59 +102,25 @@ static void on_save_timer(void *arg)
     cJSON_Delete(root);
     if (!json) return;
 
-    nvs_handle_t h;
-    if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_str(h, NVS_KEY, json);
-        nvs_commit(h);
-        nvs_close(h);
-    }
-    sdcard_store_save_json("alarms", json);
+    if (persist_save("alarms", json)) persist_drop_legacy(&k_legacy);
+    else ESP_LOGW(TAG, "falha ao salvar alarmes");
     free(json);
 }
 
 static void schedule_save(void)
 {
-    if (s_save_timer) {
-        (void)esp_timer_stop(s_save_timer);
-        esp_timer_start_once(s_save_timer, 80000);
-    }
+    persist_debounce_kick(&s_save_db);
 }
 
 void alarms_init(void)
 {
     if (!s_lock) s_lock = xSemaphoreCreateMutex();
-    if (!s_save_timer) {
-        const esp_timer_create_args_t args = {
-            .callback = on_save_timer,
-            .arg = NULL,
-            .dispatch_method = ESP_TIMER_TASK,
-            .name = "alarms_save",
-            .skip_unhandled_events = false,
-        };
-        esp_timer_create(&args, &s_save_timer);
-    }
+    persist_debounce_init(&s_save_db, "alarms_save", on_save_timer);
 
     s_count = 0;
     s_next_id = 1;
 
-    char *json = NULL;
-    nvs_handle_t h;
-    if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
-        size_t len = 0;
-        if (nvs_get_str(h, NVS_KEY, NULL, &len) == ESP_OK && len > 1 && len < 8192) {
-            json = heap_caps_malloc(len, MALLOC_CAP_SPIRAM);
-            if (json && nvs_get_str(h, NVS_KEY, json, &len) != ESP_OK) {
-                free(json);
-                json = NULL;
-            }
-        }
-        nvs_close(h);
-    }
-    if (!json) {
-        char *sd = heap_caps_malloc(8192, MALLOC_CAP_SPIRAM);
-        if (sd && sdcard_store_load_json("alarms", sd, 8192)) json = sd;
-        else free(sd);
-    }
+    char *json = persist_load("alarms", JSON_MAX, &k_legacy);
     if (json) {
         cJSON *root = cJSON_Parse(json);
         if (root) {

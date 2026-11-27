@@ -5,13 +5,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "ble_bridge.h"
 #include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "extras.h"
 #include "hub.h"
-#include "mochi_ui.h"
+#include "mqtt_link.h"
 #include "net.h"
 #include "weather.h"
 
@@ -87,7 +86,10 @@ static esp_err_t handle_get_root(httpd_req_t *req)
     html_escape(r_url, r_esc, sizeof(r_esc));
     html_escape(ha_url, ha_esc, sizeof(ha_esc));
 
-    int cur_char = mochi_get_character();
+    char m_uri[128] = {0}, m_user[64] = {0}, m_uri_esc[256] = {0}, m_user_esc[128] = {0};
+    mqtt_link_get_broker(m_uri, sizeof(m_uri), m_user, sizeof(m_user));
+    html_escape(m_uri, m_uri_esc, sizeof(m_uri_esc));
+    html_escape(m_user, m_user_esc, sizeof(m_user_esc));
 
     char *html = heap_caps_malloc(4096, MALLOC_CAP_SPIRAM);
     if (!html) {
@@ -119,13 +121,6 @@ static esp_err_t handle_get_root(httpd_req_t *req)
         "<input name=\"pass\" type=\"password\" maxlength=\"64\" placeholder=\"Deixe vazio para manter\">"
         "<label>Cidade do clima</label>"
         "<input name=\"city\" maxlength=\"63\" value=\"%s\">"
-        "<label>Personagem</label>"
-        "<select name=\"char_idx\">"
-        "<option value=\"0\"%s>Mochi</option>"
-        "<option value=\"1\"%s>Sprout</option>"
-        "<option value=\"2\"%s>Peach</option>"
-        "<option value=\"3\"%s>Nimbus</option>"
-        "</select>"
         "<label>Tokenserver PC (U1)</label>"
         "<input name=\"usage_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://192.168.1.10:8737/api/tokens\">"
         "<label>Ponte Lumen PC (V6)</label>"
@@ -138,14 +133,15 @@ static esp_err_t handle_get_root(httpd_req_t *req)
         "<input name=\"ha_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://homeassistant.local:8123\">"
         "<label>Token Home Assistant (write-only)</label>"
         "<input name=\"ha_token\" type=\"password\" maxlength=\"255\" placeholder=\"Deixe vazio para manter\">"
+        "<label>Broker MQTT (URI)</label>"
+        "<input name=\"mqtt_uri\" maxlength=\"127\" value=\"%s\" placeholder=\"mqtts://host.hivemq.cloud:8883\">"
+        "<label>Usuário MQTT</label>"
+        "<input name=\"mqtt_user\" maxlength=\"63\" value=\"%s\">"
+        "<label>Senha MQTT (write-only)</label>"
+        "<input name=\"mqtt_pass\" type=\"password\" maxlength=\"95\" placeholder=\"Deixe vazio para manter\">"
         "<button type=\"submit\">Salvar</button>"
         "</form></div></body></html>",
-        city_esc,
-        cur_char == 0 ? " selected" : "",
-        cur_char == 1 ? " selected" : "",
-        cur_char == 2 ? " selected" : "",
-        cur_char == 3 ? " selected" : "",
-        u_esc, b_esc, r_esc, ha_esc);
+        city_esc, u_esc, b_esc, r_esc, ha_esc, m_uri_esc, m_user_esc);
 
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     if (n > 0 && n < 4096) {
@@ -186,16 +182,18 @@ static esp_err_t handle_post_save(httpd_req_t *req)
     char *ssid = heap_caps_calloc(1, 65, MALLOC_CAP_SPIRAM);
     char *pass = heap_caps_calloc(1, 65, MALLOC_CAP_SPIRAM);
     char *city = heap_caps_calloc(1, 65, MALLOC_CAP_SPIRAM);
-    char *char_idx_str = heap_caps_calloc(1, 16, MALLOC_CAP_SPIRAM);
+    char *m_uri = heap_caps_calloc(1, 128, MALLOC_CAP_SPIRAM);
+    char *m_user = heap_caps_calloc(1, 64, MALLOC_CAP_SPIRAM);
+    char *m_pass = heap_caps_calloc(1, 96, MALLOC_CAP_SPIRAM);
     char *u_url = heap_caps_calloc(1, 128, MALLOC_CAP_SPIRAM);
     char *b_url = heap_caps_calloc(1, 128, MALLOC_CAP_SPIRAM);
     char *r_url = heap_caps_calloc(1, 128, MALLOC_CAP_SPIRAM);
     char *r_key = heap_caps_calloc(1, 128, MALLOC_CAP_SPIRAM);
     char *ha_url = heap_caps_calloc(1, 128, MALLOC_CAP_SPIRAM);
     char *ha_tok = heap_caps_calloc(1, 256, MALLOC_CAP_SPIRAM);
-    bool has_hub_fields = false, has_ha_fields = false;
+    bool has_hub_fields = false, has_ha_fields = false, has_mqtt = false;
 
-    if (ssid && pass && city && char_idx_str && u_url && b_url && r_url && r_key && ha_url && ha_tok) {
+    if (ssid && pass && city && m_uri && m_user && m_pass && u_url && b_url && r_url && r_key && ha_url && ha_tok) {
         char *saveptr = NULL;
         for (char *pair = strtok_r(body, "&", &saveptr);
              pair != NULL;
@@ -211,7 +209,9 @@ static esp_err_t handle_post_save(httpd_req_t *req)
             if (strcmp(key, "ssid") == 0) strlcpy(ssid, val, 65);
             else if (strcmp(key, "pass") == 0) strlcpy(pass, val, 65);
             else if (strcmp(key, "city") == 0) strlcpy(city, val, 65);
-            else if (strcmp(key, "char_idx") == 0) strlcpy(char_idx_str, val, 16);
+            else if (strcmp(key, "mqtt_uri") == 0) { strlcpy(m_uri, val, 128); has_mqtt = true; }
+            else if (strcmp(key, "mqtt_user") == 0) strlcpy(m_user, val, 64);
+            else if (strcmp(key, "mqtt_pass") == 0) strlcpy(m_pass, val, 96);
             else if (strcmp(key, "usage_url") == 0) { strlcpy(u_url, val, 128); has_hub_fields = true; }
             else if (strcmp(key, "bridge_url") == 0) { strlcpy(b_url, val, 128); has_hub_fields = true; }
             else if (strcmp(key, "relay_url") == 0) { strlcpy(r_url, val, 128); has_hub_fields = true; }
@@ -221,14 +221,7 @@ static esp_err_t handle_post_save(httpd_req_t *req)
         }
 
         if (city[0]) weather_request_city(city);
-        if (char_idx_str[0]) {
-            char *end = NULL;
-            long idx = strtol(char_idx_str, &end, 10);
-            if (end != char_idx_str && *end == '\0' && idx >= 0 && idx <= 3 &&
-                idx < mochi_character_count()) {
-                mochi_set_character((int)idx);
-            }
-        }
+        if (has_mqtt) mqtt_link_set_broker(m_uri, m_user, m_pass);  // senha vazia mantem a atual
         if (has_hub_fields) {
             hub_set_urls(u_url, b_url, r_url, r_key[0] ? r_key : NULL);
         }
@@ -237,7 +230,7 @@ static esp_err_t handle_post_save(httpd_req_t *req)
         }
         if (ssid[0]) net_connect_new(ssid, pass);
     }
-    free(body); free(ssid); free(pass); free(city); free(char_idx_str);
+    free(body); free(ssid); free(pass); free(city); free(m_uri); free(m_user); free(m_pass);
     free(u_url); free(b_url); free(r_url); free(r_key); free(ha_url); free(ha_tok);
 
     static const char *resp_html =
@@ -263,10 +256,8 @@ bool portal_start(bool with_softap)
 {
     if (s_srv) return true;
 
-    if (with_softap) ble_bridge_pause_for_ap(true);
     if (with_softap && !net_ap_start("SegundaMente-Placa")) {
         ESP_LOGW(TAG, "falha ao iniciar SoftAP");
-        ble_bridge_pause_for_ap(false);
         return false;
     }
 
@@ -278,7 +269,6 @@ bool portal_start(bool with_softap)
         s_srv = NULL;
         if (with_softap) {
             net_ap_stop();
-            ble_bridge_pause_for_ap(false);
         }
         return false;
     }
@@ -307,7 +297,6 @@ void portal_stop(void)
         s_srv = NULL;
     }
     net_ap_stop();
-    ble_bridge_pause_for_ap(false);
     ESP_LOGI(TAG, "portal parado");
 }
 

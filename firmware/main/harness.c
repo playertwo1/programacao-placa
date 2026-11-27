@@ -12,7 +12,7 @@
 #include "ai.h"
 #include "alarms.h"
 #include "audio.h"
-#include "ble_bridge.h"
+#include "notif_ui.h"
 #include "bsp/esp-bsp.h"
 #include "driver/gpio.h"
 #include "driver/usb_serial_jtag.h"
@@ -22,10 +22,15 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
+#include "nvs.h"
+#include <dirent.h>
+#include <sys/stat.h>
 #include "extras.h"
 #include "fonts.h"
 #include "hub.h"
+#include "crypto_box.h"
 #include "memory.h"
+#include "mqtt_link.h"
 #include "mochi_ui.h"
 #include "net.h"
 #include "portal.h"
@@ -77,6 +82,16 @@ static void usj_write_all(const void *data, size_t len)
         p += n;
         len -= (size_t)n;
     }
+}
+
+static volatile int s_rec_test_samples = -1, s_rec_test_pre, s_rec_test_rate = 1;
+
+static void rec_test_cb(const int16_t *pcm, int samples, int rate)
+{
+    (void)pcm;
+    s_rec_test_pre = audio_preroll_samples();
+    s_rec_test_rate = rate > 0 ? rate : 1;
+    s_rec_test_samples = samples;
 }
 
 static void usj_printf(const char *fmt, ...)
@@ -259,7 +274,7 @@ static void close_all_overlays(void)
     hub_usage_ui_close();
     hub_agent_ui_close();
     hub_pair_ui_close();
-    ble_notif_ui_close();
+    notif_ui_close();
     extras_ui_close_all();
     settings_ui_close();
 }
@@ -397,6 +412,29 @@ static void handle_line(const char *line)
                    ui_alert_active() ? 1 : 0,
                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                    (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+    } else if (strcmp(line, "persist") == 0) {
+        DIR *d = opendir("/data");
+        int nfiles = 0;
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL) {
+                char path[300];
+                struct stat st;
+                snprintf(path, sizeof(path), "/data/%s", de->d_name);
+                if (stat(path, &st) == 0) {
+                    usj_printf("file %s %ld\n", de->d_name, (long)st.st_size);
+                    nfiles++;
+                }
+            }
+            closedir(d);
+        }
+        uint64_t ftotal = 0, ffree = 0;
+        esp_vfs_fat_info("/data", &ftotal, &ffree);
+        nvs_stats_t ns = {0};
+        esp_err_t ne = nvs_get_stats(NULL, &ns);
+        usj_printf("OK persist files=%d fat_free_kb=%llu fat_total_kb=%llu nvs_used=%u nvs_free=%u nvs_total=%u nvs_err=%d\n",
+                   nfiles, (unsigned long long)(ffree / 1024), (unsigned long long)(ftotal / 1024),
+                   (unsigned)ns.used_entries, (unsigned)ns.free_entries, (unsigned)ns.total_entries, (int)ne);
     } else if (strcmp(line, "alarms clear") == 0) {
         alarms_clear_all();
         usj_printf("OK alarms cleared\n");
@@ -470,14 +508,72 @@ static void handle_line(const char *line)
     } else if (strcmp(line, "portal off") == 0) {
         portal_stop();
         usj_printf("OK portal off\n");
+    } else if (strcmp(line, "mqtt") == 0) {
+        mqtt_link_status_t st;
+        mqtt_link_status(&st);
+        char rm[16] = "";
+        mqtt_link_room(rm, sizeof(rm));
+        usj_printf("OK mqtt connected=%d broker=%s room=%s rx=%u tx=%u err=%s unsynced=%d tombstones=%d\n",
+                   st.connected ? 1 : 0, st.host[0] ? st.host : "none", rm, (unsigned)st.rx, (unsigned)st.tx,
+                   st.last_error[0] ? st.last_error : "none", tasks_unsynced_count(false), tasks_tombstone_count());
+    } else if (strncmp(line, "mqtt set ", 9) == 0) {
+        char uri[128] = "", user[64] = "", pass[96] = "";
+        int n = sscanf(line + 9, "%127s %63s %95s", uri, user, pass);
+        if (n < 1) {
+            usj_printf("ERR mqtt_set_args (mqtt set <uri> <user> <pass>)\n");
+        } else {
+            mqtt_link_set_broker(uri, user, pass);
+            usj_printf("OK mqtt set uri=%s user=%s\n", uri, user);
+        }
+    } else if (strcmp(line, "mqtt selftest") == 0) {
+        char key[72];
+        mqtt_link_key(key, sizeof(key));
+        const char *task_json = "{\"contract_version\":1,\"entity_type\":\"todo\",\"entity_id\":\"selftest-1\","
+                                "\"updated_at\":2000000000,\"payload\":{\"text\":\"Teste\",\"done\":false}}";
+        const char *notif_json = "{\"app\":\"whatsapp\",\"title\":\"Oi\",\"body\":\"Teste\",\"silent\":false}";
+        char *env = heap_caps_malloc(1024, MALLOC_CAP_SPIRAM);
+        char *out = heap_caps_malloc(512, MALLOC_CAP_SPIRAM);
+        char from[16] = "";
+        if (!env || !out) {
+            usj_printf("FAIL mqtt selftest sem memoria\n");
+        } else {
+            bool ok1 = sm_seal(key, "celular", task_json, env, 1024) &&
+                       sm_open(key, env, out, 512, from, sizeof(from)) &&
+                       strcmp(out, task_json) == 0 && strcmp(from, "celular") == 0;
+            usj_printf("%s seal/open tarefa\n", ok1 ? "OK" : "FAIL");
+            bool ok2 = sm_seal(key, "celular", notif_json, env, 1024) &&
+                       sm_open(key, env, out, 512, NULL, 0) && strcmp(out, notif_json) == 0;
+            usj_printf("%s seal/open notif\n", ok2 ? "OK" : "FAIL");
+            bool ok3 = sm_seal(key, "celular", notif_json, env, 1024) &&
+                       !sm_open("chave-errada", env, out, 512, NULL, 0);
+            usj_printf("%s chave errada rejeitada\n", ok3 ? "OK" : "FAIL");
+            bool ok4 = sm_seal(key, "celular", notif_json, env, 1024);
+            char *p = ok4 ? strstr(env, "celular") : NULL;
+            if (p) memcpy(p, "lumen__", 7);  // mesmo tamanho: so o from muda
+            usj_printf("%s from adulterado rejeitado (FAIL esperado na abertura)\n",
+                       (p && !sm_open(key, env, out, 512, NULL, 0)) ? "OK" : "FAIL");
+            char h1[65], h2[65];
+            sm_hmac_hex(key, "voice", h1);
+            sm_hmac_hex(key, "voice", h2);
+            usj_printf("%s hmac %s\n", (strlen(h1) == 64 && strcmp(h1, h2) == 0) ? "OK" : "FAIL", "estavel");
+            // LWW em tarefa temporaria: remoto mais novo vence, empate/velho mantem o local.
+            const char *uid = "selftest-lww";
+            tasks_upsert_remote(uid, "lww base", false, 0, 1000);
+            bool a = !tasks_upsert_remote(uid, "lww velho", false, 0, 900);
+            bool b = !tasks_upsert_remote(uid, "lww empate", false, 0, 1000);
+            bool c = tasks_upsert_remote(uid, "lww novo", true, 0, 1100);
+            usj_printf("%s lww velho=%d empate=%d novo=%d\n", (a && b && c) ? "OK" : "FAIL", a, b, c);
+            bool d = tasks_delete_remote(uid) && !tasks_delete_remote(uid);
+            usj_printf("%s apagar remoto sem tombstone (tomb=%d)\n",
+                       (d && tasks_tombstone_count() == 0) ? "OK" : "FAIL", tasks_tombstone_count());
+        }
+        free(env);
+        free(out);
     } else if (strcmp(line, "hub status") == 0) {
-        char u[128] = "", b[128] = "", r[128] = "", rm[32] = "";
+        char u[128] = "", b[128] = "", r[128] = "";
         hub_get_urls(u, sizeof(u), b, sizeof(b), r, sizeof(r));
-        hub_get_room(rm, sizeof(rm));
-        usj_printf("OK hub b_url=%s u_url=%s r_url=%s room=%s paired=%d mode=%s code=%s\n",
-                   b[0] ? b : "none", u[0] ? u : "none", r[0] ? r : "none",
-                   rm[0] ? rm : "none",
-                   hub_is_paired() ? 1 : 0, hub_bridge_mode_label(), hub_pair_code());
+        usj_printf("OK hub b_url=%s u_url=%s r_url=%s mode=%s\n",
+                   b[0] ? b : "none", u[0] ? u : "none", r[0] ? r : "none", hub_bridge_mode_label());
     } else if (strncmp(line, "hub set ", 8) == 0) {
         const char *args = line + 8;
         char b[128] = "", u[160] = "";
@@ -512,12 +608,6 @@ static void handle_line(const char *line)
         char rep[256] = "";
         bool ok = hub_run_self_test(rep, sizeof(rep));
         usj_printf("%s hub test %s min_int=%u\n", ok ? "OK" : "ERR", rep,
-                   (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
-    } else if (strcmp(line, "ble test") == 0) {
-        char rep[256] = "";
-        bool ok = ble_bridge_run_self_test(rep, sizeof(rep));
-        usj_printf("%s ble test %s free_int=%u min_int=%u\n", ok ? "OK" : "ERR", rep,
-                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                    (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
     } else if (strcmp(line, "extras test") == 0) {
         char *w = heap_caps_calloc(1, 512, MALLOC_CAP_SPIRAM);
@@ -586,6 +676,83 @@ static void handle_line(const char *line)
                        arr[i].first_ms, arr[i].total_ms);
         }
         usj_printf("OK timings count=%d\n", count);
+    } else if (strcmp(line, "rec test") == 0) {
+        // Grava 1 s sem enviar à IA e confere o pré-roll (~500 ms antes do início).
+        s_rec_test_samples = -1;
+        if (!audio_record_start(rec_test_cb)) {
+            usj_printf("ERR busy\n");
+            return;
+        }
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        audio_record_stop();
+        for (int i = 0; i < 40 && s_rec_test_samples < 0; i++) vTaskDelay(pdMS_TO_TICKS(50));
+        if (s_rec_test_samples < 0) {
+            usj_printf("ERR timeout\n");
+            return;
+        }
+        usj_printf("OK rec total_ms=%d preroll_ms=%d held_ms=%d\n",
+                   s_rec_test_samples * 1000 / s_rec_test_rate,
+                   s_rec_test_pre * 1000 / s_rec_test_rate,
+                   (s_rec_test_samples - s_rec_test_pre) * 1000 / s_rec_test_rate);
+    } else if (strncmp(line, "tts_get ", 8) == 0) {
+        // Baixa um WAV pela rede local direto para o cartão (sem passar áudio pela USB serial).
+        const char *url = line + 8;
+        const char *dst = BSP_SD_MOUNT_POINT "/tts_test.wav";
+        if (!net_connected()) {
+            usj_printf("ERR tts_get wifi_off\n");
+            return;
+        }
+        if (!sdcard_is_mounted()) sdcard_store_rescan();
+        if (!sdcard_is_mounted()) {
+            usj_printf("ERR tts_get sd_off\n");
+            return;
+        }
+        int64_t t0 = esp_timer_get_time();
+        esp_http_client_config_t cfg = {.url = url, .timeout_ms = 10000, .buffer_size = 4096};
+        esp_http_client_handle_t c = esp_http_client_init(&cfg);
+        // Buffer interno com DMA: o SDMMC grava direto, sem picar em setores pela PSRAM.
+        uint8_t *buf = heap_caps_malloc(4096, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+        FILE *f = NULL;
+        int st = -1, total = 0;
+        long clen = -1;
+        bool ok = false;
+        if (c && buf && esp_http_client_open(c, 0) == ESP_OK) {
+            clen = esp_http_client_fetch_headers(c);
+            st = esp_http_client_get_status_code(c);
+            if (st == 200) f = fopen(dst, "wb");
+            if (f) {
+                ok = true;
+                uint32_t h = 2166136261u;
+                for (;;) {
+                    int n = esp_http_client_read(c, (char *)buf, 4096);
+                    if (n < 0) { ok = false; break; }
+                    if (n == 0) {
+                        if (esp_http_client_is_complete_data_received(c)) break;
+                        ok = false;
+                        break;
+                    }
+                    for (int i = 0; i < n; i++) { h ^= buf[i]; h *= 16777619u; }
+                    if (fwrite(buf, 1, (size_t)n, f) != (size_t)n) { ok = false; break; }
+                    total += n;
+                }
+                if (fclose(f) != 0) ok = false;
+                if (clen > 0 && total != clen) ok = false;
+                if (ok) {
+                    usj_printf("OK tts_get bytes=%d fnv=%08x ms=%d\n", total, (unsigned)h,
+                               (int)((esp_timer_get_time() - t0) / 1000));
+                }
+            }
+        }
+        if (c) {
+            esp_http_client_close(c);
+            esp_http_client_cleanup(c);
+        }
+        heap_caps_free(buf);
+        if (!ok) usj_printf("ERR tts_get status=%d len=%ld got=%d\n", st, clen, total);
+    } else if (strncmp(line, "play_wav", 8) == 0) {
+        const char *path = line[8] == ' ' ? line + 9 : BSP_SD_MOUNT_POINT "/tts_test.wav";
+        if (audio_play_wav_file(path)) usj_printf("OK play_wav %s\n", path);
+        else usj_printf("ERR play_wav busy\n");
     } else if (strncmp(line, "ask ", 4) == 0) {
         if (ai_ask_text(line + 4)) usj_printf("OK ask\n");
         else usj_printf("ERR busy_or_off\n");
@@ -654,7 +821,7 @@ static void handle_line(const char *line)
             else if (strcmp(m, "agent_turn") == 0) hub_agent_ui_preview(false, false);
             else if (strcmp(m, "agent_approve") == 0) hub_agent_ui_preview(true, true);
             else if (strcmp(m, "pair") == 0) hub_pair_ui_open();
-            else if (strcmp(m, "notif") == 0) ble_notif_set_preview();
+            else if (strcmp(m, "notif") == 0) notif_ui_set_preview();
             else if (strcmp(m, "music") == 0) extras_set_preview(0);
             else if (strcmp(m, "home") == 0) extras_set_preview(1);
             else if (strcmp(m, "web") == 0) extras_set_preview(2);

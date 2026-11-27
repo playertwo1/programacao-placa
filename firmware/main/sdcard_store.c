@@ -1,6 +1,7 @@
 // Detecção, espelho opcional em FAT32 e formatação segura sob confirmação do cartão SD (V11).
 // Nunca formata o cartão automaticamente no boot; a NVS da flash permanece como fallback seguro.
 #include "sdcard_store.h"
+#include "util.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -426,21 +427,6 @@ bool sdcard_store_append_turn(const char *persona, const char *heard, const char
     return ok;
 }
 
-static bool ci_has_sub(const char *hay, const char *needle)
-{
-    size_t nlen = strlen(needle);
-    if (nlen == 0) return true;
-    for (const char *p = hay; *p; p++) {
-        size_t i = 0;
-        while (i < nlen && p[i] &&
-               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
-            i++;
-        }
-        if (i == nlen) return true;
-    }
-    return false;
-}
-
 int sdcard_store_search_turns(const char *query, char *out, size_t out_len)
 {
     if (!out || out_len == 0) return 0;
@@ -477,7 +463,7 @@ int sdcard_store_search_turns(const char *query, char *out, size_t out_len)
         while (fgets(line, K_LINE, f)) {
             int sc = 0;
             for (int t = 0; t < ntok; t++) {
-                if (ci_has_sub(line, toks[t])) sc++;
+                if (str_contains_ci(line, toks[t])) sc++;
             }
             if (sc == 0) continue;
             if (count < K_TOP) {

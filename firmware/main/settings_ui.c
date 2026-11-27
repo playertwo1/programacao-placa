@@ -7,6 +7,7 @@
 #include "bsp/esp-bsp.h"
 #include "fonts.h"
 #include "hub.h"
+#include "mqtt_link.h"
 #include "lvgl.h"
 #include "mochi_ui.h"
 #include "net.h"
@@ -248,9 +249,8 @@ void settings_ui_open(void)
     else strlcpy(wifi_sub, "Desconectado", sizeof(wifi_sub));
 
     char pair_sub[64];
-    bool paired = hub_is_paired();
-    snprintf(pair_sub, sizeof(pair_sub), "%s · %s",
-             hub_bridge_mode_label(), paired ? "Pareado" : "Não pareado");
+    bool paired = mqtt_link_connected();
+    snprintf(pair_sub, sizeof(pair_sub), "MQTT · %s", mqtt_link_state_text());
 
     char av_sub[48];
     snprintf(av_sub, sizeof(av_sub), "Volume %d%% · Brilho %d%%", audio_get_volume(), s_brightness);
@@ -260,7 +260,7 @@ void settings_ui_open(void)
     else snprintf(sd_sub, sizeof(sd_sub), "Cartão · %s", sdcard_status_short());
 
     add_item_card(s_panel, "Wi-Fi e Portal", wifi_sub, w_ok ? 0xE99A3D : 0x85817B, 86, on_wifi);
-    add_item_card(s_panel, "Pareamento Lumen", pair_sub, paired ? 0xE99A3D : 0x85817B, 148, on_pair);
+    add_item_card(s_panel, "Pareamento (QR)", pair_sub, paired ? 0xE99A3D : 0x85817B, 148, on_pair);
     add_item_card(s_panel, "Personagem", "Escolher mascote e reações", 0x85817B, 210, on_char);
     add_item_card(s_panel, "Som e Brilho", av_sub, 0x85817B, 272, on_av);
     add_item_card(s_panel, "Tarefas e Alarmes", "Gerenciar lembretes e sync", 0x85817B, 334, on_tasks);

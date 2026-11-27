@@ -16,10 +16,14 @@
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "http_util.h"
+#include "persist.h"
+#include "util.h"
 #include "fonts.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "hub.h"
+#include "mqtt_link.h"
 #include "lvgl.h"
 #include "nvs.h"
 
@@ -57,13 +61,12 @@ static bool s_music_playing = false;
 static int s_music_idx = 0;
 
 static SemaphoreHandle_t s_lock;
-static esp_timer_handle_t s_save_timer;
+static persist_debounce_t s_save_db;
 static lv_obj_t *s_panel = NULL;
 static int s_ui_kind = -1;  // 0=music, 1=home, 2=web
 
-static void on_save_timer(void *arg)
+static void on_save_timer(void)
 {
-    (void)arg;
     char url[128], tok[256];
     xSemaphoreTake(s_lock, portMAX_DELAY);
     strlcpy(url, s_ha_url, sizeof(url));
@@ -82,16 +85,7 @@ static void on_save_timer(void *arg)
 void extras_init(void)
 {
     if (!s_lock) s_lock = xSemaphoreCreateMutex();
-    if (!s_save_timer) {
-        const esp_timer_create_args_t args = {
-            .callback = on_save_timer,
-            .arg = NULL,
-            .dispatch_method = ESP_TIMER_TASK,
-            .name = "extras_save",
-            .skip_unhandled_events = false,
-        };
-        esp_timer_create(&args, &s_save_timer);
-    }
+    persist_debounce_init(&s_save_db, "extras_save", on_save_timer);
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
         size_t l1 = sizeof(s_ha_url), l2 = sizeof(s_ha_tok);
@@ -113,10 +107,7 @@ void extras_set_ha(const char *url, const char *token)
     if (url) strlcpy(s_ha_url, url, sizeof(s_ha_url));
     if (token && token[0]) strlcpy(s_ha_tok, token, sizeof(s_ha_tok));
     xSemaphoreGive(s_lock);
-    if (s_save_timer) {
-        (void)esp_timer_stop(s_save_timer);
-        esp_timer_start_once(s_save_timer, 80000);
-    }
+    persist_debounce_kick(&s_save_db);
 }
 
 void extras_get_ha_url(char *buf, size_t len)
@@ -127,56 +118,6 @@ void extras_get_ha_url(char *buf, size_t len)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     strlcpy(buf, s_ha_url, len);
     xSemaphoreGive(s_lock);
-}
-
-static void url_encode(const char *src, char *dst, size_t cap)
-{
-    static const char hex[] = "0123456789ABCDEF";
-    size_t o = 0;
-    for (size_t i = 0; src[i] && o + 4 < cap; i++) {
-        unsigned char c = (unsigned char)src[i];
-        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
-            dst[o++] = (char)c;
-        } else {
-            dst[o++] = '%';
-            dst[o++] = hex[c >> 4];
-            dst[o++] = hex[c & 0x0F];
-        }
-    }
-    dst[o] = '\0';
-}
-
-static int http_get_psram(const char *url, char **out_buf)
-{
-    *out_buf = NULL;
-    esp_http_client_config_t cfg = {
-        .url = url,
-        .method = HTTP_METHOD_GET,
-        .crt_bundle_attach = esp_crt_bundle_attach,
-        .timeout_ms = 6000,
-        .buffer_size = 2048,
-        .user_agent = "esp32-assistente/0.1 (segundamente)",
-        .keep_alive_enable = false,
-    };
-    esp_http_client_handle_t c = esp_http_client_init(&cfg);
-    if (!c) return -1;
-    int status = -1;
-    if (esp_http_client_open(c, 0) == ESP_OK && esp_http_client_fetch_headers(c) >= 0) {
-        status = esp_http_client_get_status_code(c);
-        char *buf = heap_caps_malloc(HTTP_BUF_MAX, MALLOC_CAP_SPIRAM);
-        if (buf) {
-            int len = 0, n;
-            while (len < HTTP_BUF_MAX - 1 &&
-                   (n = esp_http_client_read(c, buf + len, HTTP_BUF_MAX - 1 - len)) > 0) {
-                len += n;
-            }
-            buf[len] = '\0';
-            *out_buf = buf;
-        }
-    }
-    esp_http_client_cleanup(c);
-    return status;
 }
 
 static void clean_extract(char *s)
@@ -223,7 +164,7 @@ bool extras_web_search(const char *query, char *out_summary, size_t len)
              enc);
 
     char *resp = NULL;
-    int st = http_get_psram(url, &resp);
+    int st = http_request_psram(url, HTTP_METHOD_GET, NULL, NULL, NULL, 0, 6000, &resp, HTTP_BUF_MAX);
     bool ok = false;
     char source[64] = "Wikipedia PT";
 
@@ -244,7 +185,7 @@ bool extras_web_search(const char *query, char *out_summary, size_t len)
     if (!ok) {
         snprintf(url, sizeof(url),
                  "https://api.duckduckgo.com/?q=%s&format=json&no_html=1&skip_disambig=1", enc);
-        st = http_get_psram(url, &resp);
+        st = http_request_psram(url, HTTP_METHOD_GET, NULL, NULL, NULL, 0, 6000, &resp, HTTP_BUF_MAX);
         if (st == 200 && resp) {
             cJSON *root = cJSON_Parse(resp);
             const char *abs = root ? cJSON_GetStringValue(cJSON_GetObjectItem(root, "AbstractText")) : NULL;
@@ -269,21 +210,6 @@ bool extras_web_search(const char *query, char *out_summary, size_t len)
     }
     ESP_LOGI(TAG, "web_search '%s': ok=%d (%s)", query, ok ? 1 : 0, source);
     return ok;
-}
-
-static bool contains_ci(const char *hay, const char *needle)
-{
-    if (!hay || !needle || !needle[0]) return false;
-    size_t nlen = strlen(needle);
-    for (const char *p = hay; *p; p++) {
-        size_t i = 0;
-        while (i < nlen && p[i] &&
-               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
-            i++;
-        }
-        if (i == nlen) return true;
-    }
-    return false;
 }
 
 static bool send_ha_service(const char *ha_url, const char *ha_tok, const char *action, const char *entity)
@@ -345,7 +271,7 @@ bool extras_home_control(const char *action, const char *device, char *out_reply
     int hit = 0;
     if (device && device[0]) {
         for (int i = 0; i < 3; i++) {
-            if (contains_ci(s_devs[i].name, device) || contains_ci(s_devs[i].entity, device)) {
+            if (str_contains_ci(s_devs[i].name, device) || str_contains_ci(s_devs[i].entity, device)) {
                 hit = i;
                 break;
             }
@@ -442,7 +368,13 @@ bool extras_music_control(const char *action, char *out_reply, size_t len)
         s_music_playing = !s_music_playing;
     }
 
-    bool pc = send_pc_media(pc_act);
+    bool pc = false;
+    if (mqtt_link_connected()) {
+        char body[48];
+        snprintf(body, sizeof(body), "{\"action\":\"%s\"}", pc_act);
+        pc = mqtt_link_publish_sealed("pc/midia", body, false);
+    }
+    if (!pc) pc = send_pc_media(pc_act);
     if (out_reply && len) {
         snprintf(out_reply, len, "%s (%s), volume %d%%.",
                  s_music_playing ? k_tracks[s_music_idx][0] : "Pausado",

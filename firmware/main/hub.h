@@ -44,14 +44,9 @@ void hub_get_urls(char *usage_url, size_t ulen,
                   char *relay_url, size_t rlen);
 void hub_get_bridge_url(char *buf, size_t len);
 void hub_get_bridge_key(char *buf, size_t len);
-void hub_get_room(char *buf, size_t len);
 
 hub_bridge_mode_t hub_bridge_mode(void);
 const char *hub_bridge_mode_label(void);
-bool hub_is_paired(void);
-const char *hub_pair_code(void);
-void hub_regen_pair_code(void);
-void hub_revoke_pairing(void);
 
 bool hub_bridge_ask_wav(const uint8_t *wav, int wav_len,
                         char *out_heard, size_t hl,

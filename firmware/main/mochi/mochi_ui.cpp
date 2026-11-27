@@ -9,6 +9,9 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+extern "C" {
+#include "fonts.h"
+}
 
 namespace {
 
@@ -128,6 +131,45 @@ inline uint16_t pack_rgb565(uint8_t r, uint8_t g, uint8_t b)
     return static_cast<uint16_t>(((r & 0xF8u) << 8) | ((g & 0xFCu) << 3) | (b >> 3));
 }
 
+// Retângulo inclusivo (coordenadas locais da imagem); vazio quando x1 < x0
+struct Rect {
+    int x0 = 0, y0 = 0, x1 = -1, y1 = -1;
+    bool empty() const { return x1 < x0 || y1 < y0; }
+};
+
+// Caixa acumulada pelas primitivas durante um draw_mochi_features (já limitada ao buffer)
+Rect g_bbox;
+
+inline Rect rect_union(const Rect &a, const Rect &b)
+{
+    if (a.empty()) return b;
+    if (b.empty()) return a;
+    return Rect{std::min(a.x0, b.x0), std::min(a.y0, b.y0), std::max(a.x1, b.x1), std::max(a.y1, b.y1)};
+}
+
+inline Rect rect_clamp(const Rect &r, int w, int h)
+{
+    if (r.empty()) return Rect{};
+    return Rect{std::max(r.x0, 0), std::max(r.y0, 0), std::min(r.x1, w - 1), std::min(r.y1, h - 1)};
+}
+
+inline void bbox_add(int x0, int y0, int x1, int y1)
+{
+    if (x1 < x0 || y1 < y0) return;
+    g_bbox = rect_union(g_bbox, Rect{x0, y0, x1, y1});
+}
+
+// Restaura do fundo apenas o retângulo (linha a linha). O retângulo deve estar dentro do buffer.
+void restore_rect(uint16_t *fb, const uint16_t *bg, int w, int h, const Rect &r)
+{
+    const Rect c = rect_clamp(r, w, h);
+    if (c.empty()) return;
+    const size_t bytes = static_cast<size_t>(c.x1 - c.x0 + 1) * sizeof(uint16_t);
+    for (int y = c.y0; y <= c.y1; ++y) {
+        std::memcpy(&fb[y * w + c.x0], &bg[y * w + c.x0], bytes);
+    }
+}
+
 inline void blend_pixel(uint16_t *fb, int w, int h, int x, int y,
                         uint8_t sr, uint8_t sg, uint8_t sb, float alpha)
 {
@@ -227,6 +269,7 @@ void fill_ellipse_aa(uint16_t *fb, int w, int h,
     const int x1 = std::min(w - 1, static_cast<int>(std::ceil(cx + bound)));
     const int y0 = std::max(0, static_cast<int>(std::floor(cy - bound)));
     const int y1 = std::min(h - 1, static_cast<int>(std::ceil(cy + bound)));
+    bbox_add(x0, y0, x1, y1);
     const float inv_rx = 1.0f / rx;
     const float inv_ry = 1.0f / ry;
     const float aa_scale = std::min(rx, ry);
@@ -260,6 +303,7 @@ void fill_tongue_in_mouth(uint16_t *fb, int w, int h,
     const int x1 = std::min(w - 1, static_cast<int>(std::ceil(mcx + mrx + 1.0f)));
     const int y0 = std::max(0, static_cast<int>(std::floor(mcy - mry - 1.0f)));
     const int y1 = std::min(h - 1, static_cast<int>(std::ceil(mcy + mry + 1.0f)));
+    bbox_add(x0, y0, x1, y1);
 
     for (int y = y0; y <= y1; ++y) {
         const float my = (static_cast<float>(y) - mcy) / (mry * 0.86f);
@@ -288,6 +332,7 @@ void stroke_segment_aa(uint16_t *fb, int w, int h,
     const int bx1 = std::min(w - 1, static_cast<int>(std::ceil(std::max(x0, x1) + pad)));
     const int by0 = std::max(0, static_cast<int>(std::floor(std::min(y0, y1) - pad)));
     const int by1 = std::min(h - 1, static_cast<int>(std::ceil(std::max(y0, y1) + pad)));
+    bbox_add(bx0, by0, bx1, by1);
     const float vx = x1 - x0;
     const float vy = y1 - y0;
     const float len2 = vx * vx + vy * vy + 1e-6f;
@@ -344,6 +389,7 @@ void stroke_quad_bezier_aa(uint16_t *fb, int w, int h,
     const int bx1 = std::min(w - 1, static_cast<int>(std::ceil(max_x + pad)));
     const int by0 = std::max(0, static_cast<int>(std::floor(min_y - pad)));
     const int by1 = std::min(h - 1, static_cast<int>(std::ceil(max_y + pad)));
+    bbox_add(bx0, by0, bx1, by1);
 
     for (int y = by0; y <= by1; ++y) {
         const float py = static_cast<float>(y);
@@ -539,15 +585,51 @@ void update_anim(DomeAnim &a, float dt)
     a.curious_amt += (target_curious - a.curious_amt) * k_gaze;
 }
 
-void draw_mochi_features(uint16_t *fb, int w, int h,
-                         float cx, float eye_y, float scale,
-                         const DomeAnim &a)
+float face_bob(const DomeAnim &a, float scale)
 {
     const float bob_speed = (a.state == MOCHI_FACE_SPEAKING) ? 3.4f
                           : (a.sleepy_amt > 0.5f) ? 1.05f : 1.75f;
     const float bob_amp = (a.state == MOCHI_FACE_SPEAKING) ? 3.5f
                         : (a.sleepy_amt > 0.5f) ? 4.2f : 2.6f;
-    const float bob = std::sin(a.t * bob_speed) * bob_amp * scale;
+    return std::sin(a.t * bob_speed) * bob_amp * scale;
+}
+
+// Chave de render: valores quantizados que realmente mudam pixels em draw_mochi_features
+struct RenderKey {
+    int16_t v[16];
+    bool operator==(const RenderKey &o) const { return std::memcmp(v, o.v, sizeof(v)) == 0; }
+};
+
+inline int16_t qz(float x, float step)
+{
+    return static_cast<int16_t>(std::lrintf(x / step));
+}
+
+RenderKey make_render_key(const DomeAnim &a, float scale, bool compact)
+{
+    RenderKey k{};
+    k.v[0] = static_cast<int16_t>(static_cast<int>(a.state) | (compact ? 0x100 : 0));
+    k.v[1] = qz(face_bob(a, scale), 0.5f);              // balanço vertical (px)
+    k.v[2] = qz(a.gaze_x * scale, 0.5f);                // olhar (px)
+    k.v[3] = qz(a.gaze_y * scale, 0.5f);
+    k.v[4] = qz(a.eye_open_l, 1.0f / 64.0f);            // abertura das pálpebras
+    k.v[5] = qz(a.eye_open_r, 1.0f / 64.0f);
+    k.v[6] = qz(a.mouth_open, 1.0f / 64.0f);            // boca
+    k.v[7] = qz(a.happy_arcs, 1.0f / 64.0f);
+    k.v[8] = qz(a.sleepy_amt, 1.0f / 64.0f);
+    k.v[9] = qz(a.yawn_amt, 1.0f / 64.0f);
+    k.v[10] = qz(a.curious_amt, 1.0f / 64.0f);
+    // Zzz só aparece com sleepy > 0.30 no modo cheio; fase quantizada em ~0.5 px
+    k.v[11] = (a.sleepy_amt > 0.30f && scale > 0.7f)
+                  ? qz(std::fmod(a.t * 0.38f, 1.0f), 1.0f / 128.0f) : 0;
+    return k;
+}
+
+void draw_mochi_features(uint16_t *fb, int w, int h,
+                         float cx, float eye_y, float scale,
+                         const DomeAnim &a)
+{
+    const float bob = face_bob(a, scale);
 
     const float gx = a.gaze_x * scale;
     const float gy = a.gaze_y * scale;
@@ -715,31 +797,103 @@ void update_face_speech(int64_t now_us)
     }
 }
 
+// Estado de render incremental (chave da última imagem + caixa das features desenhadas)
+struct RenderState {
+    RenderKey key{};
+    bool key_valid = false;   // false força novo render
+    bool full = true;         // true = restaura/invalida o buffer inteiro
+    Rect prev;                // caixa das features do último frame
+};
+RenderState s_face_rs;
+RenderState s_show_rs;
+
+// Renderiza só se a chave mudou. Restaura do fundo apenas a caixa anterior, desenha e
+// invalida a união (anterior + atual) em coordenadas de tela.
+void render_incremental(RenderState &rs, lv_obj_t *img, uint16_t *fb, const uint16_t *bg,
+                        int w, int h, float cx, float eye_y, float scale,
+                        bool compact, const DomeAnim &a)
+{
+    const RenderKey key = make_render_key(a, scale, compact);
+    if (rs.key_valid && !rs.full && key == rs.key) return;
+
+    Rect dirty;
+    if (rs.full) {
+        std::memcpy(fb, bg, static_cast<size_t>(w) * h * sizeof(uint16_t));
+        dirty = Rect{0, 0, w - 1, h - 1};
+    } else {
+        restore_rect(fb, bg, w, h, rs.prev);
+        dirty = rect_clamp(rs.prev, w, h);
+    }
+
+    g_bbox = Rect{};
+    draw_mochi_features(fb, w, h, cx, eye_y, scale, a);
+    const Rect cur = rect_clamp(g_bbox, w, h);
+    rs.prev = cur;
+    rs.key = key;
+    rs.key_valid = true;
+
+    if (rs.full) {
+        rs.full = false;
+        lv_obj_invalidate(img);
+        return;
+    }
+    dirty = rect_union(dirty, cur);
+    if (dirty.empty()) return;
+
+    lv_area_t coords;
+    lv_obj_get_coords(img, &coords);
+    lv_area_t area;
+    area.x1 = coords.x1 + dirty.x0;
+    area.y1 = coords.y1 + dirty.y0;
+    area.x2 = coords.x1 + dirty.x1;
+    area.y2 = coords.y1 + dirty.y1;
+    lv_obj_invalidate_area(img, &area);
+}
+
 void render_face_now()
 {
     if (!s_face_img || !s_face_fb) return;
     if (s_face_compact) {
         if (!s_face_bg_compact) return;
-        std::memcpy(s_face_fb, s_face_bg_compact, static_cast<size_t>(kCompactW) * kCompactH * sizeof(uint16_t));
-        draw_mochi_features(s_face_fb, kCompactW, kCompactH,
-                            kCompactW * 0.5f, 58.0f, 0.42f, s_face_anim);
+        render_incremental(s_face_rs, s_face_img, s_face_fb, s_face_bg_compact, kCompactW, kCompactH,
+                           kCompactW * 0.5f, 58.0f, 0.42f, true, s_face_anim);
     } else {
         if (!s_face_bg_full) return;
-        std::memcpy(s_face_fb, s_face_bg_full, static_cast<size_t>(kFullW) * kFullH * sizeof(uint16_t));
-        draw_mochi_features(s_face_fb, kFullW, kFullH,
-                            kFullW * 0.5f, 174.0f, 1.0f, s_face_anim);
+        render_incremental(s_face_rs, s_face_img, s_face_fb, s_face_bg_full, kFullW, kFullH,
+                           kFullW * 0.5f, 174.0f, 1.0f, false, s_face_anim);
     }
-    lv_obj_invalidate(s_face_img);
 }
 
 void render_showcase_now()
 {
     if (!s_img || !s_fb || !s_bg_show) return;
-    std::memcpy(s_fb, s_bg_show, static_cast<size_t>(kShowW) * kShowH * sizeof(uint16_t));
-    draw_mochi_features(s_fb, kShowW, kShowH,
-                        kShowW * 0.5f, 152.0f, 0.90f, s_show_anim);
-    lv_obj_invalidate(s_img);
+    render_incremental(s_show_rs, s_img, s_fb, s_bg_show, kShowW, kShowH,
+                       kShowW * 0.5f, 152.0f, 0.90f, false, s_show_anim);
 }
+
+// Instantâneo dos parâmetros animados para medir movimento entre frames
+struct PoseSnap {
+    float gx, gy, lid, mouth, misc;
+};
+
+PoseSnap snap_pose(const DomeAnim &a)
+{
+    return PoseSnap{a.gaze_x, a.gaze_y, a.eye_open_l + a.eye_open_r, a.mouth_open,
+                    a.happy_arcs + a.sleepy_amt + a.yawn_amt + a.curious_amt};
+}
+
+// Em CALM sem piscada nem transição de pose, 15 fps bastam
+bool face_is_calm(const DomeAnim &a, const PoseSnap &before, float dt)
+{
+    if (a.state != MOCHI_FACE_CALM || a.blink_phase > 0.0f || a.blink_timer < 0.15f) return false;
+    const PoseSnap now = snap_pose(a);
+    const float m = (std::fabs(now.gx - before.gx) + std::fabs(now.gy - before.gy)) / 10.0f +
+                    (std::fabs(now.lid - before.lid) + std::fabs(now.mouth - before.mouth) +
+                     std::fabs(now.misc - before.misc)) / 1.5f;
+    return (m / dt) < 1.0f;
+}
+
+uint32_t s_face_period_ms = 33;
 
 void on_face_frame(lv_timer_t * /*t*/)
 {
@@ -752,8 +906,15 @@ void on_face_frame(lv_timer_t * /*t*/)
     s_face_last_us = now_us;
 
     update_face_speech(now_us);
+    const PoseSnap before = snap_pose(s_face_anim);
     update_anim(s_face_anim, dt);
     render_face_now();
+
+    const uint32_t want_ms = face_is_calm(s_face_anim, before, std::max(dt, 0.001f)) ? 66u : 33u;
+    if (want_ms != s_face_period_ms && s_face_timer) {
+        s_face_period_ms = want_ms;
+        lv_timer_set_period(s_face_timer, want_ms);
+    }
 }
 
 void on_face_delete(lv_event_t * /*e*/)
@@ -768,6 +929,8 @@ void on_face_delete(lv_event_t * /*e*/)
     if (s_face_bg_full) { heap_caps_free(s_face_bg_full); s_face_bg_full = nullptr; }
     if (s_face_bg_compact) { heap_caps_free(s_face_bg_compact); s_face_bg_compact = nullptr; }
     s_face_last_us = 0;
+    s_face_rs = RenderState{};
+    s_face_period_ms = 33;
 }
 
 void sync_showcase_ui()
@@ -920,6 +1083,8 @@ lv_obj_t *mochi_face_create(lv_obj_t *parent, int size_px)
     s_face_speak_start_us = s_face_last_us;
     s_face_anim.state = MOCHI_FACE_CALM;
     s_face_anim.rng ^= static_cast<uint32_t>(s_face_last_us);
+    s_face_rs = RenderState{};  // buffer recém-alocado: primeiro render é completo
+    s_face_period_ms = 33;
     render_face_now();
 
     s_face_timer = lv_timer_create(on_face_frame, 33, nullptr);
@@ -938,6 +1103,7 @@ void mochi_face_set_compact(bool compact)
     s_face_dsc.data_size = w * h * sizeof(uint16_t);
     lv_obj_set_size(s_face_img, static_cast<int32_t>(w), static_cast<int32_t>(h));
     lv_image_set_src(s_face_img, &s_face_dsc);
+    s_face_rs.full = true;  // layout do buffer mudou: restaura e invalida tudo
     render_face_now();
 }
 
@@ -951,6 +1117,7 @@ void mochi_face_set_state(mochi_face_state_t st, int audio_level_0_100)
     if (st < MOCHI_FACE_SLEEPING || st > MOCHI_FACE_CALM) return;
     if (st != s_face_anim.state) {
         s_face_anim.state = st;
+        s_face_rs.key_valid = false;  // mudança de estado sempre re-renderiza
         if (st == MOCHI_FACE_SPEAKING) {
             s_face_speak_start_us = esp_timer_get_time();
         }
@@ -963,8 +1130,8 @@ void mochi_showcase_open(const lv_font_t *font_title, const lv_font_t *font_smal
 {
     if (s_panel) return;
 
-    const lv_font_t *f_title = font_title ? font_title : &lv_font_montserrat_28;
-    const lv_font_t *f_small = font_small ? font_small : &lv_font_montserrat_20;
+    const lv_font_t *f_title = font_title ? font_title : &font_inter_24;
+    const lv_font_t *f_small = font_small ? font_small : &font_inter_20;
 
     s_fb = static_cast<uint16_t *>(
         heap_caps_calloc(static_cast<size_t>(kShowW) * kShowH, sizeof(uint16_t), MALLOC_CAP_SPIRAM));
@@ -1055,6 +1222,7 @@ void mochi_showcase_open(const lv_font_t *font_title, const lv_font_t *font_smal
 
     s_show_anim = DomeAnim{};
     s_show_anim.state = MOCHI_FACE_CALM;
+    s_show_rs = RenderState{};  // buffer recém-alocado: primeiro render é completo
     s_last_us = esp_timer_get_time();
     s_speak_start_us = s_last_us;
     sync_showcase_ui();
@@ -1097,6 +1265,7 @@ void mochi_showcase_set(int char_idx, mochi_face_state_t st)
     if (st >= MOCHI_FACE_SLEEPING && st <= MOCHI_FACE_CALM) {
         if (st != s_show_anim.state) {
             s_show_anim.state = st;
+            s_show_rs.key_valid = false;
             if (st == MOCHI_FACE_SPEAKING) s_speak_start_us = esp_timer_get_time();
         }
     }

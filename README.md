@@ -41,18 +41,15 @@ I2S0: WS = GPIO45, BCLK = GPIO9, DOUT = GPIO8, DIN = GPIO10. Amplificador (PA) e
 
 ## Firmware próprio (`firmware/`)
 
-Firmware base feito com ESP-IDF v6.1.1, LVGL 9 e o pacote oficial da Waveshare para a placa (`waveshare/esp32_s3_touch_amoled_2_16`). Na tela redonda mostra:
+Assistente de voz de mesa ("Mochi") feito com ESP-IDF v6.1.1, LVGL 9 e o pacote oficial da Waveshare para a placa (`waveshare/esp32_s3_touch_amoled_2_16`):
 
-- relógio e data (horário de Brasília, acertado pela internet);
-- estado do Wi-Fi e o IP;
-- bateria: porcentagem, tensão e se está carregando (lido direto do AXP2101);
-- medidor de volume do microfone (barra);
-- botão **Bipe**: toca um tom de 880 Hz no alto-falante;
-- botão **Gravar**: grava 3 s do microfone e toca de volta.
+- conversa por voz (segurar o botão lateral `GPIO18` ou a tela) com a assinatura do ChatGPT, rosto animado do Mochi;
+- tarefas, lembretes, alarmes, clima, memória de conversas, painel de uso Claude/Codex e aprovação de agentes;
+- ligação com o PC (Lumen) e o celular (Segunda Mente) por MQTT cifrado — ver [docs/roadmap/MQTT.md](docs/roadmap/MQTT.md);
+- dados (tarefas, alarmes, memória) em arquivos na partição `storage` (FAT em `/data`), com cópia no cartão SD;
+- testes pela USB com `tools/harness/harness.py` (comandos `!h ...` na `COM7`).
 
-Áudio: 22050 Hz, mono, 16 bits (padrão do pacote da placa), ES8311 na saída e ES7210 na entrada, código em `firmware/main/audio.c`.
-
-Testado na placa em 26/11/2026: tela, toque, leitura da bateria, conexão Wi-Fi (rede 2,4 GHz), hora pela internet, bipe, medidor e gravação com reprodução funcionando. Com uma rede inexistente o Wi-Fi tenta reconectar sem travar.
+O estado de cada etapa está no [ROADMAP.md](ROADMAP.md).
 
 ### Compilar e gravar
 

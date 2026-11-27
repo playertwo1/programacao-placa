@@ -9,26 +9,25 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_random.h"
-#include "esp_timer.h"
 #include "fonts.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "lvgl.h"
-#include "nvs.h"
-#include "sdcard_store.h"
+#include "persist.h"
 
 #define MAX_TASKS 32
-#define NVS_NS    "tasks"
-#define NVS_KEY   "list"
+#define JSON_MAX  8192
 
 typedef struct {
     uint32_t id;
-    char uid[24];
+    char uid[40];  // cabe UUID do app (36)
     char title[96];
     bool done;
     int64_t due_ts;
+    int64_t updated_at;  // s Unix da ultima mudanca de conteudo (LWW)
     bool notified;
     uint8_t sync_flags;
+    bool seen;  // so RAM: veio retida nesta conexao
 } task_item_t;
 
 static const char *TAG = "tasks";
@@ -37,8 +36,19 @@ static EXT_RAM_BSS_ATTR task_item_t s_tasks[MAX_TASKS];
 static int s_count = 0;
 static uint32_t s_next_id = 1;
 static SemaphoreHandle_t s_lock;
-static esp_timer_handle_t s_save_timer;
+static persist_debounce_t s_save_db;
+static const persist_legacy_t k_legacy = { .ns = "tasks", .key = "list", .is_blob = false };
 static volatile bool s_ui_dirty = false;
+
+// Tarefas apagadas aqui e ainda nao avisadas ao broker (so em RAM).
+static char s_tomb[16][40];
+static int s_tomb_n = 0;
+
+static void touch(task_item_t *t)
+{
+    t->updated_at = (int64_t)time(NULL);
+    t->sync_flags &= ~TASK_SYNC_MQTT;  // PUBLISHED continua
+}
 
 static lv_obj_t *s_panel = NULL;
 static lv_obj_t *s_sub = NULL;
@@ -49,9 +59,8 @@ static void make_uid(char *out, size_t len)
     snprintf(out, len, "esp-%08lx%08lx", (unsigned long)esp_random(), (unsigned long)esp_random());
 }
 
-static void on_save_timer(void *arg)
+static void on_save_timer(void)
 {
-    (void)arg;
     cJSON *root = cJSON_CreateObject();
     if (!root) return;
 
@@ -64,33 +73,28 @@ static void on_save_timer(void *arg)
         cJSON_AddStringToObject(it, "u", s_tasks[i].uid);
         cJSON_AddNumberToObject(it, "d", s_tasks[i].done ? 1 : 0);
         if (s_tasks[i].due_ts > 0) cJSON_AddNumberToObject(it, "due", (double)s_tasks[i].due_ts);
+        if (s_tasks[i].updated_at > 0) cJSON_AddNumberToObject(it, "ua", (double)s_tasks[i].updated_at);
         if (s_tasks[i].notified) cJSON_AddNumberToObject(it, "not", 1);
         if (s_tasks[i].sync_flags) cJSON_AddNumberToObject(it, "sf", s_tasks[i].sync_flags);
         cJSON_AddStringToObject(it, "t", s_tasks[i].title);
         cJSON_AddItemToArray(arr, it);
     }
+    cJSON *tb = cJSON_AddArrayToObject(root, "tomb");
+    for (int i = 0; i < s_tomb_n; i++) cJSON_AddItemToArray(tb, cJSON_CreateString(s_tomb[i]));
     xSemaphoreGive(s_lock);
 
     char *json = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (!json) return;
 
-    nvs_handle_t h;
-    if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_str(h, NVS_KEY, json);
-        nvs_commit(h);
-        nvs_close(h);
-    }
-    sdcard_store_save_json("tasks", json);
+    if (persist_save("tasks", json)) persist_drop_legacy(&k_legacy);
+    else ESP_LOGW(TAG, "falha ao salvar tarefas");
     free(json);
 }
 
 static void schedule_save(void)
 {
-    if (s_save_timer) {
-        (void)esp_timer_stop(s_save_timer);
-        esp_timer_start_once(s_save_timer, 80000);
-    }
+    persist_debounce_kick(&s_save_db);
 }
 
 static lv_obj_t *make_label(lv_obj_t *parent, const lv_font_t *font, uint32_t hex, const char *text)
@@ -149,7 +153,7 @@ static void on_row_click(lv_event_t *e)
         return;
     }
     s_tasks[i].done = !s_tasks[i].done;
-    s_tasks[i].sync_flags = 0;
+    touch(&s_tasks[i]);
     done_now = s_tasks[i].done;
     xSemaphoreGive(s_lock);
     schedule_save();
@@ -182,6 +186,7 @@ static void load_tasks_json(const char *json, bool *need_save)
             cJSON *due = cJSON_GetObjectItem(it, "due");
             cJSON *ntf = cJSON_GetObjectItem(it, "not");
             cJSON *sf = cJSON_GetObjectItem(it, "sf");
+            cJSON *ua = cJSON_GetObjectItem(it, "ua");
             if (t && t[0]) {
                 uint32_t tid = (cJSON_IsNumber(id) && id->valuedouble >= 1)
                                    ? (uint32_t)id->valuedouble
@@ -197,12 +202,19 @@ static void load_tasks_json(const char *json, bool *need_save)
                 s_tasks[s_count].done = cJSON_IsNumber(d) && d->valueint != 0;
                 s_tasks[s_count].due_ts = (cJSON_IsNumber(due) && due->valuedouble > 0)
                                               ? (int64_t)due->valuedouble : 0;
+                s_tasks[s_count].updated_at = cJSON_IsNumber(ua) ? (int64_t)ua->valuedouble : 0;
                 s_tasks[s_count].notified = cJSON_IsNumber(ntf) && ntf->valueint != 0;
-                s_tasks[s_count].sync_flags = cJSON_IsNumber(sf) ? (uint8_t)sf->valueint : 0;
+                s_tasks[s_count].sync_flags = cJSON_IsNumber(sf) ? (uint8_t)sf->valueint & (TASK_SYNC_MQTT | TASK_PUBLISHED) : 0;
                 strlcpy(s_tasks[s_count].title, t, sizeof(s_tasks[s_count].title));
                 s_count++;
             }
         }
+    }
+    cJSON *tb = cJSON_GetObjectItem(root, "tomb");
+    int tn = cJSON_IsArray(tb) ? cJSON_GetArraySize(tb) : 0;
+    for (int i = 0; i < tn && s_tomb_n < 16; i++) {
+        const char *u = cJSON_GetStringValue(cJSON_GetArrayItem(tb, i));
+        if (u && u[0]) strlcpy(s_tomb[s_tomb_n++], u, sizeof(s_tomb[0]));
     }
     cJSON_Delete(root);
 }
@@ -210,38 +222,12 @@ static void load_tasks_json(const char *json, bool *need_save)
 void tasks_init(void)
 {
     if (!s_lock) s_lock = xSemaphoreCreateMutex();
-    if (!s_save_timer) {
-        const esp_timer_create_args_t args = {
-            .callback = on_save_timer,
-            .arg = NULL,
-            .dispatch_method = ESP_TIMER_TASK,
-            .name = "tasks_save",
-            .skip_unhandled_events = false,
-        };
-        esp_timer_create(&args, &s_save_timer);
-    }
+    persist_debounce_init(&s_save_db, "tasks_save", on_save_timer);
 
     s_count = 0;
     s_next_id = 1;
 
-    char *json = NULL;
-    nvs_handle_t h;
-    if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
-        size_t len = 0;
-        if (nvs_get_str(h, NVS_KEY, NULL, &len) == ESP_OK && len > 1 && len < 8192) {
-            json = heap_caps_malloc(len, MALLOC_CAP_SPIRAM);
-            if (json && nvs_get_str(h, NVS_KEY, json, &len) != ESP_OK) {
-                free(json);
-                json = NULL;
-            }
-        }
-        nvs_close(h);
-    }
-    if (!json) {
-        char *sd = heap_caps_malloc(8192, MALLOC_CAP_SPIRAM);
-        if (sd && sdcard_store_load_json("tasks", sd, 8192)) json = sd;
-        else free(sd);
-    }
+    char *json = persist_load("tasks", JSON_MAX, &k_legacy);
     bool need_save = false;
     if (json) {
         load_tasks_json(json, &need_save);
@@ -288,8 +274,8 @@ bool tasks_add_timed(const char *title, int64_t due_ts)
     s_tasks[s_count].done = false;
     s_tasks[s_count].due_ts = due_ts > 0 ? due_ts : 0;
     s_tasks[s_count].notified = false;
-    s_tasks[s_count].sync_flags = 0;
     strlcpy(s_tasks[s_count].title, title, sizeof(s_tasks[s_count].title));
+    touch(&s_tasks[s_count]);
     s_count++;
     s_ui_dirty = true;
     xSemaphoreGive(s_lock);
@@ -374,7 +360,7 @@ bool tasks_complete_match(const char *query, char *matched_title, size_t len)
     }
     if (hit >= 0) {
         s_tasks[hit].done = true;
-        s_tasks[hit].sync_flags = 0;
+        touch(&s_tasks[hit]);
         if (matched_title && len > 0) strlcpy(matched_title, s_tasks[hit].title, len);
         s_ui_dirty = true;
     }
@@ -425,7 +411,7 @@ bool tasks_snooze(uint32_t id, int snooze_sec)
             s_tasks[i].due_ts = next_ts;
             s_tasks[i].notified = false;
             s_tasks[i].done = false;
-            s_tasks[i].sync_flags = 0;
+            touch(&s_tasks[i]);
             s_ui_dirty = true;
             hit = true;
             break;
@@ -445,7 +431,7 @@ bool tasks_complete_id(uint32_t id)
         if (s_tasks[i].id == id) {
             s_tasks[i].done = true;
             s_tasks[i].notified = true;
-            s_tasks[i].sync_flags = 0;
+            touch(&s_tasks[i]);
             s_ui_dirty = true;
             hit = true;
             break;
@@ -456,130 +442,236 @@ bool tasks_complete_id(uint32_t id)
     return hit;
 }
 
-bool tasks_upsert_remote(const char *uid, const char *title, bool done, int64_t due_ts, uint8_t origin_flag)
+bool tasks_upsert_remote(const char *uid, const char *title, bool done, int64_t due_ts, int64_t updated_at)
 {
-    if (!s_lock || !title || !title[0]) return false;
+    if (!s_lock || !uid || !uid[0] || !title || !title[0]) return false;
     while (*title == ' ') title++;
     if (!*title) return false;
 
-    char norm_new[96];
-    normalize_pt(title, norm_new, sizeof(norm_new));
-
     xSemaphoreTake(s_lock, portMAX_DELAY);
     int idx = -1;
-    if (uid && uid[0]) {
-        for (int i = 0; i < s_count; i++) {
-            if (strcmp(s_tasks[i].uid, uid) == 0) {
-                idx = i;
-                break;
-            }
+    for (int i = 0; i < s_count; i++) {
+        if (strcmp(s_tasks[i].uid, uid) == 0) {
+            idx = i;
+            break;
         }
     }
-    if (idx < 0 && norm_new[0]) {
-        char norm_cur[96];
-        for (int i = 0; i < s_count; i++) {
-            normalize_pt(s_tasks[i].title, norm_cur, sizeof(norm_cur));
-            if (strcmp(norm_cur, norm_new) == 0) {
-                idx = i;
-                break;
-            }
-        }
-    }
-
     if (idx >= 0) {
-        if (uid && uid[0] && strncmp(s_tasks[idx].uid, "esp-", 4) == 0 && strcmp(s_tasks[idx].uid, uid) != 0) {
-            strlcpy(s_tasks[idx].uid, uid, sizeof(s_tasks[idx].uid));
+        task_item_t *t = &s_tasks[idx];
+        if (updated_at <= t->updated_at) {  // empate ou mais velho: fica o local
+            xSemaphoreGive(s_lock);
+            return false;
         }
-        strlcpy(s_tasks[idx].title, title, sizeof(s_tasks[idx].title));
-        s_tasks[idx].done = done;
-        if (due_ts > 0) s_tasks[idx].due_ts = due_ts;
-        if (done) s_tasks[idx].notified = true;
-        s_tasks[idx].sync_flags |= origin_flag;
-        s_ui_dirty = true;
-        xSemaphoreGive(s_lock);
-        schedule_save();
-        return true;
+        strlcpy(t->title, title, sizeof(t->title));
+        t->done = done;
+        t->due_ts = due_ts > 0 ? due_ts : 0;
+        if (done) t->notified = true;
+        else if (t->due_ts > (int64_t)time(NULL)) t->notified = false;
+    } else {
+        if (s_count >= MAX_TASKS) {
+            xSemaphoreGive(s_lock);
+            return false;
+        }
+        task_item_t *t = &s_tasks[s_count++];
+        t->id = s_next_id++;
+        strlcpy(t->uid, uid, sizeof(t->uid));
+        strlcpy(t->title, title, sizeof(t->title));
+        t->done = done;
+        t->due_ts = due_ts > 0 ? due_ts : 0;
+        t->notified = done;
+        idx = s_count - 1;
     }
-
-    if (s_count >= MAX_TASKS) {
-        xSemaphoreGive(s_lock);
-        return false;
-    }
-    s_tasks[s_count].id = s_next_id++;
-    if (uid && uid[0]) strlcpy(s_tasks[s_count].uid, uid, sizeof(s_tasks[s_count].uid));
-    else make_uid(s_tasks[s_count].uid, sizeof(s_tasks[s_count].uid));
-    strlcpy(s_tasks[s_count].title, title, sizeof(s_tasks[s_count].title));
-    s_tasks[s_count].done = done;
-    s_tasks[s_count].due_ts = due_ts > 0 ? due_ts : 0;
-    s_tasks[s_count].notified = done;
-    s_tasks[s_count].sync_flags = origin_flag;
-    s_count++;
+    s_tasks[idx].updated_at = updated_at;
+    s_tasks[idx].sync_flags = TASK_SYNC_MQTT | TASK_PUBLISHED;  // veio do broker: nao devolve o eco
+    s_tasks[idx].seen = true;
     s_ui_dirty = true;
     xSemaphoreGive(s_lock);
     schedule_save();
     return true;
 }
 
-int tasks_collect_sync_json(uint8_t flag, char *buf, size_t len, int max_items, bool only_unsynced)
+bool tasks_delete_remote(const char *uid)
 {
-    if (!buf || len < 4) return 0;
-    buf[0] = '\0';
-    if (!s_lock || max_items <= 0) {
-        strlcpy(buf, "[]", len);
-        return 0;
-    }
-
-    cJSON *arr = cJSON_CreateArray();
-    if (!arr) return 0;
-    int added = 0;
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    for (int i = 0; i < s_count && added < max_items; i++) {
-        if (only_unsynced && (s_tasks[i].sync_flags & flag)) continue;
-        cJSON *env = cJSON_CreateObject();
-        cJSON_AddNumberToObject(env, "contract_version", 1);
-        cJSON_AddStringToObject(env, "entity_type", "todo");
-        cJSON_AddStringToObject(env, "entity_id", s_tasks[i].uid);
-        cJSON_AddStringToObject(env, "origin_role", "esp32");
-        cJSON_AddNumberToObject(env, "updated_at", (double)time(NULL));
-        cJSON *pl = cJSON_AddObjectToObject(env, "payload");
-        cJSON_AddStringToObject(pl, "id", s_tasks[i].uid);
-        cJSON_AddStringToObject(pl, "text", s_tasks[i].title);
-        cJSON_AddBoolToObject(pl, "done", s_tasks[i].done);
-        if (s_tasks[i].due_ts > 0) cJSON_AddNumberToObject(pl, "due_ts", (double)s_tasks[i].due_ts);
-        cJSON_AddItemToArray(arr, env);
-        added++;
-    }
-    xSemaphoreGive(s_lock);
-
-    char *out = cJSON_PrintUnformatted(arr);
-    cJSON_Delete(arr);
-    if (out) {
-        strlcpy(buf, out, len);
-        free(out);
-    } else {
-        strlcpy(buf, "[]", len);
-        added = 0;
-    }
-    return added;
-}
-
-void tasks_mark_synced(const char *uid, uint8_t flag)
-{
-    if (!s_lock || !uid || !uid[0]) return;
+    if (!s_lock || !uid || !uid[0]) return false;
     bool hit = false;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     for (int i = 0; i < s_count; i++) {
         if (strcmp(s_tasks[i].uid, uid) == 0) {
-            if ((s_tasks[i].sync_flags & flag) == 0) {
-                s_tasks[i].sync_flags |= flag;
-                hit = true;
-            }
+            memmove(&s_tasks[i], &s_tasks[i + 1], (size_t)(s_count - i - 1) * sizeof(task_item_t));
+            s_count--;
+            s_ui_dirty = true;
+            hit = true;
             break;
         }
     }
     xSemaphoreGive(s_lock);
     if (hit) schedule_save();
+    return hit;
 }
+
+bool tasks_pop_unsynced_json(char *uid, size_t ulen, char *json, size_t jlen)
+{
+    if (!s_lock || !uid || !json) return false;
+    bool ok = false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (int i = 0; i < s_count; i++) {
+        task_item_t *t = &s_tasks[i];
+        if (t->sync_flags & TASK_SYNC_MQTT) continue;
+        if (t->updated_at <= 0) t->updated_at = (int64_t)time(NULL);  // tarefa antiga, sem carimbo
+        cJSON *env = cJSON_CreateObject();
+        cJSON_AddNumberToObject(env, "contract_version", 1);
+        cJSON_AddStringToObject(env, "entity_type", "todo");
+        cJSON_AddStringToObject(env, "entity_id", t->uid);
+        cJSON_AddStringToObject(env, "origin_role", "esp32");
+        cJSON_AddNumberToObject(env, "updated_at", (double)t->updated_at);
+        cJSON *pl = cJSON_AddObjectToObject(env, "payload");
+        cJSON_AddStringToObject(pl, "id", t->uid);
+        cJSON_AddStringToObject(pl, "text", t->title);
+        cJSON_AddBoolToObject(pl, "done", t->done);
+        if (t->due_ts > 0) cJSON_AddNumberToObject(pl, "due_ts", (double)t->due_ts);
+        char *out = cJSON_PrintUnformatted(env);
+        cJSON_Delete(env);
+        if (out && strlen(out) < jlen) {
+            strlcpy(json, out, jlen);
+            strlcpy(uid, t->uid, ulen);
+            t->sync_flags |= TASK_SYNC_MQTT;  // quem falhar o envio chama tasks_mark_unsynced
+            ok = true;
+        }
+        free(out);
+        break;
+    }
+    xSemaphoreGive(s_lock);
+    return ok;
+}
+
+void tasks_mark_unsynced(const char *uid)
+{
+    if (!s_lock || !uid) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (int i = 0; i < s_count; i++) {
+        if (strcmp(s_tasks[i].uid, uid) == 0) {
+            s_tasks[i].sync_flags &= ~TASK_SYNC_MQTT;
+            break;
+        }
+    }
+    xSemaphoreGive(s_lock);
+}
+
+int tasks_unsynced_count(bool mark_all)
+{
+    if (!s_lock) return 0;
+    int n = 0;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (int i = 0; i < s_count; i++) {
+        if (mark_all) s_tasks[i].sync_flags &= ~TASK_SYNC_MQTT;
+        if (!(s_tasks[i].sync_flags & TASK_SYNC_MQTT)) n++;
+    }
+    xSemaphoreGive(s_lock);
+    return n;
+}
+
+bool tasks_peek_tombstone(char *uid, size_t len)
+{
+    if (!s_lock || !uid) return false;
+    bool hit = false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_tomb_n > 0) {
+        strlcpy(uid, s_tomb[s_tomb_n - 1], len);
+        hit = true;
+    }
+    xSemaphoreGive(s_lock);
+    return hit;
+}
+
+void tasks_tombstone_done(void)
+{
+    if (!s_lock) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_tomb_n > 0) s_tomb_n--;
+    xSemaphoreGive(s_lock);
+    schedule_save();
+}
+
+// Chamado ao receber a retida de tarefas/<uid>: vale como "ainda existe no broker".
+void tasks_mark_seen(const char *uid)
+{
+    if (!s_lock || !uid) return;
+    bool chg = false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (int i = 0; i < s_count; i++) {
+        if (strcmp(s_tasks[i].uid, uid) == 0) {
+            s_tasks[i].seen = true;
+            if (!(s_tasks[i].sync_flags & TASK_PUBLISHED)) {
+                s_tasks[i].sync_flags |= TASK_PUBLISHED;
+                chg = true;
+            }
+            break;
+        }
+    }
+    xSemaphoreGive(s_lock);
+    if (chg) schedule_save();
+}
+
+void tasks_mark_published(const char *uid)
+{
+    if (!s_lock || !uid) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (int i = 0; i < s_count; i++) {
+        if (strcmp(s_tasks[i].uid, uid) == 0) {
+            s_tasks[i].sync_flags |= TASK_PUBLISHED;
+            break;
+        }
+    }
+    xSemaphoreGive(s_lock);
+    schedule_save();
+}
+
+void tasks_clear_seen(void)
+{
+    if (!s_lock) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (int i = 0; i < s_count; i++) s_tasks[i].seen = false;
+    xSemaphoreGive(s_lock);
+}
+
+// Ja publicada/recebida antes e sem retida nesta conexao = apagada em outro aparelho.
+int tasks_prune_unseen(void)
+{
+    if (!s_lock) return 0;
+    int n = 0;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    // Trava: se nenhuma retida chegou, ou se sumiria mais da metade da lista (e mais de 3),
+    // o mais provável é o broker ter perdido as retidas, não apagamentos reais.
+    // Nesse caso não apaga nada e republica as tarefas para restaurar o estado no broker.
+    int cand = 0, seen = 0;
+    for (int i = 0; i < s_count; i++) {
+        if (s_tasks[i].seen) seen++;
+        else if (s_tasks[i].sync_flags & TASK_PUBLISHED) cand++;
+    }
+    if (cand > 0 && (seen == 0 || (cand > 3 && cand * 2 > s_count))) {
+        for (int i = 0; i < s_count; i++) {
+            if (!s_tasks[i].seen) s_tasks[i].sync_flags &= (uint8_t)~TASK_SYNC_MQTT;
+        }
+        xSemaphoreGive(s_lock);
+        ESP_LOGW(TAG, "limpeza cancelada: %d sem retida e %d vistas de %d; republicando", cand, seen, s_count);
+        return 0;
+    }
+    for (int i = 0; i < s_count;) {
+        if ((s_tasks[i].sync_flags & TASK_PUBLISHED) && !s_tasks[i].seen) {
+            memmove(&s_tasks[i], &s_tasks[i + 1], (size_t)(s_count - i - 1) * sizeof(task_item_t));
+            s_count--;
+            n++;
+        } else {
+            i++;
+        }
+    }
+    if (n) s_ui_dirty = true;
+    xSemaphoreGive(s_lock);
+    if (n) schedule_save();
+    return n;
+}
+
+int tasks_tombstone_count(void) { return s_tomb_n; }
 
 void tasks_format_for_prompt(char *buf, size_t len)
 {
@@ -640,6 +732,9 @@ void tasks_clear_all(void)
 {
     if (!s_lock) return;
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (int i = 0; i < s_count && s_tomb_n < 16; i++) {
+        strlcpy(s_tomb[s_tomb_n++], s_tasks[i].uid, sizeof(s_tomb[0]));
+    }
     s_count = 0;
     s_next_id = 1;
     s_ui_dirty = true;

@@ -12,6 +12,9 @@
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "http_util.h"
+#include "persist.h"
+#include "util.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
@@ -29,7 +32,7 @@ static const char *TAG = "weather";
 
 static SemaphoreHandle_t s_lock;
 static SemaphoreHandle_t s_fetch_lock;
-static esp_timer_handle_t s_save_timer;
+static persist_debounce_t s_save_db;
 static TaskHandle_t s_task;
 
 static char s_city[CITY_MAX] = "São Paulo";
@@ -84,9 +87,8 @@ static bool json_as_double(const cJSON *item, double *out)
     return false;
 }
 
-static void on_save_timer(void *arg)
+static void on_save_timer(void)
 {
-    (void)arg;
     char city[CITY_MAX];
     double lat;
     double lon;
@@ -117,10 +119,7 @@ static void on_save_timer(void *arg)
 
 static void schedule_save(void)
 {
-    if (s_save_timer) {
-        (void)esp_timer_stop(s_save_timer);
-        esp_timer_start_once(s_save_timer, 50000);
-    }
+    persist_debounce_kick(&s_save_db);
 }
 
 static void nvs_load(void)
@@ -179,68 +178,18 @@ static void wait_net_and_ai_idle(void)
 
 static char *http_get_psram(const char *url, int timeout_ms)
 {
-    esp_http_client_config_t cfg = {
-        .url = url,
-        .method = HTTP_METHOD_GET,
-        .crt_bundle_attach = esp_crt_bundle_attach,
-        .timeout_ms = timeout_ms,
-        .buffer_size = 2048,
-        .keep_alive_enable = false,
-    };
-
-    esp_http_client_handle_t c = esp_http_client_init(&cfg);
-    if (!c) return NULL;
-
     char *buf = NULL;
-    if (esp_http_client_open(c, 0) == ESP_OK) {
-        if (esp_http_client_fetch_headers(c) >= 0) {
-            int status = esp_http_client_get_status_code(c);
-            if (status == 200) {
-                buf = heap_caps_malloc(HTTP_RESP_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-                if (buf) {
-                    int len = 0;
-                    int n = 0;
-                    while (len < HTTP_RESP_MAX - 1 &&
-                           (n = esp_http_client_read(c, buf + len, HTTP_RESP_MAX - 1 - len)) > 0) {
-                        len += n;
-                    }
-                    buf[len] = '\0';
-                    if (n < 0 || len == 0) {
-                        free(buf);
-                        buf = NULL;
-                    }
-                }
-            } else {
-                ESP_LOGW(TAG, "HTTP %d em %s", status, url);
-            }
-        }
-        esp_http_client_close(c);
+    int status = http_request_psram(url, HTTP_METHOD_GET, NULL, NULL, NULL, 0, timeout_ms, &buf, HTTP_RESP_MAX);
+    if (status != 200) {
+        if (status > 0) ESP_LOGW(TAG, "HTTP %d em %s", status, url);
+        free(buf);
+        return NULL;
     }
-    esp_http_client_cleanup(c);
+    if (buf && !buf[0]) {
+        free(buf);
+        buf = NULL;
+    }
     return buf;
-}
-
-static void url_encode(const char *src, char *dst, size_t dst_len)
-{
-    static const char hex[] = "0123456789ABCDEF";
-    size_t o = 0;
-    for (size_t i = 0; src[i] != '\0'; i++) {
-        unsigned char ch = (unsigned char)src[i];
-        bool unreserved = (ch >= 'A' && ch <= 'Z') ||
-                          (ch >= 'a' && ch <= 'z') ||
-                          (ch >= '0' && ch <= '9') ||
-                          ch == '-' || ch == '_' || ch == '.' || ch == '~';
-        if (unreserved) {
-            if (o + 1 >= dst_len) break;
-            dst[o++] = (char)ch;
-        } else {
-            if (o + 3 >= dst_len) break;
-            dst[o++] = '%';
-            dst[o++] = hex[(ch >> 4) & 0x0F];
-            dst[o++] = hex[ch & 0x0F];
-        }
-    }
-    if (dst_len > 0) dst[o] = '\0';
 }
 
 static void try_geoip(void)
@@ -421,16 +370,7 @@ void weather_start(void)
     if (s_task) return;
     if (!s_lock) s_lock = xSemaphoreCreateMutex();
     if (!s_fetch_lock) s_fetch_lock = xSemaphoreCreateMutex();
-    if (!s_save_timer) {
-        const esp_timer_create_args_t args = {
-            .callback = on_save_timer,
-            .arg = NULL,
-            .dispatch_method = ESP_TIMER_TASK,
-            .name = "weather_save",
-            .skip_unhandled_events = false,
-        };
-        esp_timer_create(&args, &s_save_timer);
-    }
+    persist_debounce_init(&s_save_db, "weather_save", on_save_timer);
 
     nvs_load();
 

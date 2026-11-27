@@ -16,3 +16,7 @@ tools/tokenserver/*.state.json
 
 __pycache__/
 *.pyc
+
+# Testes de voz (áudio gerado)
+tools/tts_test/*.wav
+tools/tts_test/*.mp3

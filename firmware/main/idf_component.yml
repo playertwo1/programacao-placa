@@ -7,3 +7,5 @@ dependencies:
     public: true
   espressif/cjson:
     version: "^1.7.19"
+  espressif/mqtt:
+    version: "^1.0.0"

@@ -1,7 +1,7 @@
 // Hub unificado em tarefa unica na PSRAM:
 // - Painel de uso (Claude/Codex 5h e semana, LAN ou Relay, U1/U2)
 // - Painel de agentes ("Sua vez" e aprovacao segura com hold 2s, V8)
-// - Ponte com Lumen (pareamento 6 digitos, sync de tarefas sem duplicar, voz WAV, V6)
+// - Voz WAV pelo PC na rede local (V6); tarefas/pareamento agora vivem em mqtt_link.c
 // - Agenda do dia via Relay (V9.4/V9.5)
 #include "hub.h"
 
@@ -21,8 +21,12 @@
 #include "esp_http_client.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
-#include "esp_random.h"
 #include "esp_timer.h"
+#include "crypto_box.h"
+#include "http_util.h"
+#include "mqtt_link.h"
+#include "persist.h"
+#include "util.h"
 #include "fonts.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
@@ -30,12 +34,10 @@
 #include "freertos/task.h"
 #include "lvgl.h"
 #include "mbedtls/base64.h"
-#include "psa/crypto.h"
 #include "net.h"
 #include "nvs.h"
 #include "portal.h"
 #include "sdkconfig.h"
-#include "tasks_ui.h"
 
 #define NVS_NS           "hub"
 #define HTTP_SMALL_MAX   4096
@@ -55,8 +57,6 @@ static EXT_RAM_BSS_ATTR char s_bridge_url[128];
 static EXT_RAM_BSS_ATTR char s_bridge_key[80];
 static EXT_RAM_BSS_ATTR char s_relay_url[128];
 static EXT_RAM_BSS_ATTR char s_relay_key[128];
-static EXT_RAM_BSS_ATTR char s_room[32];
-static EXT_RAM_BSS_ATTR char s_pair_code[8];
 
 static EXT_RAM_BSS_ATTR hub_usage_t s_usage;
 static EXT_RAM_BSS_ATTR agenda_ev_t s_agenda[6];
@@ -81,7 +81,7 @@ static EXT_RAM_BSS_ATTR struct {
 static volatile hub_bridge_mode_t s_bridge_mode = HUB_BRIDGE_ALONE;
 static volatile bool s_open_agent_req = false;
 static SemaphoreHandle_t s_lock = NULL;
-static esp_timer_handle_t s_save_timer = NULL;
+static persist_debounce_t s_save_db;
 
 // Telas LVGL
 static lv_obj_t *s_usage_panel = NULL;
@@ -97,15 +97,13 @@ static bool s_preview_app = false;
 static bool s_preview_danger = false;
 static volatile int s_pending_decision = 0;  // 0=nenhuma, 1=allow, 2=deny
 
-static void on_save_timer(void *arg)
+static void on_save_timer(void)
 {
-    (void)arg;
     char *u = heap_caps_malloc(128, MALLOC_CAP_SPIRAM);
     char *b = heap_caps_malloc(128, MALLOC_CAP_SPIRAM);
     char *bk = heap_caps_malloc(80, MALLOC_CAP_SPIRAM);
     char *r = heap_caps_malloc(128, MALLOC_CAP_SPIRAM);
     char *rk = heap_caps_malloc(128, MALLOC_CAP_SPIRAM);
-    char rm[32];
     if (!u || !b || !bk || !r || !rk) {
         free(u); free(b); free(bk); free(r); free(rk);
         return;
@@ -116,7 +114,6 @@ static void on_save_timer(void *arg)
     strlcpy(bk, s_bridge_key, 80);
     strlcpy(r, s_relay_url, 128);
     strlcpy(rk, s_relay_key, 128);
-    strlcpy(rm, s_room, sizeof(rm));
     xSemaphoreGive(s_lock);
 
     nvs_handle_t h;
@@ -126,7 +123,6 @@ static void on_save_timer(void *arg)
         nvs_set_str(h, "b_key", bk);
         nvs_set_str(h, "r_url", r);
         nvs_set_str(h, "r_key", rk);
-        nvs_set_str(h, "room", rm);
         nvs_commit(h);
         nvs_close(h);
     }
@@ -135,10 +131,7 @@ static void on_save_timer(void *arg)
 
 static void schedule_save(void)
 {
-    if (s_save_timer) {
-        (void)esp_timer_stop(s_save_timer);
-        esp_timer_start_once(s_save_timer, 80000);
-    }
+    persist_debounce_kick(&s_save_db);
 }
 
 static void reset_usage_locked(void)
@@ -158,21 +151,6 @@ static void reset_usage_locked(void)
     s_usage.via_relay = false;
 }
 
-static bool contains_ci(const char *hay, const char *needle)
-{
-    if (!hay || !needle || !needle[0]) return false;
-    size_t nl = strlen(needle);
-    for (const char *p = hay; *p; p++) {
-        size_t i = 0;
-        while (i < nl && p[i] &&
-               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
-            i++;
-        }
-        if (i == nl) return true;
-    }
-    return false;
-}
-
 bool hub_command_is_dangerous(const char *tool, const char *cmd)
 {
     static const char *const k_pats[] = {
@@ -180,8 +158,8 @@ bool hub_command_is_dangerous(const char *tool, const char *cmd)
         "publish", "format", "--force", "reset --hard",
     };
     for (size_t i = 0; i < sizeof(k_pats) / sizeof(k_pats[0]); i++) {
-        if ((cmd && contains_ci(cmd, k_pats[i])) ||
-            (tool && contains_ci(tool, k_pats[i]))) {
+        if ((cmd && str_contains_ci(cmd, k_pats[i])) ||
+            (tool && str_contains_ci(tool, k_pats[i]))) {
             return true;
         }
     }
@@ -191,67 +169,6 @@ bool hub_command_is_dangerous(const char *tool, const char *cmd)
 bool hub_approval_gate_allows(bool dangerous, int held_ms)
 {
     return !dangerous || held_ms >= DANGER_HOLD_MS;
-}
-
-static int http_req_psram(const char *url, esp_http_client_method_t method,
-                          const char *bearer, const char *ctype,
-                          const char *body, int body_len,
-                          int timeout_ms, char **out_buf, size_t max_buf)
-{
-    if (out_buf) *out_buf = NULL;
-    bool is_https = strncmp(url, "https://", 8) == 0;
-    esp_http_client_config_t cfg = {
-        .url = url,
-        .method = method,
-        .crt_bundle_attach = is_https ? esp_crt_bundle_attach : NULL,
-        .timeout_ms = timeout_ms,
-        .buffer_size = 2048,
-        .buffer_size_tx = 1024,
-        .user_agent = "esp32-assistente/0.1",
-        .keep_alive_enable = false,
-    };
-    esp_http_client_handle_t c = esp_http_client_init(&cfg);
-    if (!c) return -1;
-    if (bearer && bearer[0]) {
-        char *hdr = heap_caps_malloc(192, MALLOC_CAP_SPIRAM);
-        if (hdr) {
-            snprintf(hdr, 192, "Bearer %s", bearer);
-            esp_http_client_set_header(c, "Authorization", hdr);
-            free(hdr);
-        }
-    }
-    if (ctype && ctype[0]) esp_http_client_set_header(c, "Content-Type", ctype);
-
-    int status = -1;
-    if (esp_http_client_open(c, body ? body_len : 0) == ESP_OK) {
-        bool wr_ok = true;
-        if (body && body_len > 0) {
-            int off = 0;
-            while (off < body_len) {
-                int w = esp_http_client_write(c, body + off, body_len - off);
-                if (w <= 0) { wr_ok = false; break; }
-                off += w;
-            }
-        }
-        if (wr_ok && esp_http_client_fetch_headers(c) >= 0) {
-            status = esp_http_client_get_status_code(c);
-            if (out_buf) {
-                char *buf = heap_caps_malloc(max_buf, MALLOC_CAP_SPIRAM);
-                if (buf) {
-                    size_t len = 0;
-                    int n;
-                    while (len + 1 < max_buf &&
-                           (n = esp_http_client_read(c, buf + len, (int)(max_buf - 1 - len))) > 0) {
-                        len += (size_t)n;
-                    }
-                    buf[len] = '\0';
-                    *out_buf = buf;
-                }
-            }
-        }
-    }
-    esp_http_client_cleanup(c);
-    return status;
 }
 
 static int json_opt_int(cJSON *obj, const char *key)
@@ -321,7 +238,7 @@ static void poll_usage(void)
     bool ok = false;
     if (u_url[0]) {
         char *resp = NULL;
-        int st = http_req_psram(u_url, HTTP_METHOD_GET, NULL, NULL, NULL, 0, 2200, &resp, HTTP_SMALL_MAX);
+        int st = http_request_psram(u_url, HTTP_METHOD_GET, NULL, NULL, NULL, 0, 2200, &resp, HTTP_SMALL_MAX);
         if (st == 200 && resp) ok = parse_usage_json(resp, false);
         free(resp);
     }
@@ -329,7 +246,7 @@ static void poll_usage(void)
         char url[160];
         snprintf(url, sizeof(url), "%s/v1/usage", r_url);
         char *resp = NULL;
-        int st = http_req_psram(url, HTTP_METHOD_GET, r_key, NULL, NULL, 0, 3000, &resp, HTTP_SMALL_MAX);
+        int st = http_request_psram(url, HTTP_METHOD_GET, r_key, NULL, NULL, 0, 3000, &resp, HTTP_SMALL_MAX);
         if (st == 200 && resp) ok = parse_usage_json(resp, true);
         free(resp);
     }
@@ -356,7 +273,7 @@ static void poll_agents(void)
     derive_url_from_usage(u_url, "/api/agents", url, sizeof(url));
 
     char *resp = NULL;
-    int st = http_req_psram(url, HTTP_METHOD_GET, NULL, NULL, NULL, 0, 1800, &resp, HTTP_SMALL_MAX);
+    int st = http_request_psram(url, HTTP_METHOD_GET, NULL, NULL, NULL, 0, 1800, &resp, HTTP_SMALL_MAX);
     if (st != 200 || !resp) {
         free(resp);
         return;
@@ -442,7 +359,7 @@ static void send_agent_decision_now(const char *decision)
     char body[160];
     snprintf(body, sizeof(body), "{\"id\":\"%s\",\"decision\":\"%s\"}", aid, decision);
     char *resp = NULL;
-    http_req_psram(url, HTTP_METHOD_POST, NULL, "application/json", body, (int)strlen(body), 2000, &resp, 512);
+    http_request_psram(url, HTTP_METHOD_POST, NULL, "application/json", body, (int)strlen(body), 2000, &resp, 512);
     free(resp);
 }
 
@@ -458,7 +375,7 @@ static void poll_agenda(void)
     char url[160];
     snprintf(url, sizeof(url), "%s/v1/agenda", r_url);
     char *resp = NULL;
-    int st = http_req_psram(url, HTTP_METHOD_GET, r_key, NULL, NULL, 0, 3500, &resp, HTTP_SMALL_MAX);
+    int st = http_request_psram(url, HTTP_METHOD_GET, r_key, NULL, NULL, 0, 3500, &resp, HTTP_SMALL_MAX);
     if (st == 200 && resp) {
         cJSON *j = cJSON_Parse(resp);
         cJSON *evs = j ? cJSON_GetObjectItem(j, "events") : NULL;
@@ -484,206 +401,20 @@ static void poll_agenda(void)
     free(resp);
 }
 
-static void apply_sync_envelopes(const char *arr_json)
-{
-    cJSON *root = cJSON_Parse(arr_json);
-    cJSON *envs = cJSON_IsArray(root) ? root : cJSON_GetObjectItem(root, "envelopes");
-    if (cJSON_IsArray(envs)) {
-        int n = cJSON_GetArraySize(envs);
-        for (int i = 0; i < n; i++) {
-            cJSON *e = cJSON_GetArrayItem(envs, i);
-            const char *eid = cJSON_GetStringValue(cJSON_GetObjectItem(e, "entity_id"));
-            cJSON *pl = cJSON_GetObjectItem(e, "payload");
-            const char *txt = pl ? cJSON_GetStringValue(cJSON_GetObjectItem(pl, "text")) : NULL;
-            bool done = pl && cJSON_IsTrue(cJSON_GetObjectItem(pl, "done"));
-            cJSON *due = pl ? cJSON_GetObjectItem(pl, "due_ts") : NULL;
-            int64_t due_ts = cJSON_IsNumber(due) ? (int64_t)due->valuedouble : 0;
-            if (txt && txt[0]) {
-                tasks_upsert_remote(eid, txt, done, due_ts, TASK_SYNC_LUMEN);
-            }
-        }
-    }
-    cJSON_Delete(root);
-}
-
-static bool encrypt_for_bridge(const char *plain, char *out_json, size_t cap)
-{
-    char key_str[80];
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    strlcpy(key_str, s_bridge_key, sizeof(key_str));
-    xSemaphoreGive(s_lock);
-    if (!key_str[0]) return false;
-
-    if (psa_crypto_init() != PSA_SUCCESS) return false;
-
-    uint8_t aes_key[32];
-    size_t hlen = 0;
-    if (psa_hash_compute(PSA_ALG_SHA_256, (const uint8_t *)key_str, strlen(key_str),
-                         aes_key, sizeof(aes_key), &hlen) != PSA_SUCCESS) {
-        return false;
-    }
-
-    size_t plen = strlen(plain);
-    uint8_t iv[12];
-    esp_fill_random(iv, sizeof(iv));
-    uint8_t *ct = heap_caps_malloc(plen + 16, MALLOC_CAP_SPIRAM);
-    if (!ct) return false;
-
-    psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
-    psa_set_key_type(&attr, PSA_KEY_TYPE_AES);
-    psa_set_key_bits(&attr, 256);
-    psa_set_key_algorithm(&attr, PSA_ALG_GCM);
-    psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_ENCRYPT);
-    mbedtls_svc_key_id_t kid = MBEDTLS_SVC_KEY_ID_INIT;
-    size_t out_len = 0;
-    psa_status_t st = psa_import_key(&attr, aes_key, sizeof(aes_key), &kid);
-    if (st == PSA_SUCCESS) {
-        st = psa_aead_encrypt(kid, PSA_ALG_GCM, iv, sizeof(iv), NULL, 0,
-                              (const uint8_t *)plain, plen, ct, plen + 16, &out_len);
-        psa_destroy_key(kid);
-    }
-    if (st != PSA_SUCCESS || out_len < 16) {
-        free(ct);
-        return false;
-    }
-    size_t ct_only = out_len - 16;
-
-    unsigned char iv_b64[32], tag_b64[32];
-    size_t ivl = 0, tgl = 0, ctl = 0;
-    size_t ct_cap = ((ct_only + 2) / 3) * 4 + 8;
-    unsigned char *ct_b64 = heap_caps_malloc(ct_cap, MALLOC_CAP_SPIRAM);
-    if (!ct_b64) { free(ct); return false; }
-
-    mbedtls_base64_encode(iv_b64, sizeof(iv_b64), &ivl, iv, sizeof(iv));
-    mbedtls_base64_encode(tag_b64, sizeof(tag_b64), &tgl, ct + ct_only, 16);
-    mbedtls_base64_encode(ct_b64, ct_cap, &ctl, ct, ct_only);
-    free(ct);
-
-    snprintf(out_json, cap, "{\"iv\":\"%s\",\"ct\":\"%s\",\"tag\":\"%s\"}",
-             (char *)iv_b64, (char *)ct_b64, (char *)tag_b64);
-    free(ct_b64);
-    return true;
-}
-
-static void sync_tasks_lan(const char *b_url, const char *b_key)
-{
-    char *arr = heap_caps_malloc(2560, MALLOC_CAP_SPIRAM);
-    char *body = heap_caps_malloc(2620, MALLOC_CAP_SPIRAM);
-    if (!arr || !body) { free(arr); free(body); return; }
-
-    int n = tasks_collect_sync_json(TASK_SYNC_LUMEN, arr, 2560, 12, true);
-    if (n > 0) {
-        snprintf(body, 2620, "{\"envelopes\":%s}", arr);
-        char url[160];
-        snprintf(url, sizeof(url), "%s/v1/tasks/sync", b_url);
-        char *resp = NULL;
-        int st = http_req_psram(url, HTTP_METHOD_POST, b_key, "application/json",
-                                body, (int)strlen(body), 2200, &resp, HTTP_SMALL_MAX);
-        if (st == 401) {
-            xSemaphoreTake(s_lock, portMAX_DELAY);
-            s_bridge_key[0] = '\0';
-            s_bridge_mode = HUB_BRIDGE_ALONE;
-            xSemaphoreGive(s_lock);
-            schedule_save();
-        } else if (st == 200 && resp) {
-            cJSON *sent = cJSON_Parse(arr);
-            int sn = cJSON_GetArraySize(sent);
-            for (int i = 0; i < sn; i++) {
-                const char *eid = cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(sent, i), "entity_id"));
-                if (eid) tasks_mark_synced(eid, TASK_SYNC_LUMEN);
-            }
-            cJSON_Delete(sent);
-            apply_sync_envelopes(resp);
-        }
-        free(resp);
-    }
-    free(arr);
-    free(body);
-}
-
 static void poll_bridge(void)
 {
-    char b_url[128], b_key[80], r_url[128], r_key[128], room[32];
+    char b_url[128];
     xSemaphoreTake(s_lock, portMAX_DELAY);
     strlcpy(b_url, s_bridge_url, sizeof(b_url));
-    strlcpy(b_key, s_bridge_key, sizeof(b_key));
-    strlcpy(r_url, s_relay_url, sizeof(r_url));
-    strlcpy(r_key, s_relay_key, sizeof(r_key));
-    strlcpy(room, s_room, sizeof(room));
     xSemaphoreGive(s_lock);
 
-    if (!b_key[0]) {
-        if (b_url[0] && s_pair_code[0]) {
-            char url[160], pbody[96], *resp = NULL;
-            snprintf(url, sizeof(url), "%s/v1/pair", b_url);
-            snprintf(pbody, sizeof(pbody), "{\"code\":\"%s\",\"device_id\":\"esp32-s3\"}", s_pair_code);
-            int st = http_req_psram(url, HTTP_METHOD_POST, NULL, "application/json",
-                                    pbody, (int)strlen(pbody), 1800, &resp, 512);
-            if (st == 200 && resp) {
-                cJSON *j = cJSON_Parse(resp);
-                const char *k = j ? cJSON_GetStringValue(cJSON_GetObjectItem(j, "key")) : NULL;
-                if (j && cJSON_IsTrue(cJSON_GetObjectItem(j, "ok")) && k && k[0]) {
-                    xSemaphoreTake(s_lock, portMAX_DELAY);
-                    strlcpy(s_bridge_key, k, sizeof(s_bridge_key));
-                    s_bridge_mode = HUB_BRIDGE_LAN;
-                    xSemaphoreGive(s_lock);
-                    schedule_save();
-                    ESP_LOGI(TAG, "pareamento com Lumen concluido");
-                    cJSON_Delete(j);
-                    free(resp);
-                    return;
-                }
-                cJSON_Delete(j);
-            }
-            free(resp);
-        }
-        s_bridge_mode = HUB_BRIDGE_ALONE;
-        return;
-    }
-
-    if (b_url[0]) {
-        char url[160], *resp = NULL;
-        snprintf(url, sizeof(url), "%s/v1/ping", b_url);
-        int st = http_req_psram(url, HTTP_METHOD_GET, NULL, NULL, NULL, 0, 1200, &resp, 256);
-        free(resp);
-        if (st == 200) {
-            s_bridge_mode = HUB_BRIDGE_LAN;
-            sync_tasks_lan(b_url, b_key);
-            return;
-        }
-    }
-
-    if (r_url[0] && r_key[0] && room[0]) {
-        char url[192], *resp = NULL;
-        snprintf(url, sizeof(url), "%s/v1/bridge/%s", r_url, room);
-        int st = http_req_psram(url, HTTP_METHOD_GET, r_key, NULL, NULL, 0, 2200, &resp, HTTP_SMALL_MAX);
-        free(resp);
-        if (st == 200) {
-            s_bridge_mode = HUB_BRIDGE_RELAY;
-            char *arr = heap_caps_malloc(1024, MALLOC_CAP_SPIRAM);
-            char *enc = heap_caps_malloc(1800, MALLOC_CAP_SPIRAM);
-            if (arr && enc && tasks_collect_sync_json(TASK_SYNC_LUMEN, arr, 1024, 4, true) > 0 &&
-                encrypt_for_bridge(arr, enc, 1800)) {
-                char *p_resp = NULL;
-                int pst = http_req_psram(url, HTTP_METHOD_POST, r_key, "application/json",
-                                         enc, (int)strlen(enc), 2200, &p_resp, 256);
-                if (pst == 200) {
-                    cJSON *sent = cJSON_Parse(arr);
-                    int sn = cJSON_GetArraySize(sent);
-                    for (int i = 0; i < sn; i++) {
-                        const char *eid = cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(sent, i), "entity_id"));
-                        if (eid) tasks_mark_synced(eid, TASK_SYNC_LUMEN);
-                    }
-                    cJSON_Delete(sent);
-                }
-                free(p_resp);
-            }
-            free(arr);
-            free(enc);
-            return;
-        }
-    }
     s_bridge_mode = HUB_BRIDGE_ALONE;
+    if (!b_url[0]) return;
+    char url[160], *resp = NULL;
+    snprintf(url, sizeof(url), "%s/v1/ping", b_url);
+    int st = http_request_psram(url, HTTP_METHOD_GET, NULL, NULL, NULL, 0, 1200, &resp, 256);
+    free(resp);
+    if (st == 200) s_bridge_mode = HUB_BRIDGE_LAN;
 }
 
 static void hub_task(void *arg)
@@ -729,16 +460,7 @@ static void hub_task(void *arg)
 void hub_init(void)
 {
     if (!s_lock) s_lock = xSemaphoreCreateMutex();
-    if (!s_save_timer) {
-        const esp_timer_create_args_t args = {
-            .callback = on_save_timer,
-            .arg = NULL,
-            .dispatch_method = ESP_TIMER_TASK,
-            .name = "hub_save",
-            .skip_unhandled_events = false,
-        };
-        esp_timer_create(&args, &s_save_timer);
-    }
+    persist_debounce_init(&s_save_db, "hub_save", on_save_timer);
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
     reset_usage_locked();
@@ -749,22 +471,13 @@ void hub_init(void)
         l = sizeof(s_bridge_key);        nvs_get_str(h, "b_key", s_bridge_key, &l);
         l = sizeof(s_relay_url);         nvs_get_str(h, "r_url", s_relay_url, &l);
         l = sizeof(s_relay_key);         nvs_get_str(h, "r_key", s_relay_key, &l);
-        l = sizeof(s_room);              nvs_get_str(h, "room", s_room, &l);
         nvs_close(h);
     }
     if (!s_usage_url[0] && CONFIG_HUB_USAGE_URL[0]) strlcpy(s_usage_url, CONFIG_HUB_USAGE_URL, sizeof(s_usage_url));
     if (!s_bridge_url[0] && CONFIG_HUB_BRIDGE_URL[0]) strlcpy(s_bridge_url, CONFIG_HUB_BRIDGE_URL, sizeof(s_bridge_url));
     if (!s_relay_url[0] && CONFIG_HUB_RELAY_URL[0]) strlcpy(s_relay_url, CONFIG_HUB_RELAY_URL, sizeof(s_relay_url));
     if (!s_relay_key[0] && CONFIG_HUB_RELAY_KEY[0]) strlcpy(s_relay_key, CONFIG_HUB_RELAY_KEY, sizeof(s_relay_key));
-    bool save_room = false;
-    if (!s_room[0]) {
-        snprintf(s_room, sizeof(s_room), "pl-%08lx%08lx",
-                 (unsigned long)esp_random(), (unsigned long)esp_random());
-        save_room = true;
-    }
-    snprintf(s_pair_code, sizeof(s_pair_code), "%06lu", (unsigned long)(esp_random() % 1000000u));
     xSemaphoreGive(s_lock);
-    if (save_room) schedule_save();
 
     if (xTaskCreateWithCaps(hub_task, "hub", 8192, NULL, 3, NULL,
                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
@@ -817,16 +530,6 @@ void hub_get_bridge_key(char *buf, size_t len)
     xSemaphoreGive(s_lock);
 }
 
-void hub_get_room(char *buf, size_t len)
-{
-    if (!buf || !len) return;
-    buf[0] = '\0';
-    if (!s_lock) return;
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    strlcpy(buf, s_room, len);
-    xSemaphoreGive(s_lock);
-}
-
 hub_bridge_mode_t hub_bridge_mode(void) { return s_bridge_mode; }
 
 const char *hub_bridge_mode_label(void)
@@ -834,35 +537,6 @@ const char *hub_bridge_mode_label(void)
     if (s_bridge_mode == HUB_BRIDGE_LAN) return "Lumen LAN";
     if (s_bridge_mode == HUB_BRIDGE_RELAY) return "Lumen Relay";
     return "Sozinha";
-}
-
-bool hub_is_paired(void)
-{
-    if (!s_lock) return false;
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    bool ok = s_bridge_key[0] != '\0';
-    xSemaphoreGive(s_lock);
-    return ok;
-}
-
-const char *hub_pair_code(void) { return s_pair_code; }
-
-void hub_regen_pair_code(void)
-{
-    if (!s_lock) return;
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    snprintf(s_pair_code, sizeof(s_pair_code), "%06lu", (unsigned long)(esp_random() % 1000000u));
-    xSemaphoreGive(s_lock);
-}
-
-void hub_revoke_pairing(void)
-{
-    if (!s_lock) return;
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_bridge_key[0] = '\0';
-    s_bridge_mode = HUB_BRIDGE_ALONE;
-    xSemaphoreGive(s_lock);
-    schedule_save();
 }
 
 static bool play_wav_from_b64(const char *wav_b64, int fallback_sr)
@@ -901,14 +575,20 @@ static bool bridge_voice_request(const char *ctype, const char *body, int body_l
     char b_url[128], b_key[80];
     xSemaphoreTake(s_lock, portMAX_DELAY);
     strlcpy(b_url, s_bridge_url, sizeof(b_url));
-    strlcpy(b_key, s_bridge_key, sizeof(b_key));
+    strlcpy(b_key, s_bridge_key, sizeof(b_key));  // chave antiga (legado), se houver
     xSemaphoreGive(s_lock);
-    if (!b_url[0] || !b_key[0]) return false;
+    if (!b_url[0]) return false;
+    if (!b_key[0]) {
+        char rk[72];
+        mqtt_link_key(rk, sizeof(rk));
+        sm_hmac_hex(rk, "voice", b_key);  // 65 bytes cabem em b_key[80]
+        if (!b_key[0]) return false;
+    }
 
     char url[160];
     snprintf(url, sizeof(url), "%s/v1/voice", b_url);
     char *resp = NULL;
-    int st = http_req_psram(url, HTTP_METHOD_POST, b_key, ctype,
+    int st = http_request_psram(url, HTTP_METHOD_POST, b_key, ctype,
                             body, body_len, 12000, &resp, HTTP_VOICE_MAX);
     if (st != 200 || !resp) {
         free(resp);
@@ -1338,9 +1018,17 @@ void hub_agent_ui_close(void)
 
 bool hub_agent_ui_is_open(void) { return s_agent_panel != NULL; }
 
+static lv_timer_t *s_pair_timer = NULL;
+static lv_obj_t *s_pair_state = NULL;
+
 static void on_pair_close(lv_event_t *e) { (void)e; hub_pair_ui_close(); }
-static void on_pair_new(lv_event_t *e) { (void)e; hub_regen_pair_code(); hub_pair_ui_open(); }
-static void on_pair_rev(lv_event_t *e) { (void)e; hub_revoke_pairing(); hub_pair_ui_open(); }
+static void on_pair_rev(lv_event_t *e) { (void)e; mqtt_link_revoke(); hub_pair_ui_open(); }
+
+static void on_pair_tick(lv_timer_t *t)
+{
+    (void)t;
+    if (s_pair_state) lv_label_set_text(s_pair_state, mqtt_link_state_text());
+}
 
 void hub_pair_ui_open(void)
 {
@@ -1353,34 +1041,45 @@ void hub_pair_ui_open(void)
     lv_obj_add_flag(s_pair_panel, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(s_pair_panel, LV_OBJ_FLAG_SCROLLABLE);
 
-    make_lbl(s_pair_panel, &font_inter_36, 0xF3EEE6, "Pareamento");
-    lv_obj_set_pos(lv_obj_get_child(s_pair_panel, 0), 26, 20);
+    lv_obj_t *tt = make_lbl(s_pair_panel, &font_inter_36, 0xF3EEE6, "Pareamento");
+    lv_obj_set_pos(tt, 26, 14);
     add_back_btn(s_pair_panel, on_pair_close);
 
-    lv_obj_t *code = make_lbl(s_pair_panel, &font_inter_80, 0xE99A3D, s_pair_code);
-    lv_obj_align(code, LV_ALIGN_TOP_MID, 0, 128);
+    char room[16];
+    mqtt_link_room(room, sizeof(room));
+    if (mqtt_link_has_broker()) {
+        char *pj = heap_caps_malloc(512, MALLOC_CAP_SPIRAM);
+        if (pj && mqtt_link_get_pair_json(pj, 512)) {
+            lv_obj_t *qr = lv_qrcode_create(s_pair_panel);
+            lv_qrcode_set_size(qr, 250);
+            lv_qrcode_set_dark_color(qr, lv_color_black());
+            lv_qrcode_set_light_color(qr, lv_color_white());
+            lv_qrcode_update(qr, pj, strlen(pj));
+            lv_obj_set_style_border_color(qr, lv_color_white(), 0);  // margem clara para a leitura
+            lv_obj_set_style_border_width(qr, 8, 0);
+            lv_obj_align(qr, LV_ALIGN_TOP_MID, 0, 62);
+        }
+        free(pj);
+    } else {
+        lv_obj_t *h = make_lbl(s_pair_panel, &font_inter_24, 0xAAA6A0,
+                               "Configure o broker no portal em Wi-Fi > Celular");
+        lv_obj_set_width(h, 400);
+        lv_label_set_long_mode(h, LV_LABEL_LONG_MODE_WRAP);
+        lv_obj_set_style_text_align(h, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_align(h, LV_ALIGN_TOP_MID, 0, 160);
+    }
 
-    char msg[128];
-    snprintf(msg, sizeof(msg), "Estado: %s\nLumen %s",
-             hub_bridge_mode_label(), hub_is_paired() ? "pareado" : "aguardando código");
-    lv_obj_t *ml = make_lbl(s_pair_panel, &font_inter_20, 0xAAA6A0, msg);
-    lv_obj_set_style_text_align(ml, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(ml, LV_ALIGN_TOP_MID, 0, 240);
-
-    lv_obj_t *bn = lv_button_create(s_pair_panel);
-    lv_obj_set_size(bn, 206, 64);
-    lv_obj_set_pos(bn, 26, 388);
-    lv_obj_set_style_radius(bn, 18, 0);
-    lv_obj_set_style_bg_color(bn, lv_color_hex(0x1C1B19), 0);
-    lv_obj_set_style_bg_opa(bn, LV_OPA_COVER, 0);
-    lv_obj_set_style_shadow_width(bn, 0, 0);
-    lv_obj_add_event_cb(bn, on_pair_new, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *bnl = make_lbl(bn, &font_inter_20, 0xF3EEE6, "Novo código");
-    lv_obj_center(bnl);
+    char rl[32];
+    snprintf(rl, sizeof(rl), "Sala %s", room);
+    lv_obj_t *rm = make_lbl(s_pair_panel, &font_inter_20, 0xF3EEE6, rl);
+    lv_obj_align(rm, LV_ALIGN_TOP_MID, 0, 338);
+    s_pair_state = make_lbl(s_pair_panel, &font_inter_20, 0xE99A3D, mqtt_link_state_text());
+    lv_obj_align(s_pair_state, LV_ALIGN_TOP_MID, 0, 366);
+    s_pair_timer = lv_timer_create(on_pair_tick, 1000, NULL);
 
     lv_obj_t *br = lv_button_create(s_pair_panel);
-    lv_obj_set_size(br, 206, 64);
-    lv_obj_set_pos(br, 248, 388);
+    lv_obj_set_size(br, 206, 56);
+    lv_obj_align(br, LV_ALIGN_TOP_MID, 0, 406);
     lv_obj_set_style_radius(br, 18, 0);
     lv_obj_set_style_bg_color(br, lv_color_hex(0x1C1B19), 0);
     lv_obj_set_style_bg_opa(br, LV_OPA_COVER, 0);
@@ -1392,6 +1091,9 @@ void hub_pair_ui_open(void)
 
 void hub_pair_ui_close(void)
 {
+    if (s_pair_timer) lv_timer_delete(s_pair_timer);
+    s_pair_timer = NULL;
+    s_pair_state = NULL;
     if (s_pair_panel) lv_obj_delete(s_pair_panel);
     s_pair_panel = NULL;
 }
@@ -1456,26 +1158,6 @@ static esp_err_t h_ping(httpd_req_t *r)
     return ESP_OK;
 }
 
-static esp_err_t h_pair(httpd_req_t *r)
-{
-    httpd_resp_set_type(r, "application/json");
-    httpd_resp_sendstr(r, "{\"ok\":true,\"key\":\"mockkey_0123456789abcdef0123456789abcd\"}");
-    return ESP_OK;
-}
-
-static esp_err_t h_tsync(httpd_req_t *r)
-{
-    char *b = heap_caps_malloc(1024, MALLOC_CAP_SPIRAM);
-    if (b) {
-        httpd_req_recv(r, b, 1023);
-        free(b);
-    }
-    httpd_resp_set_type(r, "application/json");
-    httpd_resp_sendstr(r, "{\"ok\":true,\"envelopes\":[{\"entity_id\":\"lm-100\","
-                          "\"payload\":{\"text\":\"Tarefa via Lumen\",\"done\":false,\"due_ts\":0}}]}");
-    return ESP_OK;
-}
-
 static esp_err_t h_voice(httpd_req_t *r)
 {
     char *b = heap_caps_malloc(512, MALLOC_CAP_SPIRAM);
@@ -1531,8 +1213,6 @@ bool hub_run_self_test(char *report, size_t len)
         {"/api/agents/decide", HTTP_POST, h_decide, NULL},
         {"/v1/agenda", HTTP_GET, h_agenda, NULL},
         {"/v1/ping", HTTP_GET, h_ping, NULL},
-        {"/v1/pair", HTTP_POST, h_pair, NULL},
-        {"/v1/tasks/sync", HTTP_POST, h_tsync, NULL},
         {"/v1/voice", HTTP_POST, h_voice, NULL},
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
@@ -1557,48 +1237,18 @@ bool hub_run_self_test(char *report, size_t len)
                    !hub_approval_gate_allows(true, 900) &&
                    hub_approval_gate_allows(true, 2000);
 
-    char *presp = NULL;
-    int pst = http_req_psram("http://127.0.0.1:18737/v1/pair", HTTP_METHOD_POST, NULL,
-                             "application/json", "{\"code\":\"123456\",\"device_id\":\"esp32\"}",
-                             39, 1500, &presp, 512);
-    bool pair_ok = false;
-    if (pst == 200 && presp) {
-        cJSON *pj = cJSON_Parse(presp);
-        const char *k = cJSON_GetStringValue(cJSON_GetObjectItem(pj, "key"));
-        if (k && k[0]) {
-            xSemaphoreTake(s_lock, portMAX_DELAY);
-            strlcpy(s_bridge_key, k, sizeof(s_bridge_key));
-            xSemaphoreGive(s_lock);
-            pair_ok = true;
-        }
-        cJSON_Delete(pj);
-    }
-    free(presp);
-
     poll_usage();
     poll_agents();
     send_agent_decision_now("allow");
     s_open_agent_req = false;
     poll_agenda();
     poll_bridge();
+    bool ping_ok = (s_bridge_mode == HUB_BRIDGE_LAN);
 
     hub_usage_t us;
     hub_usage_snapshot(&us);
     char abuf[96] = "";
     hub_agenda_idle(abuf, sizeof(abuf));
-
-    int before_tot = tasks_total_count();
-    tasks_add("Tarefa local hub");
-    sync_tasks_lan("http://127.0.0.1:18737", s_bridge_key);
-    int mid_tot = tasks_total_count();
-    // Segunda chamada com mesmo UID nao pode duplicar a tarefa recebida.
-    tasks_upsert_remote("lm-100", "Tarefa via Lumen", false, 0, TASK_SYNC_LUMEN);
-    int after_tot = tasks_total_count();
-    bool dedup_ok = (mid_tot == before_tot + 2) && (after_tot == mid_tot);
-    char unused_m[64];
-    tasks_complete_match("Tarefa local hub", unused_m, sizeof(unused_m));
-    tasks_complete_match("Tarefa via Lumen", unused_m, sizeof(unused_m));
-    if (before_tot == 0) tasks_clear_all();
 
     char vans[128] = "";
     bool voice_ok = hub_bridge_ask_text("Oi", vans, sizeof(vans)) && strstr(vans, "Lumen") != NULL;
@@ -1627,9 +1277,9 @@ bool hub_run_self_test(char *report, size_t len)
     xSemaphoreGive(s_lock);
 
     snprintf(report, len,
-             "gate=%d pair=%d usage=%d agenda=%d decide=%d dedup=%d voice=%d off=%d fb=%d bridge=%s",
-             gate_ok ? 1 : 0, pair_ok ? 1 : 0, (us.claude_5h_pct == 42 && us.codex_wk_pct == 70) ? 1 : 0,
-             strstr(abuf, "15:30") != NULL ? 1 : 0, s_test_decided ? 1 : 0, dedup_ok ? 1 : 0,
+             "gate=%d ping=%d usage=%d agenda=%d decide=%d voice=%d off=%d fb=%d bridge=%s",
+             gate_ok ? 1 : 0, ping_ok ? 1 : 0, (us.claude_5h_pct == 42 && us.codex_wk_pct == 70) ? 1 : 0,
+             strstr(abuf, "15:30") != NULL ? 1 : 0, s_test_decided ? 1 : 0,
              voice_ok ? 1 : 0, off_ok ? 1 : 0, fb_ok ? 1 : 0, vans);
-    return gate_ok && pair_ok && (us.claude_5h_pct == 42) && s_test_decided && dedup_ok && voice_ok && off_ok && fb_ok;
+    return gate_ok && ping_ok && (us.claude_5h_pct == 42) && s_test_decided && voice_ok && off_ok && fb_ok;
 }

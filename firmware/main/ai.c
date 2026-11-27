@@ -369,7 +369,7 @@ static char *build_instructions(bool with_tools)
              persona, when,
              with_tools
                  ? " Use sempre as ferramentas anotar_tarefa, listar_tarefas, concluir_tarefa, "
-                   "agendar_lembrete, configurar_alarme, clima_cidade, trocar_personagem, "
+                   "agendar_lembrete, configurar_alarme, clima_cidade, "
                    "pesquisar_web, controlar_casa, controlar_musica e buscar_memoria quando o usuário pedir "
                    "ou perguntar sobre conversas e fatos antigos."
                  : "",
@@ -434,9 +434,6 @@ static char *build_request_json(cJSON *input_arr, bool with_tools, const char *o
         static const tool_arg_t a_cli[] = {
             {"cidade", "Nome da cidade para previsão/salvar, ou 'atual' para a configurada", true},
         };
-        static const tool_arg_t a_per[] = {
-            {"personagem", "Nome: Mochi, Sprout, Peach ou Nimbus", true},
-        };
         static const tool_arg_t a_web[] = {
             {"consulta", "Termo ou pergunta objetiva para pesquisar", true},
         };
@@ -456,7 +453,6 @@ static char *build_request_json(cJSON *input_arr, bool with_tools, const char *o
         add_tool_schema_ex(tools, "agendar_lembrete", "Cria uma tarefa com lembrete com hora marcada e aviso sonoro.", a_rem, 2);
         add_tool_schema_ex(tools, "configurar_alarme", "Cria, lista ou remove alarmes recorrentes na placa.", a_alm, 4);
         add_tool_schema_ex(tools, "clima_cidade", "Consulta o clima de agora/amanhã ou altera a cidade salva na placa.", a_cli, 1);
-        add_tool_schema_ex(tools, "trocar_personagem", "Troca o personagem ativo na placa (Mochi, Sprout, Peach, Nimbus).", a_per, 1);
         add_tool_schema_ex(tools, "pesquisar_web", "Pesquisa informações gerais na web em português.", a_web, 1);
         add_tool_schema_ex(tools, "controlar_casa", "Lista ou aciona aparelhos da casa no Home Assistant.", a_casa, 2);
         add_tool_schema_ex(tools, "controlar_musica", "Controla reprodução de música/mídia ou volume do alto-falante.", a_mus, 1);
@@ -678,28 +674,6 @@ static void exec_tool_call(sse_ctx_t *ctx, cJSON *item)
         cJSON_AddBoolToObject(res, "ok", ok);
         cJSON_AddStringToObject(res, "clima", wsum);
         append_fallback(ctx, ok ? wsum : "Não consegui consultar o clima dessa cidade.");
-    } else if (strcmp(name, "trocar_personagem") == 0) {
-        const char *per = args ? cJSON_GetStringValue(cJSON_GetObjectItem(args, "personagem")) : NULL;
-        int idx = -1;
-        if (per) {
-            for (int i = 0; i < mochi_character_count(); i++) {
-                if (strcasecmp(per, mochi_character_name(i)) == 0) {
-                    idx = i;
-                    break;
-                }
-            }
-        }
-        bool ok = (idx >= 0);
-        if (ok) {
-            mochi_set_character(idx);
-            char msg[96];
-            snprintf(msg, sizeof(msg), "Agora sou %s.", mochi_character_name(idx));
-            cJSON_AddStringToObject(res, "personagem", mochi_character_name(idx));
-            append_fallback(ctx, msg);
-        } else {
-            append_fallback(ctx, "Escolha entre Mochi, Sprout, Peach ou Nimbus.");
-        }
-        cJSON_AddBoolToObject(res, "ok", ok);
     } else if (strcmp(name, "pesquisar_web") == 0) {
         const char *q = args ? cJSON_GetStringValue(cJSON_GetObjectItem(args, "consulta")) : NULL;
         char *wbuf = heap_caps_malloc(512, MALLOC_CAP_SPIRAM);

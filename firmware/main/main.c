@@ -17,16 +17,18 @@
 #include "nvs_flash.h"
 #include "audio.h"
 #include "battery.h"
-#include "ble_bridge.h"
+#include "notif_ui.h"
 #include "extras.h"
 #include "fonts.h"
 #include "harness.h"
 #include "hub.h"
+#include "mqtt_link.h"
 #include "memory.h"
 #include "mochi_ui.h"
 #include "net.h"
 #include "portal.h"
 #include "sdcard_store.h"
+#include "persist.h"
 #include "settings_ui.h"
 #include "tasks_ui.h"
 #include "ui_state.h"
@@ -162,7 +164,9 @@ static void set_visible(lv_obj_t *obj, bool visible)
 
 static void on_recorded(const int16_t *pcm, int samples, int rate)
 {
-    int ms = (rate > 0) ? (int)((int64_t)samples * 1000 / rate) : 0;
+    // O toque mínimo conta só o tempo segurado, sem o pré-roll que vem no começo do buffer.
+    int held = samples - audio_preroll_samples();
+    int ms = (rate > 0 && held > 0) ? (int)((int64_t)held * 1000 / rate) : 0;
     if (ms < MIN_HOLD_MS) {
         s_short_hold_us = esp_timer_get_time();
         ESP_LOGI(TAG, "toque curto (%d ms): segure enquanto fala", ms);
@@ -240,7 +244,7 @@ static void poll_hold_inputs(void)
                     if (hub_usage_ui_is_open()) hub_usage_ui_close();
                     if (hub_agent_ui_is_open()) hub_agent_ui_close();
                     if (hub_pair_ui_is_open()) hub_pair_ui_close();
-                    if (ble_notif_ui_is_open()) ble_notif_ui_close();
+                    if (notif_ui_is_open()) notif_ui_close();
                     if (extras_ui_is_open()) extras_ui_close_all();
                     begin_hold_talk(HOLD_BTN, NULL);
                 }
@@ -507,7 +511,7 @@ static void poll_alerts_1s(int64_t now_us)
 
     if (now_s <= 1700000000 || s_preview != UI_PREVIEW_NONE ||
         audio_state() != AUDIO_IDLE || wifi_ui_is_open() ||
-        hub_alert_active() || ble_notif_ui_is_open()) {
+        hub_alert_active() || notif_ui_is_open()) {
         return;
     }
 
@@ -756,7 +760,7 @@ static void refresh_ui(lv_timer_t *t)
         poll_hold_inputs();
         poll_alerts_1s(now_us);
         hub_tick_lvgl();
-        ble_bridge_tick_lvgl();
+        notif_ui_tick_lvgl();
     }
     tasks_ui_refresh_if_dirty();
 
@@ -1104,7 +1108,7 @@ static void build_active_overlay_buttons(lv_obj_t *scr)
     lv_obj_set_style_border_color(s_act_back_btn, lv_color_hex(COL_DIVIDER), 0);
     lv_obj_set_style_shadow_width(s_act_back_btn, 0, 0);
     lv_obj_add_event_cb(s_act_back_btn, on_act_foot, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *back_lbl = make_label(s_act_back_btn, &lv_font_montserrat_20, COL_IVORY);
+    lv_obj_t *back_lbl = make_label(s_act_back_btn, &font_inter_20, COL_IVORY);
     lv_label_set_text(back_lbl, LV_SYMBOL_LEFT);
     lv_obj_center(back_lbl);
 
@@ -1400,6 +1404,7 @@ void app_main(void)
         err = nvs_flash_init();
     }
     ESP_ERROR_CHECK(err);
+    persist_init();
 
     bsp_display_cfg_t disp_cfg = {
         .lv_adapter_cfg = ESP_LV_ADAPTER_DEFAULT_CONFIG(),
@@ -1458,6 +1463,7 @@ void app_main(void)
     }
 
     net_start();
+    mqtt_link_start();
     extras_init();
     hub_init();
     s_has_ai = ai_start();
@@ -1467,7 +1473,6 @@ void app_main(void)
     memory_init();
     alarms_init();
     weather_start();
-    ble_bridge_start();
 
     bsp_display_lock(-1);
     lv_async_call(build_ui_async, NULL);
