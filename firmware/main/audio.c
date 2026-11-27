@@ -13,9 +13,10 @@
 
 #define SAMPLE_RATE     22050          // padrão do BSP: mono, 16 bits
 #define CHUNK_SAMPLES   441            // 20 ms
+#define FLUSH_SAMPLES   882            // 40 ms de silêncio para zerar o DMA I2S sem estalo
 #define RECORD_MAX_SECS 30
 #define REC_SAMPLES     (SAMPLE_RATE * RECORD_MAX_SECS)
-#define SPK_VOLUME      70             // 0-100
+#define SPK_VOLUME      72             // 0-100
 #define MIC_GAIN_DB     30.0f
 
 typedef enum { CMD_BEEP, CMD_CHIME, CMD_RECORD, CMD_RECORD_CB, CMD_PLAY_EXT } cmd_t;
@@ -33,6 +34,7 @@ static int16_t *s_rec;  // PSRAM
 static int16_t *s_ext_pcm;
 static int s_ext_samples;
 static int s_vol = SPK_VOLUME;
+static const int16_t s_silence_flush[FLUSH_SAMPLES] = {0};
 
 static int level_from_samples(const int16_t *x, int n)
 {
@@ -55,38 +57,116 @@ static void play(const int16_t *data, int samples)
 {
     s_state = AUDIO_PLAYING;
     esp_codec_dev_write(s_spk, (void *)data, samples * sizeof(int16_t));
+    // Envia 40 ms de zeros para drenar o DMA I2S sem clique/estalo no alto-falante
+    esp_codec_dev_write(s_spk, (void *)s_silence_flush, sizeof(s_silence_flush));
     s_state = AUDIO_IDLE;
+}
+
+// Mistura uma nota acústica suave (tipo marimba/sino quente) com ataque cosseno e decaimento exponencial
+static void mix_warm_note(float *mix, int total_n, int start_idx,
+                          float freq_hz, float dur_s, float amp, float decay_rate)
+{
+    const int dur_n = (int)(dur_s * SAMPLE_RATE);
+    const int atk_n = (int)(0.007f * SAMPLE_RATE);  // 7 ms de ataque macio
+    const float w1 = 2.0f * (float)M_PI * freq_hz / SAMPLE_RATE;
+    const float w2 = w1 * 2.0f;
+    const float w3 = w1 * 3.0f;
+
+    for (int i = 0; i < dur_n; i++) {
+        int idx = start_idx + i;
+        if (idx < 0 || idx >= total_n) continue;
+        float t = (float)i / (float)SAMPLE_RATE;
+        float atk = (i < atk_n) ? 0.5f * (1.0f - cosf((float)M_PI * i / (float)atk_n)) : 1.0f;
+        float env = atk * expf(-t * decay_rate);
+        // Fecha suavemente nos últimos 12 ms para nunca cortar no meio do ciclo
+        int rem = dur_n - 1 - i;
+        if (rem < 264) {
+            env *= (float)rem / 264.0f;
+        }
+        float s = sinf(w1 * i)
+                + 0.22f * expf(-t * (decay_rate * 1.6f)) * sinf(w2 * i)
+                + 0.06f * expf(-t * (decay_rate * 2.5f)) * sinf(w3 * i);
+        mix[idx] += amp * env * s;
+    }
+}
+
+static void play_float_mix(const float *mix, int total_n)
+{
+    int16_t *pcm = heap_caps_malloc((size_t)total_n * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    if (!pcm) return;
+    for (int i = 0; i < total_n; i++) {
+        // Soft-limiter suave evita qualquer distorção metálica no alto-falante pequeno
+        float v = tanhf(mix[i]);
+        pcm[i] = (int16_t)(v * 26000.0f);
+    }
+    play(pcm, total_n);
+    free(pcm);
 }
 
 static void do_beep(void)
 {
-    const int n = SAMPLE_RATE * 3 / 10;  // 300 ms
-    int16_t *buf = heap_caps_malloc(n * sizeof(int16_t), MALLOC_CAP_SPIRAM);
-    if (!buf) return;
-    for (int i = 0; i < n; i++) {
-        // 880 Hz com rampa de entrada e saída para não estalar
-        float env = fminf(1.0f, fminf(i, n - i) / 400.0f);
-        buf[i] = (int16_t)(12000 * env * sinf(2.0f * (float)M_PI * 880.0f * i / SAMPLE_RATE));
-    }
-    play(buf, n);
-    free(buf);
+    // Toque curto e agradável (quinta justa ascendente E5 -> B5 estilo marimba)
+    const int total_n = (int)(0.27f * SAMPLE_RATE);
+    float *mix = heap_caps_calloc((size_t)total_n, sizeof(float), MALLOC_CAP_SPIRAM);
+    if (!mix) return;
+
+    mix_warm_note(mix, total_n, (int)(0.010f * SAMPLE_RATE), 659.25f, 0.15f, 0.44f, 15.0f);  // E5
+    mix_warm_note(mix, total_n, (int)(0.068f * SAMPLE_RATE), 987.77f, 0.19f, 0.48f, 13.0f);  // B5
+
+    play_float_mix(mix, total_n);
+    free(mix);
 }
 
 static void do_chime(void)
 {
-    static const float freqs[3] = {660.0f, 880.0f, 1100.0f};
-    const int note = SAMPLE_RATE * 14 / 100;  // 140 ms por nota
-    const int total = note * 3;
-    int16_t *buf = heap_caps_malloc(total * sizeof(int16_t), MALLOC_CAP_SPIRAM);
-    if (!buf) return;
-    for (int k = 0; k < 3; k++) {
-        for (int i = 0; i < note; i++) {
-            float env = fminf(1.0f, fminf(i, note - i) / 300.0f);
-            buf[k * note + i] = (int16_t)(13500 * env * sinf(2.0f * (float)M_PI * freqs[k] * i / SAMPLE_RATE));
+    // Arpejo acolhedor de 4 notas (C5 -> E5 -> G5 -> C6) sobrepostas para lembretes/alarmes
+    const int total_n = (int)(0.68f * SAMPLE_RATE);
+    float *mix = heap_caps_calloc((size_t)total_n, sizeof(float), MALLOC_CAP_SPIRAM);
+    if (!mix) return;
+
+    mix_warm_note(mix, total_n, (int)(0.010f * SAMPLE_RATE), 523.25f, 0.28f, 0.34f, 9.5f);   // C5
+    mix_warm_note(mix, total_n, (int)(0.095f * SAMPLE_RATE), 659.25f, 0.28f, 0.36f, 9.5f);   // E5
+    mix_warm_note(mix, total_n, (int)(0.180f * SAMPLE_RATE), 783.99f, 0.30f, 0.38f, 9.0f);   // G5
+    mix_warm_note(mix, total_n, (int)(0.265f * SAMPLE_RATE), 1046.50f, 0.40f, 0.44f, 7.5f);  // C6
+
+    play_float_mix(mix, total_n);
+    free(mix);
+}
+
+// Condicionamento DSP para alto-falante pequeno: remove graves/DC que fazem vibrar,
+// aplica limitador suave para voz mais limpa e rampa anti-clique nas bordas.
+static void condition_speaker_pcm16(int16_t *pcm, int n)
+{
+    if (!pcm || n <= 0) return;
+
+    // Filtro passa-alta de 1ª ordem (~160 Hz em 22050 Hz): tira DC e sub-graves que distorcem no micro-falante
+    const float alpha = 0.956f;
+    float prev_x = 0.0f;
+    float prev_y = 0.0f;
+    const int fade_in = n < 110 ? n : 110;    // ~5 ms
+    const int fade_out = n < 176 ? n : 176;   // ~8 ms
+
+    for (int i = 0; i < n; i++) {
+        float x = (float)pcm[i] / 32768.0f;
+        float y = alpha * (prev_y + x - prev_x);
+        prev_x = x;
+        prev_y = y;
+
+        // Ganho leve de presença + limitador suave (soft-knee) para não rachar nos picos
+        y = tanhf(y * 1.18f);
+
+        if (i < fade_in) {
+            y *= 0.5f * (1.0f - cosf((float)M_PI * i / (float)fade_in));
+        } else if (i >= n - fade_out) {
+            int rem = n - 1 - i;
+            y *= 0.5f * (1.0f - cosf((float)M_PI * rem / (float)fade_out));
         }
+
+        int32_t out = (int32_t)(y * 31000.0f);
+        if (out > 32767) out = 32767;
+        if (out < -32768) out = -32768;
+        pcm[i] = (int16_t)out;
     }
-    play(buf, total);
-    free(buf);
 }
 
 static void record_hold(void)
@@ -112,6 +192,7 @@ static void do_record_and_play(void)
     record_hold();
     s_rec_pending = false;
     if (s_rec_samples >= SAMPLE_RATE * 3 / 10) {
+        condition_speaker_pcm16(s_rec, s_rec_samples);
         play(s_rec, s_rec_samples);
     }
     s_state = AUDIO_IDLE;
@@ -134,6 +215,7 @@ static void do_play_ext(void)
     s_ext_pcm = NULL;
     s_ext_samples = 0;
     if (pcm && n > 0) {
+        condition_speaker_pcm16(pcm, n);
         play(pcm, n);
     }
     free(pcm);
@@ -180,7 +262,7 @@ bool audio_start(void)
         ESP_LOGE(TAG, "não consegui abrir os codecs");
         return false;
     }
-    esp_codec_dev_set_out_vol(s_spk, SPK_VOLUME);
+    esp_codec_dev_set_out_vol(s_spk, s_vol);
     esp_codec_dev_set_in_gain(s_mic, MIC_GAIN_DB);
 
     s_rec = heap_caps_malloc(REC_SAMPLES * sizeof(int16_t), MALLOC_CAP_SPIRAM);
