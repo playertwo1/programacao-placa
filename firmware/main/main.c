@@ -27,6 +27,7 @@
 #include "net.h"
 #include "portal.h"
 #include "sdcard_store.h"
+#include "settings_ui.h"
 #include "tasks_ui.h"
 #include "ui_state.h"
 #include "weather.h"
@@ -293,6 +294,9 @@ static void on_idle_touch(lv_event_t *e)
             s_swipe_consumed = true;
             if (dx < 0) hub_usage_ui_open();
             else        hub_pair_ui_open();
+        } else if (dy >= 90 && abs(dx) <= 80) {
+            s_swipe_consumed = true;
+            settings_ui_open();
         }
     }
 }
@@ -1289,7 +1293,7 @@ void app_main(void)
     disp_cfg.lv_adapter_cfg.stack_in_psram = true;
     lv_display_t *disp = bsp_display_start_with_config(&disp_cfg);
     if (disp) use_internal_draw_buffers(disp);
-    bsp_display_brightness_set(80);
+    settings_ui_init();
 
     s_has_pmu = battery_init(bsp_i2c_get_handle()) == ESP_OK;
     battery_status_t b;

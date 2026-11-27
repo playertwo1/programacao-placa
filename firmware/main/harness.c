@@ -30,6 +30,7 @@
 #include "net.h"
 #include "portal.h"
 #include "sdcard_store.h"
+#include "settings_ui.h"
 #include "tasks_ui.h"
 #include "ui_state.h"
 #include "weather.h"
@@ -260,6 +261,7 @@ static void close_all_overlays(void)
     hub_pair_ui_close();
     ble_notif_ui_close();
     extras_ui_close_all();
+    settings_ui_close();
 }
 
 static void handle_line(const char *line)
@@ -625,7 +627,8 @@ static void handle_line(const char *line)
         if (strcmp(m, "sd_info") == 0 || strcmp(m, "usage") == 0 ||
             strcmp(m, "agent_turn") == 0 || strcmp(m, "agent_approve") == 0 ||
             strcmp(m, "pair") == 0 || strcmp(m, "notif") == 0 ||
-            strcmp(m, "music") == 0 || strcmp(m, "home") == 0 || strcmp(m, "web") == 0) {
+            strcmp(m, "music") == 0 || strcmp(m, "home") == 0 ||
+            strcmp(m, "web") == 0 || strcmp(m, "settings") == 0) {
             bsp_display_lock(-1);
             close_all_overlays();
             if (strcmp(m, "sd_info") == 0) sdcard_ui_open();
@@ -637,6 +640,7 @@ static void handle_line(const char *line)
             else if (strcmp(m, "music") == 0) extras_set_preview(0);
             else if (strcmp(m, "home") == 0) extras_set_preview(1);
             else if (strcmp(m, "web") == 0) extras_set_preview(2);
+            else if (strcmp(m, "settings") == 0) settings_ui_open();
             bsp_display_unlock();
             usj_printf("OK ui %s\n", m);
             return;
