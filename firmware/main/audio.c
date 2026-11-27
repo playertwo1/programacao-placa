@@ -16,7 +16,7 @@
 #define FLUSH_SAMPLES   882            // 40 ms de silêncio para zerar o DMA I2S sem estalo
 #define RECORD_MAX_SECS 30
 #define REC_SAMPLES     (SAMPLE_RATE * RECORD_MAX_SECS)
-#define SPK_VOLUME      72             // 0-100
+#define SPK_VOLUME      100            // 0-100
 #define MIC_GAIN_DB     30.0f
 
 typedef enum { CMD_BEEP, CMD_CHIME, CMD_RECORD, CMD_RECORD_CB, CMD_PLAY_EXT } cmd_t;
@@ -96,8 +96,8 @@ static void play_float_mix(const float *mix, int total_n)
     if (!pcm) return;
     for (int i = 0; i < total_n; i++) {
         // Soft-limiter suave evita qualquer distorção metálica no alto-falante pequeno
-        float v = tanhf(mix[i]);
-        pcm[i] = (int16_t)(v * 26000.0f);
+        float v = tanhf(mix[i] * 1.35f);
+        pcm[i] = (int16_t)(v * 30500.0f);
     }
     play(pcm, total_n);
     free(pcm);
