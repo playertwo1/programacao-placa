@@ -6,13 +6,16 @@
 #include <time.h>
 #include "cJSON.h"
 #include "esp_attr.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "fonts.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "lvgl.h"
 #include "nvs.h"
+#include "sdcard_store.h"
 
 #define MAX_TASKS 32
 #define NVS_NS    "tasks"
@@ -20,10 +23,12 @@
 
 typedef struct {
     uint32_t id;
+    char uid[24];
     char title[96];
     bool done;
     int64_t due_ts;
     bool notified;
+    uint8_t sync_flags;
 } task_item_t;
 
 static const char *TAG = "tasks";
@@ -39,6 +44,11 @@ static lv_obj_t *s_panel = NULL;
 static lv_obj_t *s_sub = NULL;
 static lv_obj_t *s_list = NULL;
 
+static void make_uid(char *out, size_t len)
+{
+    snprintf(out, len, "esp-%08lx%08lx", (unsigned long)esp_random(), (unsigned long)esp_random());
+}
+
 static void on_save_timer(void *arg)
 {
     (void)arg;
@@ -51,9 +61,11 @@ static void on_save_timer(void *arg)
     for (int i = 0; i < s_count; i++) {
         cJSON *it = cJSON_CreateObject();
         cJSON_AddNumberToObject(it, "i", (double)s_tasks[i].id);
+        cJSON_AddStringToObject(it, "u", s_tasks[i].uid);
         cJSON_AddNumberToObject(it, "d", s_tasks[i].done ? 1 : 0);
         if (s_tasks[i].due_ts > 0) cJSON_AddNumberToObject(it, "due", (double)s_tasks[i].due_ts);
         if (s_tasks[i].notified) cJSON_AddNumberToObject(it, "not", 1);
+        if (s_tasks[i].sync_flags) cJSON_AddNumberToObject(it, "sf", s_tasks[i].sync_flags);
         cJSON_AddStringToObject(it, "t", s_tasks[i].title);
         cJSON_AddItemToArray(arr, it);
     }
@@ -69,6 +81,7 @@ static void on_save_timer(void *arg)
         nvs_commit(h);
         nvs_close(h);
     }
+    sdcard_store_save_json("tasks", json);
     free(json);
 }
 
@@ -136,6 +149,7 @@ static void on_row_click(lv_event_t *e)
         return;
     }
     s_tasks[i].done = !s_tasks[i].done;
+    s_tasks[i].sync_flags = 0;
     done_now = s_tasks[i].done;
     xSemaphoreGive(s_lock);
     schedule_save();
@@ -146,6 +160,51 @@ static void on_row_click(lv_event_t *e)
     lv_obj_t *lbl = lv_obj_get_child(row, 1);
     apply_row_state(box, check, lbl, done_now);
     update_subtitle();
+}
+
+static void load_tasks_json(const char *json, bool *need_save)
+{
+    cJSON *root = cJSON_Parse(json);
+    if (!root) return;
+    cJSON *nxt = cJSON_GetObjectItem(root, "next");
+    if (cJSON_IsNumber(nxt) && nxt->valuedouble >= 1) {
+        s_next_id = (uint32_t)nxt->valuedouble;
+    }
+    cJSON *arr = cJSON_GetObjectItem(root, "items");
+    if (cJSON_IsArray(arr)) {
+        int n = cJSON_GetArraySize(arr);
+        for (int i = 0; i < n && s_count < MAX_TASKS; i++) {
+            cJSON *it = cJSON_GetArrayItem(arr, i);
+            const char *t = cJSON_GetStringValue(cJSON_GetObjectItem(it, "t"));
+            const char *uid = cJSON_GetStringValue(cJSON_GetObjectItem(it, "u"));
+            cJSON *d = cJSON_GetObjectItem(it, "d");
+            cJSON *id = cJSON_GetObjectItem(it, "i");
+            cJSON *due = cJSON_GetObjectItem(it, "due");
+            cJSON *ntf = cJSON_GetObjectItem(it, "not");
+            cJSON *sf = cJSON_GetObjectItem(it, "sf");
+            if (t && t[0]) {
+                uint32_t tid = (cJSON_IsNumber(id) && id->valuedouble >= 1)
+                                   ? (uint32_t)id->valuedouble
+                                   : s_next_id++;
+                if (tid >= s_next_id) s_next_id = tid + 1;
+                s_tasks[s_count].id = tid;
+                if (uid && uid[0]) {
+                    strlcpy(s_tasks[s_count].uid, uid, sizeof(s_tasks[s_count].uid));
+                } else {
+                    make_uid(s_tasks[s_count].uid, sizeof(s_tasks[s_count].uid));
+                    *need_save = true;
+                }
+                s_tasks[s_count].done = cJSON_IsNumber(d) && d->valueint != 0;
+                s_tasks[s_count].due_ts = (cJSON_IsNumber(due) && due->valuedouble > 0)
+                                              ? (int64_t)due->valuedouble : 0;
+                s_tasks[s_count].notified = cJSON_IsNumber(ntf) && ntf->valueint != 0;
+                s_tasks[s_count].sync_flags = cJSON_IsNumber(sf) ? (uint8_t)sf->valueint : 0;
+                strlcpy(s_tasks[s_count].title, t, sizeof(s_tasks[s_count].title));
+                s_count++;
+            }
+        }
+    }
+    cJSON_Delete(root);
 }
 
 void tasks_init(void)
@@ -165,51 +224,31 @@ void tasks_init(void)
     s_count = 0;
     s_next_id = 1;
 
+    char *json = NULL;
     nvs_handle_t h;
-    if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) return;
-
-    size_t len = 0;
-    if (nvs_get_str(h, NVS_KEY, NULL, &len) == ESP_OK && len > 1 && len < 8192) {
-        char *json = malloc(len);
-        if (json && nvs_get_str(h, NVS_KEY, json, &len) == ESP_OK) {
-            cJSON *root = cJSON_Parse(json);
-            if (root) {
-                cJSON *nxt = cJSON_GetObjectItem(root, "next");
-                if (cJSON_IsNumber(nxt) && nxt->valuedouble >= 1) {
-                    s_next_id = (uint32_t)nxt->valuedouble;
-                }
-                cJSON *arr = cJSON_GetObjectItem(root, "items");
-                if (cJSON_IsArray(arr)) {
-                    int n = cJSON_GetArraySize(arr);
-                    for (int i = 0; i < n && s_count < MAX_TASKS; i++) {
-                        cJSON *it = cJSON_GetArrayItem(arr, i);
-                        const char *t = cJSON_GetStringValue(cJSON_GetObjectItem(it, "t"));
-                        cJSON *d = cJSON_GetObjectItem(it, "d");
-                        cJSON *id = cJSON_GetObjectItem(it, "i");
-                        cJSON *due = cJSON_GetObjectItem(it, "due");
-                        cJSON *ntf = cJSON_GetObjectItem(it, "not");
-                        if (t && t[0]) {
-                            uint32_t tid = (cJSON_IsNumber(id) && id->valuedouble >= 1)
-                                               ? (uint32_t)id->valuedouble
-                                               : s_next_id++;
-                            if (tid >= s_next_id) s_next_id = tid + 1;
-                            s_tasks[s_count].id = tid;
-                            s_tasks[s_count].done = cJSON_IsNumber(d) && d->valueint != 0;
-                            s_tasks[s_count].due_ts = (cJSON_IsNumber(due) && due->valuedouble > 0)
-                                                          ? (int64_t)due->valuedouble : 0;
-                            s_tasks[s_count].notified = cJSON_IsNumber(ntf) && ntf->valueint != 0;
-                            strlcpy(s_tasks[s_count].title, t, sizeof(s_tasks[s_count].title));
-                            s_count++;
-                        }
-                    }
-                }
-                cJSON_Delete(root);
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        size_t len = 0;
+        if (nvs_get_str(h, NVS_KEY, NULL, &len) == ESP_OK && len > 1 && len < 8192) {
+            json = heap_caps_malloc(len, MALLOC_CAP_SPIRAM);
+            if (json && nvs_get_str(h, NVS_KEY, json, &len) != ESP_OK) {
+                free(json);
+                json = NULL;
             }
         }
+        nvs_close(h);
+    }
+    if (!json) {
+        char *sd = heap_caps_malloc(8192, MALLOC_CAP_SPIRAM);
+        if (sd && sdcard_store_load_json("tasks", sd, 8192)) json = sd;
+        else free(sd);
+    }
+    bool need_save = false;
+    if (json) {
+        load_tasks_json(json, &need_save);
         free(json);
     }
-    nvs_close(h);
-    ESP_LOGI(TAG, "tarefas carregadas da NVS: %d (pendentes %d)", s_count, tasks_pending_count());
+    if (need_save) schedule_save();
+    ESP_LOGI(TAG, "tarefas carregadas: %d (pendentes %d)", s_count, tasks_pending_count());
 }
 
 int tasks_pending_count(void)
@@ -245,9 +284,11 @@ bool tasks_add_timed(const char *title, int64_t due_ts)
         return false;
     }
     s_tasks[s_count].id = s_next_id++;
+    make_uid(s_tasks[s_count].uid, sizeof(s_tasks[s_count].uid));
     s_tasks[s_count].done = false;
     s_tasks[s_count].due_ts = due_ts > 0 ? due_ts : 0;
     s_tasks[s_count].notified = false;
+    s_tasks[s_count].sync_flags = 0;
     strlcpy(s_tasks[s_count].title, title, sizeof(s_tasks[s_count].title));
     s_count++;
     s_ui_dirty = true;
@@ -333,6 +374,7 @@ bool tasks_complete_match(const char *query, char *matched_title, size_t len)
     }
     if (hit >= 0) {
         s_tasks[hit].done = true;
+        s_tasks[hit].sync_flags = 0;
         if (matched_title && len > 0) strlcpy(matched_title, s_tasks[hit].title, len);
         s_ui_dirty = true;
     }
@@ -383,6 +425,7 @@ bool tasks_snooze(uint32_t id, int snooze_sec)
             s_tasks[i].due_ts = next_ts;
             s_tasks[i].notified = false;
             s_tasks[i].done = false;
+            s_tasks[i].sync_flags = 0;
             s_ui_dirty = true;
             hit = true;
             break;
@@ -402,6 +445,7 @@ bool tasks_complete_id(uint32_t id)
         if (s_tasks[i].id == id) {
             s_tasks[i].done = true;
             s_tasks[i].notified = true;
+            s_tasks[i].sync_flags = 0;
             s_ui_dirty = true;
             hit = true;
             break;
@@ -410,6 +454,131 @@ bool tasks_complete_id(uint32_t id)
     xSemaphoreGive(s_lock);
     if (hit) schedule_save();
     return hit;
+}
+
+bool tasks_upsert_remote(const char *uid, const char *title, bool done, int64_t due_ts, uint8_t origin_flag)
+{
+    if (!s_lock || !title || !title[0]) return false;
+    while (*title == ' ') title++;
+    if (!*title) return false;
+
+    char norm_new[96];
+    normalize_pt(title, norm_new, sizeof(norm_new));
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    int idx = -1;
+    if (uid && uid[0]) {
+        for (int i = 0; i < s_count; i++) {
+            if (strcmp(s_tasks[i].uid, uid) == 0) {
+                idx = i;
+                break;
+            }
+        }
+    }
+    if (idx < 0 && norm_new[0]) {
+        char norm_cur[96];
+        for (int i = 0; i < s_count; i++) {
+            normalize_pt(s_tasks[i].title, norm_cur, sizeof(norm_cur));
+            if (strcmp(norm_cur, norm_new) == 0) {
+                idx = i;
+                break;
+            }
+        }
+    }
+
+    if (idx >= 0) {
+        if (uid && uid[0] && strncmp(s_tasks[idx].uid, "esp-", 4) == 0 && strcmp(s_tasks[idx].uid, uid) != 0) {
+            strlcpy(s_tasks[idx].uid, uid, sizeof(s_tasks[idx].uid));
+        }
+        strlcpy(s_tasks[idx].title, title, sizeof(s_tasks[idx].title));
+        s_tasks[idx].done = done;
+        if (due_ts > 0) s_tasks[idx].due_ts = due_ts;
+        if (done) s_tasks[idx].notified = true;
+        s_tasks[idx].sync_flags |= origin_flag;
+        s_ui_dirty = true;
+        xSemaphoreGive(s_lock);
+        schedule_save();
+        return true;
+    }
+
+    if (s_count >= MAX_TASKS) {
+        xSemaphoreGive(s_lock);
+        return false;
+    }
+    s_tasks[s_count].id = s_next_id++;
+    if (uid && uid[0]) strlcpy(s_tasks[s_count].uid, uid, sizeof(s_tasks[s_count].uid));
+    else make_uid(s_tasks[s_count].uid, sizeof(s_tasks[s_count].uid));
+    strlcpy(s_tasks[s_count].title, title, sizeof(s_tasks[s_count].title));
+    s_tasks[s_count].done = done;
+    s_tasks[s_count].due_ts = due_ts > 0 ? due_ts : 0;
+    s_tasks[s_count].notified = done;
+    s_tasks[s_count].sync_flags = origin_flag;
+    s_count++;
+    s_ui_dirty = true;
+    xSemaphoreGive(s_lock);
+    schedule_save();
+    return true;
+}
+
+int tasks_collect_sync_json(uint8_t flag, char *buf, size_t len, int max_items, bool only_unsynced)
+{
+    if (!buf || len < 4) return 0;
+    buf[0] = '\0';
+    if (!s_lock || max_items <= 0) {
+        strlcpy(buf, "[]", len);
+        return 0;
+    }
+
+    cJSON *arr = cJSON_CreateArray();
+    if (!arr) return 0;
+    int added = 0;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (int i = 0; i < s_count && added < max_items; i++) {
+        if (only_unsynced && (s_tasks[i].sync_flags & flag)) continue;
+        cJSON *env = cJSON_CreateObject();
+        cJSON_AddNumberToObject(env, "contract_version", 1);
+        cJSON_AddStringToObject(env, "entity_type", "todo");
+        cJSON_AddStringToObject(env, "entity_id", s_tasks[i].uid);
+        cJSON_AddStringToObject(env, "origin_role", "esp32");
+        cJSON_AddNumberToObject(env, "updated_at", (double)time(NULL));
+        cJSON *pl = cJSON_AddObjectToObject(env, "payload");
+        cJSON_AddStringToObject(pl, "id", s_tasks[i].uid);
+        cJSON_AddStringToObject(pl, "text", s_tasks[i].title);
+        cJSON_AddBoolToObject(pl, "done", s_tasks[i].done);
+        if (s_tasks[i].due_ts > 0) cJSON_AddNumberToObject(pl, "due_ts", (double)s_tasks[i].due_ts);
+        cJSON_AddItemToArray(arr, env);
+        added++;
+    }
+    xSemaphoreGive(s_lock);
+
+    char *out = cJSON_PrintUnformatted(arr);
+    cJSON_Delete(arr);
+    if (out) {
+        strlcpy(buf, out, len);
+        free(out);
+    } else {
+        strlcpy(buf, "[]", len);
+        added = 0;
+    }
+    return added;
+}
+
+void tasks_mark_synced(const char *uid, uint8_t flag)
+{
+    if (!s_lock || !uid || !uid[0]) return;
+    bool hit = false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (int i = 0; i < s_count; i++) {
+        if (strcmp(s_tasks[i].uid, uid) == 0) {
+            if ((s_tasks[i].sync_flags & flag) == 0) {
+                s_tasks[i].sync_flags |= flag;
+                hit = true;
+            }
+            break;
+        }
+    }
+    xSemaphoreGive(s_lock);
+    if (hit) schedule_save();
 }
 
 void tasks_format_for_prompt(char *buf, size_t len)

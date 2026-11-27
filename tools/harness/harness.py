@@ -334,6 +334,9 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("weather", help="Print current weather state")
     prt_p = subparsers.add_parser("portal", help="Start, stop, or self-test configuration HTTP portal")
     prt_p.add_argument("action", choices=("on", "off", "test"))
+    subparsers.add_parser("hub", help="Run loopback self-test for hub/usage/agents/agenda/lumen")
+    subparsers.add_parser("ble", help="Run BLE NimBLE & Segunda Mente bridge self-test")
+    subparsers.add_parser("extras", help="Run extras self-test (web search, home, music, persona)")
     rp_p = subparsers.add_parser("remind_past", help="Inject past-due reminder to test missed alert")
     rp_p.add_argument("title", type=str)
 
@@ -347,7 +350,7 @@ def build_parser() -> argparse.ArgumentParser:
     ui_p = subparsers.add_parser("ui", help="Send !ui <mode> to force or reset UI mode")
     ui_p.add_argument(
         "mode",
-        choices=("idle", "listening", "thinking", "speaking", "tasks", "task_added", "reminder", "alarms", "err_wifi", "err_ai", "err_limit", "auto"),
+        choices=("idle", "listening", "thinking", "speaking", "tasks", "task_added", "reminder", "alarms", "sd_info", "usage", "agent_turn", "agent_approve", "pair", "notif", "music", "home", "web", "err_wifi", "err_ai", "err_limit", "auto"),
         help="Target UI mode",
     )
 
@@ -451,6 +454,15 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "portal":
             send_command(ser, f"!portal {args.action}")
             print(expect_ok(ser, "OK portal", args.timeout))
+        elif args.command == "hub":
+            send_command(ser, "!hub test")
+            print(expect_ok(ser, "OK hub test", max(args.timeout, 15.0)))
+        elif args.command == "ble":
+            send_command(ser, "!ble test")
+            print(expect_ok(ser, "OK ble test", args.timeout))
+        elif args.command == "extras":
+            send_command(ser, "!extras test")
+            print(expect_ok(ser, "OK extras test", max(args.timeout, 15.0)))
         elif args.command == "remind_past":
             send_command(ser, f"!remind_past {args.title}")
             print(expect_ok(ser, "OK remind_past", args.timeout))

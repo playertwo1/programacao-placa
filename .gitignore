@@ -9,5 +9,10 @@ tools/chatgpt_oauth/auth.json
 # Relay (V1): chave e endereço do Worker
 tools/relay/segredo.json
 
+# Daemons PC (U1/V6): pareamento e tarefas locais
+tools/lumen_bridge/state.json
+tools/lumen_bridge/tasks_sync.json
+tools/tokenserver/*.state.json
+
 __pycache__/
 *.pyc

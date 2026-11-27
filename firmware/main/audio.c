@@ -18,7 +18,7 @@
 #define SPK_VOLUME      70             // 0-100
 #define MIC_GAIN_DB     30.0f
 
-typedef enum { CMD_BEEP, CMD_CHIME, CMD_RECORD, CMD_RECORD_CB } cmd_t;
+typedef enum { CMD_BEEP, CMD_CHIME, CMD_RECORD, CMD_RECORD_CB, CMD_PLAY_EXT } cmd_t;
 static audio_recorded_cb s_rec_cb;
 
 static const char *TAG = "audio";
@@ -30,6 +30,9 @@ static volatile int s_rec_samples;
 static volatile bool s_stop_req;
 static volatile bool s_rec_pending;
 static int16_t *s_rec;  // PSRAM
+static int16_t *s_ext_pcm;
+static int s_ext_samples;
+static int s_vol = SPK_VOLUME;
 
 static int level_from_samples(const int16_t *x, int n)
 {
@@ -124,6 +127,18 @@ static void do_record_cb(void)
     }
 }
 
+static void do_play_ext(void)
+{
+    int16_t *pcm = s_ext_pcm;
+    int n = s_ext_samples;
+    s_ext_pcm = NULL;
+    s_ext_samples = 0;
+    if (pcm && n > 0) {
+        play(pcm, n);
+    }
+    free(pcm);
+}
+
 static void audio_task(void *arg)
 {
     int16_t chunk[CHUNK_SAMPLES];
@@ -132,6 +147,7 @@ static void audio_task(void *arg)
         if (xQueueReceive(s_cmds, &cmd, 0) == pdTRUE) {
             if (cmd == CMD_BEEP) do_beep();
             else if (cmd == CMD_CHIME) do_chime();
+            else if (cmd == CMD_PLAY_EXT) do_play_ext();
             else if (cmd == CMD_RECORD_CB) do_record_cb();
             else do_record_and_play();
             continue;
@@ -226,3 +242,59 @@ audio_state_t audio_state(void)
 }
 int audio_level(void) { return s_level; }
 int audio_record_ms(void) { return s_rec_samples * 1000 / SAMPLE_RATE; }
+
+bool audio_play_pcm16(const int16_t *pcm, int samples, int sample_rate)
+{
+    if (!pcm || samples <= 0 || sample_rate < 8000 || sample_rate > 48000 || !s_cmds) {
+        return false;
+    }
+    if (s_state != AUDIO_IDLE || s_rec_pending || uxQueueMessagesWaiting(s_cmds) > 0) {
+        return false;
+    }
+
+    int dst_samples = (sample_rate == SAMPLE_RATE)
+                          ? samples
+                          : (int)((int64_t)samples * SAMPLE_RATE / sample_rate);
+    if (dst_samples <= 0) return false;
+    if (dst_samples > REC_SAMPLES) dst_samples = REC_SAMPLES;
+
+    int16_t *dst = heap_caps_malloc((size_t)dst_samples * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    if (!dst) return false;
+
+    if (sample_rate == SAMPLE_RATE) {
+        memcpy(dst, pcm, (size_t)dst_samples * sizeof(int16_t));
+    } else {
+        for (int i = 0; i < dst_samples; i++) {
+            double pos = (double)i * (double)sample_rate / (double)SAMPLE_RATE;
+            int idx = (int)pos;
+            double frac = pos - idx;
+            int16_t a = pcm[idx < samples ? idx : samples - 1];
+            int16_t b = pcm[(idx + 1) < samples ? idx + 1 : samples - 1];
+            dst[i] = (int16_t)(a + (b - a) * frac);
+        }
+    }
+
+    s_ext_pcm = dst;
+    s_ext_samples = dst_samples;
+    cmd_t c = CMD_PLAY_EXT;
+    if (xQueueSend(s_cmds, &c, 0) != pdTRUE) {
+        s_ext_pcm = NULL;
+        s_ext_samples = 0;
+        free(dst);
+        return false;
+    }
+    return true;
+}
+
+void audio_set_volume(int vol_0_100)
+{
+    if (vol_0_100 < 0) vol_0_100 = 0;
+    if (vol_0_100 > 100) vol_0_100 = 100;
+    s_vol = vol_0_100;
+    if (s_spk) esp_codec_dev_set_out_vol(s_spk, s_vol);
+}
+
+int audio_get_volume(void)
+{
+    return s_vol;
+}

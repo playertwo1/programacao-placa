@@ -17,12 +17,16 @@
 #include "nvs_flash.h"
 #include "audio.h"
 #include "battery.h"
+#include "ble_bridge.h"
+#include "extras.h"
 #include "fonts.h"
 #include "harness.h"
+#include "hub.h"
 #include "memory.h"
 #include "mochi_ui.h"
 #include "net.h"
 #include "portal.h"
+#include "sdcard_store.h"
 #include "tasks_ui.h"
 #include "ui_state.h"
 #include "weather.h"
@@ -87,7 +91,7 @@ static bool s_short_hint_shown = false;
 
 static lv_obj_t *s_face;
 static lv_obj_t *s_idle_view, *s_active_view, *s_task_view, *s_rem_view, *s_err_view;
-static lv_obj_t *s_wifi, *s_sd_lbl, *s_batt, *s_clock, *s_date, *s_weather_lbl, *s_hint, *s_tasks_lbl;
+static lv_obj_t *s_wifi, *s_sd_lbl, *s_batt, *s_clock, *s_date, *s_weather_lbl, *s_agenda_lbl, *s_hint, *s_tasks_lbl;
 static lv_obj_t *s_act_badge, *s_act_title, *s_meter, *s_act_scroll, *s_act_body, *s_act_foot_btn, *s_act_foot_lbl, *s_act_talk_btn;
 static lv_obj_t *s_task_added_title, *s_task_added_sub;
 static lv_obj_t *s_rem_badge, *s_rem_time, *s_rem_title, *s_rem_sub;
@@ -217,7 +221,14 @@ static void poll_hold_inputs(void)
                 ESP_LOGI(TAG, "GPIO18 pressionado");
                 if (!wifi_ui_is_open()) {
                     if (tasks_ui_is_open()) tasks_ui_close();
+                    if (alarms_ui_is_open()) alarms_ui_close();
                     if (mochi_showcase_is_open()) mochi_showcase_close();
+                    if (sdcard_ui_is_open()) sdcard_ui_close();
+                    if (hub_usage_ui_is_open()) hub_usage_ui_close();
+                    if (hub_agent_ui_is_open()) hub_agent_ui_close();
+                    if (hub_pair_ui_is_open()) hub_pair_ui_close();
+                    if (ble_notif_ui_is_open()) ble_notif_ui_close();
+                    if (extras_ui_is_open()) extras_ui_close_all();
                     begin_hold_talk(HOLD_BTN, NULL);
                 }
             } else {
@@ -251,6 +262,39 @@ static void on_tasks(lv_event_t *e)
 {
     (void)e;
     tasks_ui_open();
+}
+
+static void on_sd_click(lv_event_t *e)
+{
+    (void)e;
+    sdcard_ui_open();
+}
+
+static lv_point_t s_swipe_start;
+static bool s_swipe_valid = false;
+static bool s_swipe_consumed = false;
+
+static void on_idle_touch(lv_event_t *e)
+{
+    lv_indev_t *indev = lv_indev_active();
+    if (!indev) return;
+    lv_point_t pt;
+    lv_indev_get_point(indev, &pt);
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_PRESSED) {
+        s_swipe_start = pt;
+        s_swipe_valid = true;
+        s_swipe_consumed = false;
+    } else if (code == LV_EVENT_RELEASED && s_swipe_valid) {
+        s_swipe_valid = false;
+        int dx = pt.x - s_swipe_start.x;
+        int dy = pt.y - s_swipe_start.y;
+        if (abs(dx) >= 90 && abs(dy) <= 80) {
+            s_swipe_consumed = true;
+            if (dx < 0) hub_usage_ui_open();
+            else        hub_pair_ui_open();
+        }
+    }
 }
 
 static void on_talk_press(lv_event_t *e)
@@ -343,6 +387,10 @@ static void on_task_added_close(lv_event_t *e)
 static void on_clock_click(lv_event_t *e)
 {
     (void)e;
+    if (s_swipe_consumed) {
+        s_swipe_consumed = false;
+        return;
+    }
     alarms_ui_open();
 }
 
@@ -390,7 +438,8 @@ static void poll_alerts_1s(int64_t now_us)
     s_last_poll_s = now_s;
 
     if (now_s <= 1700000000 || s_preview != UI_PREVIEW_NONE ||
-        audio_state() != AUDIO_IDLE || wifi_ui_is_open()) {
+        audio_state() != AUDIO_IDLE || wifi_ui_is_open() ||
+        hub_alert_active() || ble_notif_ui_is_open()) {
         return;
     }
 
@@ -451,7 +500,8 @@ static void update_idle_widgets(bool preview_idle)
     if (preview_idle) {
         lv_label_set_text(s_clock, "17:20");
         lv_label_set_text(s_date, "qui, 26 de nov");
-        lv_label_set_text(s_weather_lbl, "São Paulo · 22° Limpo · Amanhã 27° Nublado");
+        lv_label_set_text(s_weather_lbl, "São Paulo · 22° Limpo · Am. 27° Nublado");
+        lv_label_set_text(s_agenda_lbl, "Agenda · 14:30 Dentista");
         lv_label_set_text(s_wifi, LV_SYMBOL_WIFI " Wi-Fi conectado");
         lv_label_set_text(s_sd_lbl, "SD");
         lv_obj_set_style_text_color(s_hint, lv_color_hex(COL_MUTED), 0);
@@ -473,6 +523,15 @@ static void update_idle_widgets(bool preview_idle)
         char wsum[96];
         weather_summary_idle(wsum, sizeof(wsum));
         lv_label_set_text(s_weather_lbl, wsum);
+
+        char abuf[96];
+        if (hub_agenda_idle(abuf, sizeof(abuf))) {
+            lv_label_set_text(s_agenda_lbl, abuf);
+        } else if (hub_is_paired()) {
+            lv_label_set_text(s_agenda_lbl, hub_bridge_mode_label());
+        } else {
+            lv_label_set_text(s_agenda_lbl, "");
+        }
 
         char ip[16], ssid[33];
         net_ip(ip, sizeof(ip));
@@ -591,6 +650,8 @@ static void refresh_ui(lv_timer_t *t)
     if (t != NULL) {
         poll_hold_inputs();
         poll_alerts_1s(now_us);
+        hub_tick_lvgl();
+        ble_bridge_tick_lvgl();
     }
     tasks_ui_refresh_if_dirty();
 
@@ -846,7 +907,13 @@ static void build_idle_view(lv_obj_t *scr)
     lv_obj_align(s_batt, LV_ALIGN_RIGHT_MID, 0, 0);
 
     s_sd_lbl = make_label(top, &font_inter_20, COL_MUTED);
+    lv_obj_add_flag(s_sd_lbl, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_sd_lbl, on_sd_click, LV_EVENT_CLICKED, NULL);
     lv_obj_align_to(s_sd_lbl, s_batt, LV_ALIGN_OUT_LEFT_MID, -12, 0);
+
+    lv_obj_add_flag(s_idle_view, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_idle_view, on_idle_touch, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(s_idle_view, on_idle_touch, LV_EVENT_RELEASED, NULL);
 
     lv_obj_t *clock_box = lv_obj_create(s_idle_view);
     lv_obj_remove_style_all(clock_box);
@@ -855,23 +922,29 @@ static void build_idle_view(lv_obj_t *scr)
     lv_obj_set_flex_flow(clock_box, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(clock_box, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
     lv_obj_set_style_pad_row(clock_box, 4, 0);
-    lv_obj_add_flag(clock_box, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(clock_box, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_EVENT_BUBBLE);
     lv_obj_add_event_cb(clock_box, on_clock_click, LV_EVENT_CLICKED, NULL);
 
     s_clock = make_label(clock_box, &font_inter_80, COL_IVORY);
     s_date = make_label(clock_box, &font_inter_20, COL_MUTED);
 
     s_weather_lbl = make_label(s_idle_view, &font_inter_20, COL_MUTED);
-    lv_obj_set_size(s_weather_lbl, 432, 26);
+    lv_obj_set_size(s_weather_lbl, 432, 24);
     lv_label_set_long_mode(s_weather_lbl, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_style_text_align(s_weather_lbl, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_pos(s_weather_lbl, 24, 286);
+    lv_obj_set_pos(s_weather_lbl, 24, 280);
+
+    s_agenda_lbl = make_label(s_idle_view, &font_inter_20, COL_AMBER);
+    lv_obj_set_size(s_agenda_lbl, 432, 24);
+    lv_label_set_long_mode(s_agenda_lbl, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_text_align(s_agenda_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(s_agenda_lbl, 24, 308);
 
     s_hint = make_label(s_idle_view, &font_inter_20, COL_MUTED);
     lv_obj_set_width(s_hint, 424);
     lv_label_set_long_mode(s_hint, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_style_text_align(s_hint, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_pos(s_hint, 28, 328);
+    lv_obj_set_pos(s_hint, 28, 336);
 
     make_divider(s_idle_view, 28, 366, 424);
 
@@ -1241,6 +1314,7 @@ void app_main(void)
 
     esp_err_t sd_err = bsp_sdcard_mount();
     s_has_sd = (sd_err == ESP_OK);
+    sdcard_store_set_mounted(s_has_sd, sd_err);
     if (s_has_sd) {
         uint64_t total = 0, free_b = 0;
         esp_vfs_fat_info(BSP_SD_MOUNT_POINT, &total, &free_b);
@@ -1253,6 +1327,8 @@ void app_main(void)
     }
 
     net_start();
+    extras_init();
+    hub_init();
     s_has_ai = ai_start();
 
     mochi_init();
@@ -1260,6 +1336,7 @@ void app_main(void)
     memory_init();
     alarms_init();
     weather_start();
+    ble_bridge_start();
 
     bsp_display_lock(-1);
     lv_async_call(build_ui_async, NULL);

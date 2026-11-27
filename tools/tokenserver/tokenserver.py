@@ -1,0 +1,906 @@
+# Baseado no VibePulse (github.com/niclasvestlund-YT/vibepulse) - Licenca MIT
+"""Local token quota & agent panel server for ESP32-S3 AMOLED (U1, U2, V8)."""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import math
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8737
+CLAUDE_CACHE_TTL_SEC = 240
+CLAUDE_ERROR_CACHE_TTL_SEC = 60
+CLAUDE_HTTP_TIMEOUT_SEC = 4
+APPROVAL_TTL_SEC = 115
+RELAY_MIN_INTERVAL_SEC = 300
+MAX_BODY_BYTES = 65536
+
+ANTHROPIC_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+ANTHROPIC_BETA_HEADER = "oauth-2025-04-20"
+
+DANGEROUS_PATTERNS = (
+    "rm ",
+    "del ",
+    "remove-item",
+    "git push",
+    "wrangler deploy",
+    "publish",
+    "format",
+    "--force",
+    "reset --hard",
+)
+
+ALLOWED_USAGE_KEYS = (
+    "claudeSessionPct",
+    "claudeSessionResetMin",
+    "claudeWeekPct",
+    "claudeWeekResetMin",
+    "codexSessionPct",
+    "codexSessionResetMin",
+    "codexWeekPct",
+    "codexWeekResetMin",
+    "claudeStale",
+    "codexStale",
+    "updatedAt",
+)
+
+_claude_cache_lock = threading.Lock()
+_claude_cache: dict[str, object] = {"ts": 0.0, "ttl": 0.0, "data": None}
+
+
+def _clean_pct(value: object) -> int | float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    if not math.isfinite(val):
+        return None
+    if val < 0:
+        val = 0.0
+    elif val > 100:
+        val = 100.0
+    return int(val) if val.is_integer() else round(val, 1)
+
+
+def _epoch_to_seconds(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        val = float(value)
+        if not math.isfinite(val) or val <= 0:
+            return None
+        return val / 1000.0 if val > 1e11 else val
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    return None
+
+
+def _minutes_until(reset_val: object, now: float) -> tuple[int | None, bool]:
+    """Return (remaining_minutes >= 0, expired)."""
+    epoch_s = _epoch_to_seconds(reset_val)
+    if epoch_s is None:
+        return None, False
+    diff = epoch_s - now
+    if diff <= 0:
+        return 0, True
+    return max(0, int(round(diff / 60.0))), False
+
+
+def _extract_codex_rate_limits(record: dict) -> dict | None:
+    if not isinstance(record, dict):
+        return None
+    rec_type = record.get("type")
+    payload = record.get("payload")
+    if rec_type == "event_msg" and isinstance(payload, dict):
+        if payload.get("type") == "token_count" and isinstance(payload.get("rate_limits"), dict):
+            return payload["rate_limits"]
+        return None
+    if rec_type == "token_count" and isinstance(record.get("rate_limits"), dict):
+        return record["rate_limits"]
+    if isinstance(record.get("rate_limits"), dict):
+        return record["rate_limits"]
+    return None
+
+
+def _has_primary_and_secondary(rl: dict) -> bool:
+    primary = rl.get("primary")
+    secondary = rl.get("secondary")
+    return (
+        isinstance(primary, dict)
+        and isinstance(secondary, dict)
+        and "used_percent" in primary
+        and "resets_at" in primary
+        and "used_percent" in secondary
+        and "resets_at" in secondary
+    )
+
+
+def default_codex_sessions_dir() -> Path:
+    codex_home = os.environ.get("CODEX_HOME")
+    if codex_home:
+        return Path(codex_home) / "sessions"
+    user_profile = os.environ.get("USERPROFILE")
+    base = Path(user_profile) if user_profile else Path.home()
+    return base / ".codex" / "sessions"
+
+
+def default_claude_credentials_path() -> Path:
+    user_profile = os.environ.get("USERPROFILE")
+    base = Path(user_profile) if user_profile else Path.home()
+    return base / ".claude" / ".credentials.json"
+
+
+def read_codex_quota(
+    sessions_dir: Path | None = None,
+    now: float | None = None,
+) -> dict[str, object]:
+    """Read latest Codex primary (5h) and secondary (7d) rate limits from rollout JSONL files."""
+    now_ts = time.time() if now is None else float(now)
+    root = default_codex_sessions_dir() if sessions_dir is None else Path(sessions_dir)
+    empty = {
+        "codexSessionPct": None,
+        "codexSessionResetMin": None,
+        "codexWeekPct": None,
+        "codexWeekResetMin": None,
+        "codexStale": True,
+    }
+    if not root.exists():
+        return empty
+
+    try:
+        files = sorted(
+            root.rglob("*.jsonl"),
+            key=lambda p: p.stat().st_mtime_ns,
+            reverse=True,
+        )
+    except OSError:
+        return empty
+
+    selected_rl: dict | None = None
+    fallback_rl: dict | None = None
+
+    for path in files:
+        try:
+            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            continue
+        for line in reversed(lines):
+            if "rate_limits" not in line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            rl = _extract_codex_rate_limits(obj)
+            if not rl or not _has_primary_and_secondary(rl):
+                continue
+            limit_id = rl.get("limit_id")
+            if limit_id in (None, "codex"):
+                selected_rl = rl
+                break
+            if fallback_rl is None:
+                fallback_rl = rl
+        if selected_rl is not None:
+            break
+
+    rl = selected_rl if selected_rl is not None else fallback_rl
+    if rl is None:
+        return empty
+
+    primary = rl["primary"]
+    secondary = rl["secondary"]
+
+    sess_pct = _clean_pct(primary.get("used_percent"))
+    week_pct = _clean_pct(secondary.get("used_percent"))
+    sess_min, sess_expired = _minutes_until(primary.get("resets_at"), now_ts)
+    week_min, week_expired = _minutes_until(secondary.get("resets_at"), now_ts)
+
+    stale = (
+        sess_pct is None
+        or week_pct is None
+        or sess_min is None
+        or week_min is None
+        or sess_expired
+        or week_expired
+    )
+    return {
+        "codexSessionPct": sess_pct,
+        "codexSessionResetMin": sess_min,
+        "codexWeekPct": week_pct,
+        "codexWeekResetMin": week_min,
+        "codexStale": stale,
+    }
+
+
+def _empty_claude_quota() -> dict[str, object]:
+    return {
+        "claudeSessionPct": None,
+        "claudeSessionResetMin": None,
+        "claudeWeekPct": None,
+        "claudeWeekResetMin": None,
+        "claudeStale": True,
+    }
+
+
+def _extract_claude_access_token(cred_path: Path) -> str | None:
+    if not cred_path.exists():
+        return None
+    try:
+        data = json.loads(cred_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    oauth = data.get("claudeAiOauth")
+    if not isinstance(oauth, dict):
+        return None
+    token = oauth.get("accessToken")
+    if isinstance(token, str) and token.strip():
+        return token.strip()
+    return None
+
+
+def _parse_claude_usage(payload: dict, now_ts: float) -> dict[str, object]:
+    if not isinstance(payload, dict):
+        return _empty_claude_quota()
+
+    five_hour = payload.get("five_hour")
+    seven_day = payload.get("seven_day")
+    if not isinstance(five_hour, dict) and not isinstance(seven_day, dict):
+        return _empty_claude_quota()
+
+    sess_pct = _clean_pct(five_hour.get("utilization")) if isinstance(five_hour, dict) else None
+    week_pct = _clean_pct(seven_day.get("utilization")) if isinstance(seven_day, dict) else None
+
+    sess_min: int | None = None
+    sess_expired = False
+    if isinstance(five_hour, dict) and five_hour.get("resets_at") is not None:
+        sess_min, sess_expired = _minutes_until(five_hour.get("resets_at"), now_ts)
+
+    week_min: int | None = None
+    week_expired = False
+    if isinstance(seven_day, dict) and seven_day.get("resets_at") is not None:
+        week_min, week_expired = _minutes_until(seven_day.get("resets_at"), now_ts)
+
+    stale = (sess_pct is None and week_pct is None) or sess_expired or week_expired
+    return {
+        "claudeSessionPct": sess_pct,
+        "claudeSessionResetMin": sess_min,
+        "claudeWeekPct": week_pct,
+        "claudeWeekResetMin": week_min,
+        "claudeStale": stale,
+    }
+
+
+def read_claude_quota(
+    credentials_path: Path | None = None,
+    now: float | None = None,
+    use_cache: bool = True,
+) -> dict[str, object]:
+    """Fetch Claude OAuth usage keeping credentials strictly in memory (240s cache)."""
+    now_ts = time.time() if now is None else float(now)
+
+    if use_cache:
+        with _claude_cache_lock:
+            cached_data = _claude_cache.get("data")
+            cached_ts = float(_claude_cache.get("ts") or 0.0)
+            cached_ttl = float(_claude_cache.get("ttl") or 0.0)
+            if isinstance(cached_data, dict) and (now_ts - cached_ts) < cached_ttl:
+                return dict(cached_data)
+
+    cred_path = default_claude_credentials_path() if credentials_path is None else Path(credentials_path)
+    token = _extract_claude_access_token(cred_path)
+    if not token:
+        result = _empty_claude_quota()
+        ttl = CLAUDE_CACHE_TTL_SEC
+    else:
+        req = urllib.request.Request(
+            ANTHROPIC_USAGE_URL,
+            method="GET",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "anthropic-beta": ANTHROPIC_BETA_HEADER,
+                "Accept": "application/json",
+                "User-Agent": "tokenserver/1.0",
+            },
+        )
+        # Clear token reference as soon as request is built.
+        del token
+        try:
+            with urllib.request.urlopen(req, timeout=CLAUDE_HTTP_TIMEOUT_SEC) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+            parsed = json.loads(raw)
+            result = _parse_claude_usage(parsed, now_ts)
+            ttl = CLAUDE_ERROR_CACHE_TTL_SEC if result.get("claudeStale") else CLAUDE_CACHE_TTL_SEC
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, json.JSONDecodeError):
+            result = _empty_claude_quota()
+            ttl = CLAUDE_ERROR_CACHE_TTL_SEC
+
+    if use_cache:
+        with _claude_cache_lock:
+            _claude_cache["ts"] = now_ts
+            _claude_cache["ttl"] = ttl
+            _claude_cache["data"] = dict(result)
+
+    return result
+
+
+def read_tokens(
+    sessions_dir: Path | None = None,
+    credentials_path: Path | None = None,
+    now: float | None = None,
+    use_claude_cache: bool = True,
+) -> dict[str, object]:
+    """Return VibePulse-compatible token usage snapshot."""
+    now_ts = time.time() if now is None else float(now)
+    claude = read_claude_quota(
+        credentials_path=credentials_path,
+        now=now_ts,
+        use_cache=use_claude_cache,
+    )
+    codex = read_codex_quota(sessions_dir=sessions_dir, now=now_ts)
+    return {
+        "claudeSessionPct": claude["claudeSessionPct"],
+        "claudeSessionResetMin": claude["claudeSessionResetMin"],
+        "claudeWeekPct": claude["claudeWeekPct"],
+        "claudeWeekResetMin": claude["claudeWeekResetMin"],
+        "codexSessionPct": codex["codexSessionPct"],
+        "codexSessionResetMin": codex["codexSessionResetMin"],
+        "codexWeekPct": codex["codexWeekPct"],
+        "codexWeekResetMin": codex["codexWeekResetMin"],
+        "claudeStale": bool(claude["claudeStale"]),
+        "codexStale": bool(codex["codexStale"]),
+        "updatedAt": int(now_ts),
+    }
+
+
+def build_usage_payload(tokens: dict) -> dict[str, object]:
+    """Keep ONLY allowed numeric, boolean, or None fields (rejecting any string/token)."""
+    if not isinstance(tokens, dict):
+        return {}
+    clean: dict[str, object] = {}
+    for key in ALLOWED_USAGE_KEYS:
+        if key not in tokens:
+            continue
+        val = tokens[key]
+        if val is None or isinstance(val, bool):
+            clean[key] = val
+        elif isinstance(val, int):
+            clean[key] = val
+        elif isinstance(val, float) and math.isfinite(val):
+            clean[key] = val
+    return clean
+
+
+def sanitize_project(raw: object) -> str:
+    """Return only the leaf directory name of cwd/project (never a full path)."""
+    if not isinstance(raw, str):
+        return ""
+    cleaned = raw.strip().rstrip("/\\")
+    if not cleaned:
+        return ""
+    # Normalize slashes so both Windows and POSIX paths yield only the final segment.
+    normalized = cleaned.replace("\\", "/")
+    name = Path(normalized).name
+    if name in ("", ".", ".."):
+        return ""
+    return name
+
+
+def is_dangerous_command(command: str) -> bool:
+    if not command:
+        return False
+    lowered = command.lower()
+    return any(pattern in lowered for pattern in DANGEROUS_PATTERNS)
+
+
+class AgentState:
+    """Thread-safe state for V8 agent turn alerts and single-use permission approvals."""
+
+    def __init__(self, approval_ttl_sec: int = APPROVAL_TTL_SEC) -> None:
+        self._lock = threading.Lock()
+        self._approval_ttl_sec = approval_ttl_sec
+        self._your_turn = False
+        self._turn_seq = 0
+        self._agent = ""
+        self._project = ""
+        self._pending: dict[str, object] | None = None
+        self._pending_mono: float = 0.0
+        self._decisions: dict[str, tuple[str, float]] = {}
+
+    def _prune_locked(self, now_mono: float) -> None:
+        if self._pending is not None and (now_mono - self._pending_mono) >= self._approval_ttl_sec:
+            req_id = str(self._pending["id"])
+            self._decisions[req_id] = ("expired", now_mono)
+            self._pending = None
+        cutoff = now_mono - 600.0
+        stale_ids = [k for k, (_, ts) in self._decisions.items() if ts < cutoff]
+        for k in stale_ids:
+            del self._decisions[k]
+
+    def get_snapshot(self) -> dict[str, object]:
+        now_mono = time.monotonic()
+        now_epoch = int(time.time())
+        with self._lock:
+            self._prune_locked(now_mono)
+            return {
+                "yourTurn": self._your_turn,
+                "turnSeq": self._turn_seq,
+                "agent": self._agent,
+                "project": self._project,
+                "pendingApproval": dict(self._pending) if self._pending is not None else None,
+                "updatedAt": now_epoch,
+            }
+
+    def handle_event(self, body: dict) -> tuple[int, dict[str, object]]:
+        if not isinstance(body, dict):
+            return 400, {"ok": False, "error": "invalid json"}
+        event = str(body.get("event") or "").strip().lower()
+        agent = str(body.get("agent") or "").strip()
+        project = sanitize_project(body.get("cwd") or body.get("project") or "")
+        now_mono = time.monotonic()
+        now_epoch = int(time.time())
+
+        with self._lock:
+            self._prune_locked(now_mono)
+            if agent:
+                self._agent = agent
+            if project:
+                self._project = project
+
+            if event in ("stop", "notify"):
+                self._your_turn = True
+                self._turn_seq += 1
+                return 200, {
+                    "ok": True,
+                    "yourTurn": self._your_turn,
+                    "turnSeq": self._turn_seq,
+                    "agent": self._agent,
+                    "project": self._project,
+                }
+
+            if event == "permission":
+                tool = str(body.get("tool") or "").strip()
+                command = str(body.get("command") or "")
+                req_id = str(body.get("id") or "").strip() or uuid.uuid4().hex[:12]
+                approval = {
+                    "id": req_id,
+                    "agent": agent or self._agent,
+                    "tool": tool,
+                    "command": command,
+                    "dangerous": is_dangerous_command(command),
+                    "createdAt": now_epoch,
+                }
+                self._pending = approval
+                self._pending_mono = now_mono
+                self._decisions[req_id] = ("pending", now_mono)
+                return 200, {
+                    "ok": True,
+                    "id": req_id,
+                    "pendingApproval": dict(approval),
+                }
+
+            if event == "clear":
+                self._your_turn = False
+                return 200, {"ok": True, "yourTurn": False, "turnSeq": self._turn_seq}
+
+            return 400, {"ok": False, "error": "unknown event"}
+
+    def dismiss_turn(self) -> dict[str, object]:
+        with self._lock:
+            self._your_turn = False
+            return {"ok": True, "yourTurn": False, "turnSeq": self._turn_seq}
+
+    def decide(self, body: dict) -> tuple[int, dict[str, object]]:
+        if not isinstance(body, dict):
+            return 400, {"ok": False, "error": "invalid json"}
+        req_id = str(body.get("id") or "").strip()
+        decision = str(body.get("decision") or "").strip().lower()
+        if not req_id or decision not in ("allow", "deny"):
+            return 400, {"ok": False, "error": "invalid id or decision"}
+
+        now_mono = time.monotonic()
+        with self._lock:
+            self._prune_locked(now_mono)
+            if self._pending is None or self._pending.get("id") != req_id:
+                return 409, {"ok": False, "error": "expired or unknown id"}
+            self._pending = None
+            self._decisions[req_id] = (decision, now_mono)
+            return 200, {"ok": True, "id": req_id, "decision": decision}
+
+    def get_decision(self, req_id: str) -> tuple[int, dict[str, object]]:
+        clean_id = req_id.strip()
+        if not clean_id:
+            return 400, {"ok": False, "error": "missing id"}
+        now_mono = time.monotonic()
+        with self._lock:
+            self._prune_locked(now_mono)
+            if self._pending is not None and self._pending.get("id") == clean_id:
+                status = "pending"
+            else:
+                entry = self._decisions.get(clean_id)
+                status = entry[0] if entry is not None else "expired"
+            return 200, {"id": clean_id, "decision": status, "status": status}
+
+
+def make_handler(
+    agent_state: AgentState,
+    sessions_dir: Path | None = None,
+    credentials_path: Path | None = None,
+) -> type[BaseHTTPRequestHandler]:
+    class TokenServerHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            # Never log headers, request bodies, or query parameters.
+            return
+
+        def _send_json(self, status: int, payload: dict[str, object]) -> None:
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json_body(self) -> dict | None:
+            raw_len = self.headers.get("Content-Length")
+            if not raw_len:
+                return {}
+            try:
+                length = int(raw_len)
+            except ValueError:
+                return None
+            if length < 0 or length > MAX_BODY_BYTES:
+                return None
+            if length == 0:
+                return {}
+            raw = self.rfile.read(length)
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return None
+            return parsed if isinstance(parsed, dict) else None
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+
+            if path == "/api/tokens":
+                data = read_tokens(
+                    sessions_dir=sessions_dir,
+                    credentials_path=credentials_path,
+                )
+                self._send_json(200, data)
+                return
+
+            if path == "/api/agents":
+                self._send_json(200, agent_state.get_snapshot())
+                return
+
+            if path == "/api/agents/decision":
+                qs = urllib.parse.parse_qs(parsed.query)
+                req_id = (qs.get("id") or [""])[0]
+                status, body = agent_state.get_decision(req_id)
+                self._send_json(status, body)
+                return
+
+            self._send_json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+
+            if path == "/api/agents/turn/dismiss":
+                self._send_json(200, agent_state.dismiss_turn())
+                return
+
+            body = self._read_json_body()
+            if body is None:
+                self._send_json(400, {"ok": False, "error": "invalid json body"})
+                return
+
+            if path == "/api/agents/event":
+                status, resp = agent_state.handle_event(body)
+                self._send_json(status, resp)
+                return
+
+            if path == "/api/agents/decide":
+                status, resp = agent_state.decide(body)
+                self._send_json(status, resp)
+                return
+
+            self._send_json(404, {"error": "not found"})
+
+    return TokenServerHandler
+
+
+def _default_relay_secret_path() -> Path:
+    return Path(__file__).resolve().parents[2] / "tools" / "relay" / "segredo.json"
+
+
+def _load_relay_secret(secret_path: Path | None = None) -> tuple[str, str]:
+    path = _default_relay_secret_path() if secret_path is None else Path(secret_path)
+    if not path.exists():
+        return "", ""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return "", ""
+    if not isinstance(data, dict):
+        return "", ""
+    url = str(data.get("url") or "").strip()
+    key = str(data.get("key") or "").strip()
+    return url, key
+
+
+def publish_relay_once(
+    relay_url: str = "",
+    secret_path: Path | None = None,
+    sessions_dir: Path | None = None,
+    credentials_path: Path | None = None,
+) -> bool:
+    """Publish sanitized usage numbers via PUT <URL>/v1/usage without printing any key."""
+    sec_url, sec_key = _load_relay_secret(secret_path)
+    base_url = (relay_url or sec_url).strip().rstrip("/")
+    if not base_url:
+        print("relay publish skipped: no URL configured", file=sys.stderr)
+        return False
+
+    payload = build_usage_payload(
+        read_tokens(sessions_dir=sessions_dir, credentials_path=credentials_path)
+    )
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "User-Agent": "tokenserver/1.0",
+    }
+    if sec_key:
+        headers["Authorization"] = f"Bearer {sec_key}"
+    del sec_key
+
+    req = urllib.request.Request(f"{base_url}/v1/usage", data=body, method="PUT", headers=headers)
+    del headers
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            print(f"relay publish ok (HTTP {resp.status})")
+            return 200 <= resp.status < 300
+    except urllib.error.HTTPError as exc:
+        print(f"relay publish failed (HTTP {exc.code})", file=sys.stderr)
+        return False
+    except (urllib.error.URLError, TimeoutError, OSError):
+        print("relay publish failed (network error)", file=sys.stderr)
+        return False
+
+
+def run_publish_relay(relay_url: str, once: bool) -> int:
+    ok = publish_relay_once(relay_url=relay_url)
+    if once:
+        return 0 if ok else 1
+    while True:
+        time.sleep(RELAY_MIN_INTERVAL_SEC)
+        publish_relay_once(relay_url=relay_url)
+
+
+def _http_json(url: str, method: str = "GET", body: dict | None = None) -> tuple[int, dict]:
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    headers = {"Content-Type": "application/json"} if body is not None else {}
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode("utf-8"))
+
+
+def run_self_test() -> int:
+    with tempfile.TemporaryDirectory(prefix="tokenserver_test_") as tmp_dir:
+        tmp = Path(tmp_dir)
+
+        # 1) Synthetic Codex rollout parser (valid + stale when resets_at passed)
+        sess_dir = tmp / "codex_sessions" / "2026" / "11" / "27"
+        sess_dir.mkdir(parents=True, exist_ok=True)
+        rollout_file = sess_dir / "rollout-synthetic.jsonl"
+        now_s = int(time.time())
+        valid_event = {
+            "timestamp": "2026-11-27T00:00:00Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "rate_limits": {
+                    "limit_id": "codex",
+                    "primary": {"used_percent": 35.0, "resets_at": now_s + 1800},
+                    "secondary": {"used_percent": 60.0, "resets_at": (now_s + 7200) * 1000},
+                },
+            },
+        }
+        rollout_file.write_text(json.dumps(valid_event) + "\n", encoding="utf-8")
+        codex_ok = read_codex_quota(sessions_dir=tmp / "codex_sessions", now=float(now_s))
+        assert codex_ok["codexSessionPct"] == 35, codex_ok
+        assert codex_ok["codexSessionResetMin"] == 30, codex_ok
+        assert codex_ok["codexWeekPct"] == 60, codex_ok
+        assert codex_ok["codexWeekResetMin"] == 120, codex_ok
+        assert codex_ok["codexStale"] is False, codex_ok
+
+        stale_event = {
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "rate_limits": {
+                    "primary": {"used_percent": 50.0, "resets_at": now_s - 60},
+                    "secondary": {"used_percent": 70.0, "resets_at": now_s + 3600},
+                },
+            },
+        }
+        rollout_file.write_text(json.dumps(stale_event) + "\n", encoding="utf-8")
+        codex_stale = read_codex_quota(sessions_dir=tmp / "codex_sessions", now=float(now_s))
+        assert codex_stale["codexSessionResetMin"] == 0, codex_stale
+        assert codex_stale["codexStale"] is True, codex_stale
+        print("1) Codex rollout parser OK")
+
+        # 2) Agent panel cycle on ephemeral port 127.0.0.1:0
+        state = AgentState()
+        handler_cls = make_handler(
+            state,
+            sessions_dir=tmp / "codex_sessions",
+            credentials_path=tmp / "missing_credentials.json",
+        )
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+            st, ev_stop = _http_json(
+                f"{base}/api/agents/event",
+                method="POST",
+                body={"event": "stop", "agent": "claude", "cwd": r"C:\secret\path\meu-projeto"},
+            )
+            assert st == 200 and ev_stop["yourTurn"] is True and ev_stop["turnSeq"] == 1
+            assert ev_stop["project"] == "meu-projeto", ev_stop
+
+            st, ev_perm = _http_json(
+                f"{base}/api/agents/event",
+                method="POST",
+                body={
+                    "event": "permission",
+                    "agent": "claude",
+                    "cwd": r"C:\secret\path\meu-projeto",
+                    "tool": "Bash",
+                    "command": "git push --force origin main",
+                    "id": "req-1",
+                },
+            )
+            assert st == 200 and ev_perm["pendingApproval"]["dangerous"] is True, ev_perm
+
+            st, agents = _http_json(f"{base}/api/agents")
+            assert st == 200 and agents["project"] == "meu-projeto"
+            assert agents["pendingApproval"]["id"] == "req-1"
+
+            st, dec1 = _http_json(
+                f"{base}/api/agents/decide",
+                method="POST",
+                body={"id": "req-1", "decision": "allow"},
+            )
+            assert st == 200 and dec1["decision"] == "allow", dec1
+
+            st2, _ = _http_json(
+                f"{base}/api/agents/decide",
+                method="POST",
+                body={"id": "req-1", "decision": "allow"},
+            )
+            assert st2 == 409, f"Expected 409 on reuse, got {st2}"
+
+            st, poll = _http_json(f"{base}/api/agents/decision?id=req-1")
+            assert st == 200 and poll["decision"] == "allow", poll
+
+            st, _ = _http_json(f"{base}/api/agents/turn/dismiss", method="POST", body={})
+            assert st == 200
+            st, agents_after = _http_json(f"{base}/api/agents")
+            assert st == 200 and agents_after["yourTurn"] is False
+            print("2) Agent event/decide cycle OK")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        # 3) build_usage_payload strips string/token keys
+        dirty = {
+            "claudeSessionPct": 12,
+            "claudeSessionResetMin": 45,
+            "claudeWeekPct": "secret-token-leak",
+            "claudeWeekResetMin": None,
+            "codexSessionPct": 22,
+            "codexSessionResetMin": 100,
+            "codexWeekPct": 69,
+            "codexWeekResetMin": 2000,
+            "claudeStale": False,
+            "codexStale": False,
+            "updatedAt": 1700000000,
+            "accessToken": "sk-ant-should-not-pass",
+            "refresh_token": "rt-should-not-pass",
+        }
+        cleaned = build_usage_payload(dirty)
+        assert "accessToken" not in cleaned and "refresh_token" not in cleaned
+        assert "claudeWeekPct" not in cleaned
+        assert all(
+            v is None or isinstance(v, (bool, int, float)) for v in cleaned.values()
+        ), cleaned
+        print("3) build_usage_payload filter OK")
+
+        # 4) Real local read_tokens() printing ONLY numeric/boolean/None fields
+        real_safe = build_usage_payload(read_tokens())
+        print("4) Real read_tokens() sanitized output:", json.dumps(real_safe))
+
+    print("SELF-TEST OK")
+    return 0
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="ESP32-S3 local token & agent server")
+    parser.add_argument("--host", default=DEFAULT_HOST, help="Bind host (127.0.0.1 or 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Bind port (default 8737)")
+    parser.add_argument(
+        "--publish-relay",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="URL",
+        help="Publish sanitized usage numbers to <URL>/v1/usage (max 1x/300s)",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Publish once and exit when using --publish-relay",
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run built-in self-tests in a temp directory",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.self_test:
+        return run_self_test()
+    if args.publish_relay is not None:
+        return run_publish_relay(args.publish_relay, once=args.once)
+
+    state = AgentState()
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(state))
+    print(f"tokenserver listening on http://{args.host}:{args.port}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.shutdown()
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

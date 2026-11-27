@@ -12,6 +12,7 @@
 #include "freertos/semphr.h"
 #include "lvgl.h"
 #include "nvs.h"
+#include "sdcard_store.h"
 
 #define MAX_ALARMS 12
 #define NVS_NS     "alarms"
@@ -110,6 +111,7 @@ static void on_save_timer(void *arg)
         nvs_commit(h);
         nvs_close(h);
     }
+    sdcard_store_save_json("alarms", json);
     free(json);
 }
 
@@ -138,60 +140,70 @@ void alarms_init(void)
     s_count = 0;
     s_next_id = 1;
 
+    char *json = NULL;
     nvs_handle_t h;
-    if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) return;
-
-    size_t len = 0;
-    if (nvs_get_str(h, NVS_KEY, NULL, &len) == ESP_OK && len > 1 && len < 8192) {
-        char *json = malloc(len);
-        if (json && nvs_get_str(h, NVS_KEY, json, &len) == ESP_OK) {
-            cJSON *root = cJSON_Parse(json);
-            if (root) {
-                cJSON *nxt = cJSON_GetObjectItem(root, "next");
-                if (cJSON_IsNumber(nxt) && nxt->valuedouble >= 1) {
-                    s_next_id = (uint32_t)nxt->valuedouble;
-                }
-                cJSON *arr = cJSON_GetObjectItem(root, "items");
-                if (cJSON_IsArray(arr)) {
-                    int n = cJSON_GetArraySize(arr);
-                    for (int i = 0; i < n && s_count < MAX_ALARMS; i++) {
-                        cJSON *it = cJSON_GetArrayItem(arr, i);
-                        cJSON *hr = cJSON_GetObjectItem(it, "h");
-                        cJSON *mn = cJSON_GetObjectItem(it, "m");
-                        if (!cJSON_IsNumber(hr) || !cJSON_IsNumber(mn)) continue;
-                        int hour = hr->valueint;
-                        int min = mn->valueint;
-                        if (hour < 0 || hour > 23 || min < 0 || min > 59) continue;
-
-                        cJSON *id = cJSON_GetObjectItem(it, "i");
-                        cJSON *dm = cJSON_GetObjectItem(it, "d");
-                        cJSON *en = cJSON_GetObjectItem(it, "e");
-                        cJSON *lk = cJSON_GetObjectItem(it, "k");
-                        const char *lbl = cJSON_GetStringValue(cJSON_GetObjectItem(it, "l"));
-
-                        uint32_t aid = (cJSON_IsNumber(id) && id->valuedouble >= 1)
-                                           ? (uint32_t)id->valuedouble
-                                           : s_next_id++;
-                        if (aid >= s_next_id) s_next_id = aid + 1;
-
-                        s_alarms[s_count].id = aid;
-                        s_alarms[s_count].hour = hour;
-                        s_alarms[s_count].min = min;
-                        s_alarms[s_count].days_mask = cJSON_IsNumber(dm) ? (uint8_t)(dm->valueint & 0x7F) : 0;
-                        s_alarms[s_count].enabled = !cJSON_IsNumber(en) || en->valueint != 0;
-                        s_alarms[s_count].last_key = cJSON_IsNumber(lk) ? (int64_t)lk->valuedouble : -1;
-                        strlcpy(s_alarms[s_count].label, (lbl && lbl[0]) ? lbl : "Alarme",
-                                sizeof(s_alarms[s_count].label));
-                        s_count++;
-                    }
-                }
-                cJSON_Delete(root);
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        size_t len = 0;
+        if (nvs_get_str(h, NVS_KEY, NULL, &len) == ESP_OK && len > 1 && len < 8192) {
+            json = heap_caps_malloc(len, MALLOC_CAP_SPIRAM);
+            if (json && nvs_get_str(h, NVS_KEY, json, &len) != ESP_OK) {
+                free(json);
+                json = NULL;
             }
+        }
+        nvs_close(h);
+    }
+    if (!json) {
+        char *sd = heap_caps_malloc(8192, MALLOC_CAP_SPIRAM);
+        if (sd && sdcard_store_load_json("alarms", sd, 8192)) json = sd;
+        else free(sd);
+    }
+    if (json) {
+        cJSON *root = cJSON_Parse(json);
+        if (root) {
+            cJSON *nxt = cJSON_GetObjectItem(root, "next");
+            if (cJSON_IsNumber(nxt) && nxt->valuedouble >= 1) {
+                s_next_id = (uint32_t)nxt->valuedouble;
+            }
+            cJSON *arr = cJSON_GetObjectItem(root, "items");
+            if (cJSON_IsArray(arr)) {
+                int n = cJSON_GetArraySize(arr);
+                for (int i = 0; i < n && s_count < MAX_ALARMS; i++) {
+                    cJSON *it = cJSON_GetArrayItem(arr, i);
+                    cJSON *hr = cJSON_GetObjectItem(it, "h");
+                    cJSON *mn = cJSON_GetObjectItem(it, "m");
+                    if (!cJSON_IsNumber(hr) || !cJSON_IsNumber(mn)) continue;
+                    int hour = hr->valueint;
+                    int min = mn->valueint;
+                    if (hour < 0 || hour > 23 || min < 0 || min > 59) continue;
+
+                    cJSON *id = cJSON_GetObjectItem(it, "i");
+                    cJSON *dm = cJSON_GetObjectItem(it, "d");
+                    cJSON *en = cJSON_GetObjectItem(it, "e");
+                    cJSON *lk = cJSON_GetObjectItem(it, "k");
+                    const char *lbl = cJSON_GetStringValue(cJSON_GetObjectItem(it, "l"));
+
+                    uint32_t aid = (cJSON_IsNumber(id) && id->valuedouble >= 1)
+                                       ? (uint32_t)id->valuedouble
+                                       : s_next_id++;
+                    if (aid >= s_next_id) s_next_id = aid + 1;
+
+                    s_alarms[s_count].id = aid;
+                    s_alarms[s_count].hour = hour;
+                    s_alarms[s_count].min = min;
+                    s_alarms[s_count].days_mask = cJSON_IsNumber(dm) ? (uint8_t)(dm->valueint & 0x7F) : 0;
+                    s_alarms[s_count].enabled = !cJSON_IsNumber(en) || en->valueint != 0;
+                    s_alarms[s_count].last_key = cJSON_IsNumber(lk) ? (int64_t)lk->valuedouble : -1;
+                    strlcpy(s_alarms[s_count].label, (lbl && lbl[0]) ? lbl : "Alarme",
+                            sizeof(s_alarms[s_count].label));
+                    s_count++;
+                }
+            }
+            cJSON_Delete(root);
         }
         free(json);
     }
-    nvs_close(h);
-    ESP_LOGI(TAG, "alarmes carregados da NVS: %d", s_count);
+    ESP_LOGI(TAG, "alarmes carregados: %d", s_count);
 }
 
 bool alarms_add(int hour, int min, uint8_t days_mask, const char *label)

@@ -18,6 +18,13 @@ void audio_beep(void);
 // Toca uma sequência curta de 3 tons para lembrete/alarme.
 void audio_chime(void);
 
+// Reproduz buffer PCM16 mono arbitrario no alto-falante (reamostra para 22050 Hz na PSRAM).
+bool audio_play_pcm16(const int16_t *pcm, int samples, int sample_rate);
+
+// Ajusta/le o volume de saida do alto-falante (0-100).
+void audio_set_volume(int vol_0_100);
+int audio_get_volume(void);
+
 // Grava enquanto segurar (até audio_record_max_ms()). Se cb != NULL, entrega o áudio
 // ao callback (chamado na tarefa de áudio; o buffer só vale durante a chamada).
 // Se cb == NULL, toca a gravação de volta no alto-falante. Retorna false se ocupado.

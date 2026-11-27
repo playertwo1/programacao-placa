@@ -9,6 +9,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "nvs.h"
+#include "sdcard_store.h"
 
 #define NVS_NS  "memory"
 #define NVS_KEY "list"
@@ -42,6 +43,7 @@ static void on_save_timer(void *arg)
         nvs_commit(h);
         nvs_close(h);
     }
+    sdcard_store_save_json("memory", json);
     free(json);
 }
 
@@ -68,29 +70,39 @@ void memory_init(void)
     }
 
     s_mem_count = 0;
+    char *json = NULL;
     nvs_handle_t h;
-    if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) return;
-
-    size_t len = 0;
-    if (nvs_get_str(h, NVS_KEY, NULL, &len) == ESP_OK && len > 1 && len < 4096) {
-        char *json = malloc(len);
-        if (json && nvs_get_str(h, NVS_KEY, json, &len) == ESP_OK) {
-            cJSON *arr = cJSON_Parse(json);
-            if (cJSON_IsArray(arr)) {
-                int n = cJSON_GetArraySize(arr);
-                for (int i = 0; i < n && s_mem_count < MEMORY_MAX_ITEMS; i++) {
-                    const char *s = cJSON_GetStringValue(cJSON_GetArrayItem(arr, i));
-                    if (s && s[0]) {
-                        strlcpy(s_items[s_mem_count++], s, MEMORY_ITEM_MAX);
-                    }
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        size_t len = 0;
+        if (nvs_get_str(h, NVS_KEY, NULL, &len) == ESP_OK && len > 1 && len < 4096) {
+            json = heap_caps_malloc(len, MALLOC_CAP_SPIRAM);
+            if (json && nvs_get_str(h, NVS_KEY, json, &len) != ESP_OK) {
+                free(json);
+                json = NULL;
+            }
+        }
+        nvs_close(h);
+    }
+    if (!json) {
+        char *sd = heap_caps_malloc(4096, MALLOC_CAP_SPIRAM);
+        if (sd && sdcard_store_load_json("memory", sd, 4096)) json = sd;
+        else free(sd);
+    }
+    if (json) {
+        cJSON *arr = cJSON_Parse(json);
+        if (cJSON_IsArray(arr)) {
+            int n = cJSON_GetArraySize(arr);
+            for (int i = 0; i < n && s_mem_count < MEMORY_MAX_ITEMS; i++) {
+                const char *s = cJSON_GetStringValue(cJSON_GetArrayItem(arr, i));
+                if (s && s[0]) {
+                    strlcpy(s_items[s_mem_count++], s, MEMORY_ITEM_MAX);
                 }
             }
-            cJSON_Delete(arr);
         }
+        cJSON_Delete(arr);
         free(json);
     }
-    nvs_close(h);
-    ESP_LOGI(TAG, "memorias carregadas da NVS: %d", s_mem_count);
+    ESP_LOGI(TAG, "memorias carregadas: %d", s_mem_count);
 }
 
 const char *persona_card_for(int char_idx)

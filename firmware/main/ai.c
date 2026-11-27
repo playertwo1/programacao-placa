@@ -12,13 +12,16 @@
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "extras.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "hub.h"
 #include "memory.h"
 #include "mochi_ui.h"
 #include "nvs.h"
 #include "sdkconfig.h"
+#include "sdcard_store.h"
 #include "tasks_ui.h"
 #include "weather.h"
 
@@ -366,9 +369,8 @@ static char *build_instructions(bool with_tools)
              persona, when,
              with_tools
                  ? " Use sempre as ferramentas anotar_tarefa, listar_tarefas, concluir_tarefa, "
-                   "agendar_lembrete, configurar_alarme e clima_cidade quando o usuário pedir para "
-                   "anotar, marcar horário de lembrete, consultar/concluir tarefas, criar/listar/remover "
-                   "alarmes ou consultar/trocar a cidade do clima."
+                   "agendar_lembrete, configurar_alarme, clima_cidade, trocar_personagem, "
+                   "pesquisar_web, controlar_casa e controlar_musica quando o usuário pedir."
                  : "",
              weather_ctx, tasks_ctx, alarms_ctx, mem_ctx);
     free(tasks_ctx);
@@ -431,12 +433,29 @@ static char *build_request_json(cJSON *input_arr, bool with_tools, const char *o
         static const tool_arg_t a_cli[] = {
             {"cidade", "Nome da cidade para previsão/salvar, ou 'atual' para a configurada", true},
         };
+        static const tool_arg_t a_per[] = {
+            {"personagem", "Nome: Mochi, Sprout, Peach ou Nimbus", true},
+        };
+        static const tool_arg_t a_web[] = {
+            {"consulta", "Termo ou pergunta objetiva para pesquisar", true},
+        };
+        static const tool_arg_t a_casa[] = {
+            {"acao", "'listar', 'ligar', 'desligar' ou 'alternar'", true},
+            {"aparelho", "Nome ou entidade do aparelho, ex.: luz da sala", true},
+        };
+        static const tool_arg_t a_mus[] = {
+            {"acao", "'tocar', 'pausar', 'alternar', 'proxima', 'anterior', 'volume_mais' ou 'volume_menos'", true},
+        };
         add_tool_schema_ex(tools, "anotar_tarefa", "Anota uma nova tarefa pendente na lista da placa.", a_add, 1);
         add_tool_schema_ex(tools, "listar_tarefas", "Lista as tarefas atuais guardadas na placa.", NULL, 0);
         add_tool_schema_ex(tools, "concluir_tarefa", "Marca uma tarefa existente como concluída pelo nome ou número.", a_done, 1);
         add_tool_schema_ex(tools, "agendar_lembrete", "Cria uma tarefa com lembrete com hora marcada e aviso sonoro.", a_rem, 2);
         add_tool_schema_ex(tools, "configurar_alarme", "Cria, lista ou remove alarmes recorrentes na placa.", a_alm, 4);
         add_tool_schema_ex(tools, "clima_cidade", "Consulta o clima de agora/amanhã ou altera a cidade salva na placa.", a_cli, 1);
+        add_tool_schema_ex(tools, "trocar_personagem", "Troca o personagem ativo na placa (Mochi, Sprout, Peach, Nimbus).", a_per, 1);
+        add_tool_schema_ex(tools, "pesquisar_web", "Pesquisa informações gerais na web em português.", a_web, 1);
+        add_tool_schema_ex(tools, "controlar_casa", "Lista ou aciona aparelhos da casa no Home Assistant.", a_casa, 2);
+        add_tool_schema_ex(tools, "controlar_musica", "Controla reprodução de música/mídia ou volume do alto-falante.", a_mus, 1);
     }
     cJSON_AddBoolToObject(req, "stream", true);
     cJSON_AddBoolToObject(req, "store", false);
@@ -654,6 +673,51 @@ static void exec_tool_call(sse_ctx_t *ctx, cJSON *item)
         cJSON_AddBoolToObject(res, "ok", ok);
         cJSON_AddStringToObject(res, "clima", wsum);
         append_fallback(ctx, ok ? wsum : "Não consegui consultar o clima dessa cidade.");
+    } else if (strcmp(name, "trocar_personagem") == 0) {
+        const char *per = args ? cJSON_GetStringValue(cJSON_GetObjectItem(args, "personagem")) : NULL;
+        int idx = -1;
+        if (per) {
+            for (int i = 0; i < mochi_character_count(); i++) {
+                if (strcasecmp(per, mochi_character_name(i)) == 0) {
+                    idx = i;
+                    break;
+                }
+            }
+        }
+        bool ok = (idx >= 0);
+        if (ok) {
+            mochi_set_character(idx);
+            char msg[96];
+            snprintf(msg, sizeof(msg), "Agora sou %s.", mochi_character_name(idx));
+            cJSON_AddStringToObject(res, "personagem", mochi_character_name(idx));
+            append_fallback(ctx, msg);
+        } else {
+            append_fallback(ctx, "Escolha entre Mochi, Sprout, Peach ou Nimbus.");
+        }
+        cJSON_AddBoolToObject(res, "ok", ok);
+    } else if (strcmp(name, "pesquisar_web") == 0) {
+        const char *q = args ? cJSON_GetStringValue(cJSON_GetObjectItem(args, "consulta")) : NULL;
+        char *wbuf = heap_caps_malloc(512, MALLOC_CAP_SPIRAM);
+        bool ok = wbuf && q && extras_web_search(q, wbuf, 512);
+        cJSON_AddBoolToObject(res, "ok", ok);
+        cJSON_AddStringToObject(res, "resumo", ok ? wbuf : "Não encontrei resumo na web.");
+        append_fallback(ctx, ok ? wbuf : "Não encontrei resumo para essa pesquisa.");
+        free(wbuf);
+    } else if (strcmp(name, "controlar_casa") == 0) {
+        const char *acao = args ? cJSON_GetStringValue(cJSON_GetObjectItem(args, "acao")) : NULL;
+        const char *ap = args ? cJSON_GetStringValue(cJSON_GetObjectItem(args, "aparelho")) : NULL;
+        char hbuf[160] = "";
+        bool ok = extras_home_control(acao, ap, hbuf, sizeof(hbuf));
+        cJSON_AddBoolToObject(res, "ok", ok);
+        cJSON_AddStringToObject(res, "estado", hbuf);
+        append_fallback(ctx, hbuf);
+    } else if (strcmp(name, "controlar_musica") == 0) {
+        const char *acao = args ? cJSON_GetStringValue(cJSON_GetObjectItem(args, "acao")) : NULL;
+        char mbuf[128] = "";
+        bool ok = extras_music_control(acao, mbuf, sizeof(mbuf));
+        cJSON_AddBoolToObject(res, "ok", ok);
+        cJSON_AddStringToObject(res, "musica", mbuf);
+        append_fallback(ctx, mbuf);
     } else {
         cJSON_AddBoolToObject(res, "ok", false);
         cJSON_AddStringToObject(res, "erro", "ferramenta desconhecida");
@@ -864,14 +928,18 @@ static void summarize_conversation(const char *heard, const char *answer)
 
     if (st == 200 && sum_buf[0]) {
         if (strcasecmp(sum_buf, "NADA") != 0 && strncmp(sum_buf, "NADA.", 5) != 0) {
-            memory_add(sum_buf);
+            char tagged[MEMORY_ITEM_MAX];
+            snprintf(tagged, sizeof(tagged), "[%s] %s",
+                     mochi_character_name(mochi_get_character()), sum_buf);
+            memory_add(tagged);
             ESP_LOGI(TAG, "resumo da conversa salvo (total=%d)", memory_count());
         } else {
             ESP_LOGI(TAG, "conversa trivial: nenhum resumo salvo");
         }
     } else {
         char fallback[MEMORY_ITEM_MAX];
-        snprintf(fallback, sizeof(fallback), "Conversa: %.55s -> %.55s", heard, answer);
+        snprintf(fallback, sizeof(fallback), "[%s] %.45s -> %.45s",
+                 mochi_character_name(mochi_get_character()), heard, answer);
         memory_add(fallback);
         ESP_LOGW(TAG, "resumo remoto falhou (HTTP %d); salvo resumo compacto local", st);
     }
@@ -900,6 +968,36 @@ static void ai_task(void *arg)
         bool text_only = (s_wav == NULL || s_wav_len == 0);
         int64_t t1 = t0;
         int st;
+
+        if (hub_bridge_mode() == HUB_BRIDGE_LAN) {
+            char *b_heard = heap_caps_calloc(1, HEARD_MAX, MALLOC_CAP_SPIRAM);
+            char *b_ans = heap_caps_calloc(1, ANSWER_MAX, MALLOC_CAP_SPIRAM);
+            bool used_bridge = false;
+            if (b_heard && b_ans) {
+                if (!text_only) {
+                    set_heard("");
+                    set_answer("");
+                    set_state(AI_TRANSCRIBING);
+                    used_bridge = hub_bridge_ask_wav(s_wav, s_wav_len, b_heard, HEARD_MAX, b_ans, ANSWER_MAX);
+                    if (used_bridge && b_heard[0]) set_heard(b_heard);
+                } else {
+                    ai_texts(b_heard, HEARD_MAX, b_ans, ANSWER_MAX);
+                    set_state(AI_THINKING);
+                    used_bridge = hub_bridge_ask_text(b_heard, b_ans, ANSWER_MAX);
+                }
+                if (used_bridge && b_ans[0]) {
+                    set_answer(b_ans);
+                    set_state(AI_DONE);
+                    sdcard_store_append_turn(mochi_character_name(mochi_get_character()), b_heard, b_ans);
+                    ESP_LOGI(TAG, "ponte Lumen respondeu em %d ms", (int)((esp_timer_get_time() - t0) / 1000));
+                    free(b_heard);
+                    free(b_ans);
+                    continue;
+                }
+            }
+            free(b_heard);
+            free(b_ans);
+        }
 
         if (!text_only) {
             set_heard("");
@@ -970,6 +1068,7 @@ static void ai_task(void *arg)
             char *ans_copy = heap_caps_malloc(ANSWER_MAX, MALLOC_CAP_SPIRAM);
             if (ans_copy) {
                 ai_texts(heard, sizeof(heard), ans_copy, ANSWER_MAX);
+                sdcard_store_append_turn(mochi_character_name(mochi_get_character()), heard, ans_copy);
                 s_mem_busy = true;
                 summarize_conversation(heard, ans_copy);
                 s_mem_busy = false;

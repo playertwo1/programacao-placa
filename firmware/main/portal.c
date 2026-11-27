@@ -5,8 +5,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "ble_bridge.h"
+#include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "extras.h"
+#include "hub.h"
 #include "mochi_ui.h"
 #include "net.h"
 #include "weather.h"
@@ -71,21 +75,28 @@ static void html_escape(const char *src, char *dst, size_t dst_len)
 
 static esp_err_t handle_get_root(httpd_req_t *req)
 {
-    char city[64] = {0};
-    char city_esc[192] = {0};
+    char city[64] = {0}, city_esc[192] = {0};
+    char u_url[128] = {0}, b_url[128] = {0}, r_url[128] = {0}, ha_url[128] = {0};
+    char u_esc[256] = {0}, b_esc[256] = {0}, r_esc[256] = {0}, ha_esc[256] = {0};
     weather_get_city(city, sizeof(city));
+    hub_get_urls(u_url, sizeof(u_url), b_url, sizeof(b_url), r_url, sizeof(r_url));
+    extras_get_ha_url(ha_url, sizeof(ha_url));
     html_escape(city, city_esc, sizeof(city_esc));
+    html_escape(u_url, u_esc, sizeof(u_esc));
+    html_escape(b_url, b_esc, sizeof(b_esc));
+    html_escape(r_url, r_esc, sizeof(r_esc));
+    html_escape(ha_url, ha_esc, sizeof(ha_esc));
 
     int cur_char = mochi_get_character();
 
-    char *html = malloc(2048);
+    char *html = heap_caps_malloc(4096, MALLOC_CAP_SPIRAM);
     if (!html) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Sem memoria");
         return ESP_OK;
     }
 
     int n = snprintf(
-        html, 2048,
+        html, 4096,
         "<!DOCTYPE html><html lang=\"pt-BR\"><head>"
         "<meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
@@ -93,11 +104,11 @@ static esp_err_t handle_get_root(httpd_req_t *req)
         "<style>"
         "body{margin:0;padding:24px;background:#000;color:#F3EEE6;font-family:system-ui,sans-serif;}"
         ".wrap{max-width:380px;margin:0 auto;}"
-        "h1{font-size:20px;margin:0 0 18px;font-weight:600;}"
-        "label{display:block;font-size:13px;margin:14px 0 6px;color:#F3EEE6;}"
-        "input,select{width:100%%;box-sizing:border-box;padding:10px 12px;border-radius:8px;"
-        "border:1px solid #333;background:#141414;color:#F3EEE6;font-size:15px;}"
-        "button{margin-top:20px;width:100%%;padding:12px;border:0;border-radius:8px;"
+        "h1{font-size:20px;margin:0 0 14px;font-weight:600;}"
+        "label{display:block;font-size:13px;margin:12px 0 4px;color:#F3EEE6;}"
+        "input,select{width:100%%;box-sizing:border-box;padding:9px 11px;border-radius:8px;"
+        "border:1px solid #333;background:#141414;color:#F3EEE6;font-size:14px;}"
+        "button{margin-top:18px;width:100%%;padding:12px;border:0;border-radius:8px;"
         "background:#E99A3D;color:#000;font-weight:700;font-size:15px;cursor:pointer;}"
         "</style></head><body><div class=\"wrap\">"
         "<h1>Segunda Mente</h1>"
@@ -115,16 +126,29 @@ static esp_err_t handle_get_root(httpd_req_t *req)
         "<option value=\"2\"%s>Peach</option>"
         "<option value=\"3\"%s>Nimbus</option>"
         "</select>"
+        "<label>Tokenserver PC (U1)</label>"
+        "<input name=\"usage_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://192.168.1.10:8737/api/tokens\">"
+        "<label>Ponte Lumen PC (V6)</label>"
+        "<input name=\"bridge_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://192.168.1.10:8787\">"
+        "<label>Relay Cloudflare (URL)</label>"
+        "<input name=\"relay_url\" maxlength=\"127\" value=\"%s\" placeholder=\"https://seu-relay.workers.dev\">"
+        "<label>Chave Relay (write-only)</label>"
+        "<input name=\"relay_key\" type=\"password\" maxlength=\"127\" placeholder=\"Deixe vazio para manter\">"
+        "<label>Home Assistant (URL)</label>"
+        "<input name=\"ha_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://homeassistant.local:8123\">"
+        "<label>Token Home Assistant (write-only)</label>"
+        "<input name=\"ha_token\" type=\"password\" maxlength=\"255\" placeholder=\"Deixe vazio para manter\">"
         "<button type=\"submit\">Salvar</button>"
         "</form></div></body></html>",
         city_esc,
         cur_char == 0 ? " selected" : "",
         cur_char == 1 ? " selected" : "",
         cur_char == 2 ? " selected" : "",
-        cur_char == 3 ? " selected" : "");
+        cur_char == 3 ? " selected" : "",
+        u_esc, b_esc, r_esc, ha_esc);
 
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    if (n > 0 && n < 2048) {
+    if (n > 0 && n < 4096) {
         httpd_resp_send(req, html, n);
     } else {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Erro HTML");
@@ -135,18 +159,23 @@ static esp_err_t handle_get_root(httpd_req_t *req)
 
 static esp_err_t handle_post_save(httpd_req_t *req)
 {
-    if (req->content_len <= 0 || req->content_len > 512) {
+    if (req->content_len <= 0 || req->content_len > 1536) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Dados invalidos");
         return ESP_OK;
     }
 
-    char body[513];
+    char *body = heap_caps_malloc((size_t)req->content_len + 1, MALLOC_CAP_SPIRAM);
+    if (!body) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Sem memoria");
+        return ESP_OK;
+    }
     int total = req->content_len;
     int received = 0;
     while (received < total) {
         int r = httpd_req_recv(req, body + received, total - received);
         if (r <= 0) {
             if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+            free(body);
             httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Erro de leitura");
             return ESP_OK;
         }
@@ -154,50 +183,62 @@ static esp_err_t handle_post_save(httpd_req_t *req)
     }
     body[received] = '\0';
 
-    char ssid[65] = {0};
-    char pass[65] = {0};
-    char city[65] = {0};
-    char char_idx_str[16] = {0};
+    char *ssid = heap_caps_calloc(1, 65, MALLOC_CAP_SPIRAM);
+    char *pass = heap_caps_calloc(1, 65, MALLOC_CAP_SPIRAM);
+    char *city = heap_caps_calloc(1, 65, MALLOC_CAP_SPIRAM);
+    char *char_idx_str = heap_caps_calloc(1, 16, MALLOC_CAP_SPIRAM);
+    char *u_url = heap_caps_calloc(1, 128, MALLOC_CAP_SPIRAM);
+    char *b_url = heap_caps_calloc(1, 128, MALLOC_CAP_SPIRAM);
+    char *r_url = heap_caps_calloc(1, 128, MALLOC_CAP_SPIRAM);
+    char *r_key = heap_caps_calloc(1, 128, MALLOC_CAP_SPIRAM);
+    char *ha_url = heap_caps_calloc(1, 128, MALLOC_CAP_SPIRAM);
+    char *ha_tok = heap_caps_calloc(1, 256, MALLOC_CAP_SPIRAM);
+    bool has_hub_fields = false, has_ha_fields = false;
 
-    char *saveptr = NULL;
-    for (char *pair = strtok_r(body, "&", &saveptr);
-         pair != NULL;
-         pair = strtok_r(NULL, "&", &saveptr)) {
-        char *eq = strchr(pair, '=');
-        if (!eq) continue;
-        *eq = '\0';
-        char key[32];
-        char val[128];
-        url_decode(pair, key, sizeof(key));
-        url_decode(eq + 1, val, sizeof(val));
+    if (ssid && pass && city && char_idx_str && u_url && b_url && r_url && r_key && ha_url && ha_tok) {
+        char *saveptr = NULL;
+        for (char *pair = strtok_r(body, "&", &saveptr);
+             pair != NULL;
+             pair = strtok_r(NULL, "&", &saveptr)) {
+            char *eq = strchr(pair, '=');
+            if (!eq) continue;
+            *eq = '\0';
+            char key[32];
+            char val[256];
+            url_decode(pair, key, sizeof(key));
+            url_decode(eq + 1, val, sizeof(val));
 
-        if (strcmp(key, "ssid") == 0) {
-            strlcpy(ssid, val, sizeof(ssid));
-        } else if (strcmp(key, "pass") == 0) {
-            strlcpy(pass, val, sizeof(pass));
-        } else if (strcmp(key, "city") == 0) {
-            strlcpy(city, val, sizeof(city));
-        } else if (strcmp(key, "char_idx") == 0) {
-            strlcpy(char_idx_str, val, sizeof(char_idx_str));
+            if (strcmp(key, "ssid") == 0) strlcpy(ssid, val, 65);
+            else if (strcmp(key, "pass") == 0) strlcpy(pass, val, 65);
+            else if (strcmp(key, "city") == 0) strlcpy(city, val, 65);
+            else if (strcmp(key, "char_idx") == 0) strlcpy(char_idx_str, val, 16);
+            else if (strcmp(key, "usage_url") == 0) { strlcpy(u_url, val, 128); has_hub_fields = true; }
+            else if (strcmp(key, "bridge_url") == 0) { strlcpy(b_url, val, 128); has_hub_fields = true; }
+            else if (strcmp(key, "relay_url") == 0) { strlcpy(r_url, val, 128); has_hub_fields = true; }
+            else if (strcmp(key, "relay_key") == 0) { strlcpy(r_key, val, 128); has_hub_fields = true; }
+            else if (strcmp(key, "ha_url") == 0) { strlcpy(ha_url, val, 128); has_ha_fields = true; }
+            else if (strcmp(key, "ha_token") == 0) { strlcpy(ha_tok, val, 256); has_ha_fields = true; }
         }
-    }
 
-    if (city[0]) {
-        weather_request_city(city);
-    }
-
-    if (char_idx_str[0]) {
-        char *end = NULL;
-        long idx = strtol(char_idx_str, &end, 10);
-        if (end != char_idx_str && *end == '\0' && idx >= 0 && idx <= 3 &&
-            idx < mochi_character_count()) {
-            mochi_set_character((int)idx);
+        if (city[0]) weather_request_city(city);
+        if (char_idx_str[0]) {
+            char *end = NULL;
+            long idx = strtol(char_idx_str, &end, 10);
+            if (end != char_idx_str && *end == '\0' && idx >= 0 && idx <= 3 &&
+                idx < mochi_character_count()) {
+                mochi_set_character((int)idx);
+            }
         }
+        if (has_hub_fields) {
+            hub_set_urls(u_url, b_url, r_url, r_key[0] ? r_key : NULL);
+        }
+        if (has_ha_fields) {
+            extras_set_ha(ha_url, ha_tok[0] ? ha_tok : NULL);
+        }
+        if (ssid[0]) net_connect_new(ssid, pass);
     }
-
-    if (ssid[0]) {
-        net_connect_new(ssid, pass);
-    }
+    free(body); free(ssid); free(pass); free(city); free(char_idx_str);
+    free(u_url); free(b_url); free(r_url); free(r_key); free(ha_url); free(ha_tok);
 
     static const char *resp_html =
         "<!DOCTYPE html><html lang=\"pt-BR\"><head>"
@@ -222,8 +263,10 @@ bool portal_start(bool with_softap)
 {
     if (s_srv) return true;
 
+    if (with_softap) ble_bridge_pause_for_ap(true);
     if (with_softap && !net_ap_start("SegundaMente-Placa")) {
         ESP_LOGW(TAG, "falha ao iniciar SoftAP");
+        ble_bridge_pause_for_ap(false);
         return false;
     }
 
@@ -233,7 +276,10 @@ bool portal_start(bool with_softap)
     if (httpd_start(&s_srv, &cfg) != ESP_OK) {
         ESP_LOGE(TAG, "falha ao iniciar httpd");
         s_srv = NULL;
-        if (with_softap) net_ap_stop();
+        if (with_softap) {
+            net_ap_stop();
+            ble_bridge_pause_for_ap(false);
+        }
         return false;
     }
 
@@ -261,6 +307,7 @@ void portal_stop(void)
         s_srv = NULL;
     }
     net_ap_stop();
+    ble_bridge_pause_for_ap(false);
     ESP_LOGI(TAG, "portal parado");
 }
 

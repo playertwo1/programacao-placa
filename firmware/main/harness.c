@@ -12,6 +12,7 @@
 #include "ai.h"
 #include "alarms.h"
 #include "audio.h"
+#include "ble_bridge.h"
 #include "bsp/esp-bsp.h"
 #include "driver/gpio.h"
 #include "driver/usb_serial_jtag.h"
@@ -21,11 +22,14 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
+#include "extras.h"
 #include "fonts.h"
+#include "hub.h"
 #include "memory.h"
 #include "mochi_ui.h"
 #include "net.h"
 #include "portal.h"
+#include "sdcard_store.h"
 #include "tasks_ui.h"
 #include "ui_state.h"
 #include "weather.h"
@@ -223,6 +227,19 @@ static void cmd_snap(void)
     heap_caps_free(raw);
 }
 
+static void close_all_overlays(void)
+{
+    mochi_showcase_close();
+    tasks_ui_close();
+    alarms_ui_close();
+    sdcard_ui_close();
+    hub_usage_ui_close();
+    hub_agent_ui_close();
+    hub_pair_ui_close();
+    ble_notif_ui_close();
+    extras_ui_close_all();
+}
+
 static void handle_line(const char *line)
 {
     if (strncmp(line, "!h ", 3) == 0) line += 3;
@@ -346,6 +363,33 @@ static void handle_line(const char *line)
     } else if (strcmp(line, "portal off") == 0) {
         portal_stop();
         usj_printf("OK portal off\n");
+    } else if (strcmp(line, "hub test") == 0) {
+        char rep[256] = "";
+        bool ok = hub_run_self_test(rep, sizeof(rep));
+        usj_printf("%s hub test %s min_int=%u\n", ok ? "OK" : "ERR", rep,
+                   (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+    } else if (strcmp(line, "ble test") == 0) {
+        char rep[256] = "";
+        bool ok = ble_bridge_run_self_test(rep, sizeof(rep));
+        usj_printf("%s ble test %s free_int=%u min_int=%u\n", ok ? "OK" : "ERR", rep,
+                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                   (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+    } else if (strcmp(line, "extras test") == 0) {
+        char *w = heap_caps_calloc(1, 512, MALLOC_CAP_SPIRAM);
+        char hrep[160] = "", mrep[128] = "";
+        bool wok = w && extras_web_search("Brasil", w, 512);
+        bool hok = extras_home_control("ligar", "Luz da sala", hrep, sizeof(hrep));
+        bool mok = extras_music_control("tocar", mrep, sizeof(mrep));
+        int prev_c = mochi_get_character();
+        mochi_set_character(1);
+        bool cok = (mochi_get_character() == 1);
+        mochi_set_character(prev_c);
+        usj_printf("%s extras test web=%d home=%d music=%d char=%d web_len=%d min_int=%u\n",
+                   (wok && hok && mok && cok) ? "OK" : "ERR",
+                   wok ? 1 : 0, hok ? 1 : 0, mok ? 1 : 0, cok ? 1 : 0,
+                   w ? (int)strlen(w) : 0,
+                   (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+        free(w);
     } else if (strncmp(line, "remind_past ", 12) == 0) {
         time_t now = time(NULL);
         bool ok = (now > 1700000000) && tasks_add_timed(line + 12, (int64_t)now - 300);
@@ -421,8 +465,7 @@ static void handle_line(const char *line)
         const char *m = line + 3;
         if (strcmp(m, "tasks") == 0) {
             bsp_display_lock(-1);
-            mochi_showcase_close();
-            alarms_ui_close();
+            close_all_overlays();
             tasks_ui_open();
             bsp_display_unlock();
             usj_printf("OK ui tasks\n");
@@ -430,11 +473,29 @@ static void handle_line(const char *line)
         }
         if (strcmp(m, "alarms") == 0) {
             bsp_display_lock(-1);
-            mochi_showcase_close();
-            tasks_ui_close();
+            close_all_overlays();
             alarms_ui_open();
             bsp_display_unlock();
             usj_printf("OK ui alarms\n");
+            return;
+        }
+        if (strcmp(m, "sd_info") == 0 || strcmp(m, "usage") == 0 ||
+            strcmp(m, "agent_turn") == 0 || strcmp(m, "agent_approve") == 0 ||
+            strcmp(m, "pair") == 0 || strcmp(m, "notif") == 0 ||
+            strcmp(m, "music") == 0 || strcmp(m, "home") == 0 || strcmp(m, "web") == 0) {
+            bsp_display_lock(-1);
+            close_all_overlays();
+            if (strcmp(m, "sd_info") == 0) sdcard_ui_open();
+            else if (strcmp(m, "usage") == 0) hub_usage_ui_open();
+            else if (strcmp(m, "agent_turn") == 0) hub_agent_ui_preview(false, false);
+            else if (strcmp(m, "agent_approve") == 0) hub_agent_ui_preview(true, true);
+            else if (strcmp(m, "pair") == 0) hub_pair_ui_open();
+            else if (strcmp(m, "notif") == 0) ble_notif_set_preview();
+            else if (strcmp(m, "music") == 0) extras_set_preview(0);
+            else if (strcmp(m, "home") == 0) extras_set_preview(1);
+            else if (strcmp(m, "web") == 0) extras_set_preview(2);
+            bsp_display_unlock();
+            usj_printf("OK ui %s\n", m);
             return;
         }
         static const struct {
@@ -455,9 +516,7 @@ static void handle_line(const char *line)
         for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
             if (strcmp(m, modes[i].name) == 0) {
                 bsp_display_lock(-1);
-                mochi_showcase_close();
-                tasks_ui_close();
-                alarms_ui_close();
+                close_all_overlays();
                 ui_set_preview(modes[i].mode);
                 bsp_display_unlock();
                 usj_printf("OK ui %s\n", modes[i].name);

@@ -1,0 +1,80 @@
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum {
+    HUB_BRIDGE_ALONE = 0,
+    HUB_BRIDGE_LAN = 1,
+    HUB_BRIDGE_RELAY = 2,
+} hub_bridge_mode_t;
+
+typedef struct {
+    int claude_5h_pct;
+    int claude_5h_min;
+    int claude_wk_pct;
+    int claude_wk_min;
+    int codex_5h_pct;
+    int codex_5h_min;
+    int codex_wk_pct;
+    int codex_wk_min;
+    bool claude_stale;
+    bool codex_stale;
+    bool has_data;
+    bool online;
+    bool via_relay;
+} hub_usage_t;
+
+void hub_init(void);
+void hub_tick_lvgl(void);
+
+void hub_set_urls(const char *usage_url, const char *bridge_url,
+                  const char *relay_url, const char *relay_key);
+void hub_get_urls(char *usage_url, size_t ulen,
+                  char *bridge_url, size_t blen,
+                  char *relay_url, size_t rlen);
+void hub_get_bridge_url(char *buf, size_t len);
+void hub_get_bridge_key(char *buf, size_t len);
+
+hub_bridge_mode_t hub_bridge_mode(void);
+const char *hub_bridge_mode_label(void);
+bool hub_is_paired(void);
+const char *hub_pair_code(void);
+void hub_regen_pair_code(void);
+void hub_revoke_pairing(void);
+
+bool hub_bridge_ask_wav(const uint8_t *wav, int wav_len,
+                        char *out_heard, size_t hl,
+                        char *out_ans, size_t al);
+bool hub_bridge_ask_text(const char *prompt, char *out_ans, size_t al);
+
+bool hub_usage_snapshot(hub_usage_t *out);
+bool hub_agenda_idle(char *buf, size_t len);
+bool hub_alert_active(void);
+
+// Para uso de V8.5 / testes: valida deteccao de comando perigoso e regra de segurar >= 2000 ms.
+bool hub_command_is_dangerous(const char *tool, const char *cmd);
+bool hub_approval_gate_allows(bool dangerous, int held_ms);
+
+void hub_usage_ui_open(void);
+void hub_usage_ui_close(void);
+bool hub_usage_ui_is_open(void);
+
+void hub_agent_ui_open(void);
+void hub_agent_ui_close(void);
+bool hub_agent_ui_is_open(void);
+void hub_agent_ui_preview(bool approval, bool dangerous);
+
+void hub_pair_ui_open(void);
+void hub_pair_ui_close(void);
+bool hub_pair_ui_is_open(void);
+
+bool hub_run_self_test(char *report, size_t len);
+
+#ifdef __cplusplus
+}
+#endif

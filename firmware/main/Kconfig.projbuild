@@ -31,3 +31,23 @@ menu "Assistente (assinatura ChatGPT)"
         default "gpt-6-luna"
 
 endmenu
+
+menu "Hub (PC / Relay / Casa)"
+
+    config HUB_USAGE_URL
+        string "URL do Tokenserver (ex.: http://192.168.1.10:8737/api/tokens)"
+        default ""
+
+    config HUB_BRIDGE_URL
+        string "URL da Ponte Lumen (ex.: http://192.168.1.10:8787)"
+        default ""
+
+    config HUB_RELAY_URL
+        string "URL base do Relay Cloudflare (ex.: https://assistente-relay.user.workers.dev)"
+        default ""
+
+    config HUB_RELAY_KEY
+        string "Chave Bearer do Relay"
+        default ""
+
+endmenu
