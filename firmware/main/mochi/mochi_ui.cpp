@@ -34,17 +34,97 @@ constexpr StateInfo kStates[5] = {
     {"Calmo", "Calmo"},
 };
 
+// Repertório rico de poses/animações autônomas no modo descanso (MOCHI_FACE_CALM)
+enum IdleMood {
+    IDLE_CENTER = 0,       // Olhando para frente, sorriso calmo
+    IDLE_LOOK_UP,          // Olhando para cima (90°) para o relógio
+    IDLE_LOOK_LEFT,        // Olhando para a esquerda (180°)
+    IDLE_LOOK_RIGHT,       // Olhando para a direita (0°)
+    IDLE_LOOK_DOWN,        // Olhando para baixo (-90°), tímido
+    IDLE_DIAG_45_UR,       // Diagonal 45° cima-direita
+    IDLE_DIAG_45_UL,       // Diagonal 45° cima-esquerda
+    IDLE_DIAG_75_UR,       // Diagonal 75° cima-direita
+    IDLE_DIAG_75_UL,       // Diagonal 75° cima-esquerda
+    IDLE_DIAG_45_DR,       // Diagonal 45° baixo-direita
+    IDLE_WINK_LEFT,        // Piscadinha feliz com o olho esquerdo
+    IDLE_HAPPY_ARCS,       // Olhos felizes ^ ^ com bochechas mais coradas
+    IDLE_SLEEPY_NAP,       // Cochilo suave com Zzz subindo
+    IDLE_YAWN,             // Bocejo fofo com língua rosa
+    IDLE_CURIOUS_O,        // Curioso / surpreso com boquinha 'o'
+    IDLE_MOOD_COUNT
+};
+
 struct DomeAnim {
     float t = 0.0f;
-    float blink_timer = 3.6f;
-    float blink_phase = 0.0f;  // 0 = open, >0 animating blink
-    float eye_open = 1.0f;
+    float blink_timer = 3.2f;
+    float blink_phase = 0.0f;  // 0 = aberto, >0 piscando
+    float eye_open_l = 1.0f;
+    float eye_open_r = 1.0f;
     float gaze_x = 0.0f;
     float gaze_y = 0.0f;
     float mouth_open = 0.0f;
     float speech_lvl = 0.0f;
+    float happy_arcs = 0.0f;   // 0 = normal, 1 = olhos felizes ^ ^
+    float sleepy_amt = 0.0f;   // 0 = acordado, 1 = dormindo (Zzz)
+    float yawn_amt = 0.0f;     // 0 = normal, 1 = bocejando
+    float curious_amt = 0.0f;  // 0 = normal, 1 = curioso 'o'
     mochi_face_state_t state = MOCHI_FACE_CALM;
+
+    // Coreografia autônoma no idle
+    IdleMood idle_mood = IDLE_CENTER;
+    float idle_timer = 2.6f;
+    float idle_elapsed = 0.0f;
+    uint32_t rng = 0x5A17C3E1u;
 };
+
+uint32_t next_rand(uint32_t &s)
+{
+    s = s * 1664525u + 1013904223u;
+    return s;
+}
+
+void pick_next_idle_mood(DomeAnim &a, bool force_advance)
+{
+    IdleMood next = a.idle_mood;
+    if (force_advance) {
+        next = static_cast<IdleMood>((static_cast<int>(a.idle_mood) + 1) % IDLE_MOOD_COUNT);
+    } else {
+        // Alterna naturalmente entre olhar para frente e poses expressivas
+        const uint32_t r = next_rand(a.rng);
+        if (a.idle_mood != IDLE_CENTER && (r % 5u) == 0u) {
+            next = IDLE_CENTER;
+        } else {
+            // Evita repetir a mesma pose duas vezes seguidas
+            int cand = static_cast<int>((r >> 8) % IDLE_MOOD_COUNT);
+            if (cand == static_cast<int>(a.idle_mood)) {
+                cand = (cand + 1) % IDLE_MOOD_COUNT;
+            }
+            next = static_cast<IdleMood>(cand);
+        }
+    }
+
+    a.idle_mood = next;
+    a.idle_elapsed = 0.0f;
+
+    const float frac = static_cast<float>(next_rand(a.rng) & 0xFFu) / 255.0f;
+    switch (next) {
+    case IDLE_SLEEPY_NAP:
+        a.idle_timer = 5.2f + frac * 2.5f;  // Cochilo um pouco mais longo
+        break;
+    case IDLE_YAWN:
+        a.idle_timer = 2.2f;                // Bocejo curto e natural
+        break;
+    case IDLE_WINK_LEFT:
+        a.idle_timer = 1.9f + frac * 0.7f;  // Piscadinha expressiva
+        break;
+    case IDLE_HAPPY_ARCS:
+        a.idle_timer = 2.6f + frac * 1.2f;
+        break;
+    default:
+        a.idle_timer = 2.4f + frac * 2.2f;  // 2.4s .. 4.6s por olhar
+        break;
+    }
+}
 
 inline uint16_t pack_rgb565(uint8_t r, uint8_t g, uint8_t b)
 {
@@ -97,7 +177,6 @@ void bake_dome_backdrop(uint16_t *buf, int w, int h,
             if (d > 0.66f) {
                 const float t = std::clamp((d - 0.66f) / 0.31f, 0.0f, 1.0f);
                 const float s = t * t * (3.0f - 2.0f * t);
-                // Slightly deeper warm shading along the upper dome crest
                 const float top_bias = std::clamp(-dy * 0.55f + 0.55f, 0.45f, 1.0f);
                 const float shade = s * (0.62f + 0.38f * top_bias);
                 r = 255.0f + (108.0f - 255.0f) * shade;
@@ -105,7 +184,6 @@ void bake_dome_backdrop(uint16_t *buf, int w, int h,
                 b = 236.0f + (79.0f - 236.0f) * shade;
             }
 
-            // Curved glossy specular highlight arc near top of dome
             if (dy < 0.0f && d > 0.855f && d < 0.935f) {
                 const float ang = std::atan2(dx, -dy);
                 const float max_ang = 0.62f;
@@ -124,7 +202,6 @@ void bake_dome_backdrop(uint16_t *buf, int w, int h,
                 }
             }
 
-            // Soft feathered rim into AMOLED pure black
             if (d > 0.965f) {
                 const float edge = std::clamp((1.055f - d) / 0.090f, 0.0f, 1.0f);
                 const float fade = edge * edge;
@@ -145,7 +222,7 @@ void fill_ellipse_aa(uint16_t *fb, int w, int h,
                      float cx, float cy, float rx, float ry, float angle_rad,
                      uint8_t r, uint8_t g, uint8_t b, float max_alpha = 1.0f)
 {
-    if (rx <= 0.4f || ry <= 0.4f) return;
+    if (rx <= 0.4f || ry <= 0.4f || max_alpha <= 0.01f) return;
     const float ca = std::cos(angle_rad);
     const float sa = std::sin(angle_rad);
     const float bound = std::max(rx, ry) + 2.0f;
@@ -204,6 +281,45 @@ void fill_tongue_in_mouth(uint16_t *fb, int w, int h,
     }
 }
 
+void stroke_segment_aa(uint16_t *fb, int w, int h,
+                       float x0, float y0, float x1, float y1,
+                       float half_w, uint8_t r, uint8_t g, uint8_t b, float max_alpha = 1.0f)
+{
+    if (max_alpha <= 0.01f) return;
+    const float pad = half_w + 1.5f;
+    const int bx0 = std::max(0, static_cast<int>(std::floor(std::min(x0, x1) - pad)));
+    const int bx1 = std::min(w - 1, static_cast<int>(std::ceil(std::max(x0, x1) + pad)));
+    const int by0 = std::max(0, static_cast<int>(std::floor(std::min(y0, y1) - pad)));
+    const int by1 = std::min(h - 1, static_cast<int>(std::ceil(std::max(y0, y1) + pad)));
+    const float vx = x1 - x0;
+    const float vy = y1 - y0;
+    const float len2 = vx * vx + vy * vy + 1e-6f;
+
+    for (int y = by0; y <= by1; ++y) {
+        const float py = static_cast<float>(y);
+        for (int x = bx0; x <= bx1; ++x) {
+            const float px = static_cast<float>(x);
+            const float proj = std::clamp(((px - x0) * vx + (py - y0) * vy) / len2, 0.0f, 1.0f);
+            const float dx = px - (x0 + vx * proj);
+            const float dy = py - (y0 + vy * proj);
+            const float dist = std::sqrt(dx * dx + dy * dy);
+            const float a = std::clamp(half_w + 0.6f - dist, 0.0f, 1.0f) * max_alpha;
+            if (a > 0.01f) blend_pixel(fb, w, h, x, y, r, g, b, a);
+        }
+    }
+}
+
+void draw_sleep_z(uint16_t *fb, int w, int h, float cx, float cy, float sz, float alpha)
+{
+    if (alpha <= 0.02f || sz < 4.0f) return;
+    const float hw = sz * 0.5f;
+    const float hh = sz * 0.55f;
+    const float thick = std::max(1.4f, sz * 0.13f);
+    stroke_segment_aa(fb, w, h, cx - hw, cy - hh, cx + hw, cy - hh, thick, 233, 154, 61, alpha);
+    stroke_segment_aa(fb, w, h, cx + hw, cy - hh, cx - hw, cy + hh, thick, 233, 154, 61, alpha);
+    stroke_segment_aa(fb, w, h, cx - hw, cy + hh, cx + hw, cy + hh, thick, 233, 154, 61, alpha);
+}
+
 void stroke_quad_bezier_aa(uint16_t *fb, int w, int h,
                            float x0, float y0, float x1, float y1, float x2, float y2,
                            float half_w, uint8_t r, uint8_t g, uint8_t b)
@@ -260,9 +376,20 @@ void update_anim(DomeAnim &a, float dt)
     dt = std::clamp(dt, 0.001f, 0.08f);
     a.t += dt;
 
-    // Natural blink timer (disabled while sleeping)
+    if (a.state == MOCHI_FACE_CALM) {
+        a.idle_elapsed += dt;
+        a.idle_timer -= dt;
+        if (a.idle_timer <= 0.0f) {
+            pick_next_idle_mood(a, false);
+        }
+    }
+
+    const bool is_sleeping = (a.state == MOCHI_FACE_SLEEPING) ||
+                             (a.state == MOCHI_FACE_CALM && a.idle_mood == IDLE_SLEEPY_NAP);
+
+    // Piscada natural (pausada quando dormindo ou com olhos felizes)
     float blink_open = 1.0f;
-    if (a.state == MOCHI_FACE_SLEEPING) {
+    if (is_sleeping) {
         a.blink_phase = 0.0f;
         blink_open = 0.0f;
     } else {
@@ -270,11 +397,9 @@ void update_anim(DomeAnim &a, float dt)
             a.blink_phase += dt / 0.16f;
             if (a.blink_phase >= 1.0f) {
                 a.blink_phase = 0.0f;
-                // Deterministic pseudo-random interval 3.2..5.4s
                 const float frac = std::fmod(a.t * 1.73f, 1.0f);
-                a.blink_timer = 3.2f + frac * 2.2f;
+                a.blink_timer = 3.0f + frac * 2.2f;
             } else {
-                // Smooth close & open
                 blink_open = std::fabs(1.0f - 2.0f * a.blink_phase);
             }
         } else {
@@ -288,41 +413,133 @@ void update_anim(DomeAnim &a, float dt)
     float target_gx = 0.0f;
     float target_gy = 0.0f;
     float target_mouth = 0.0f;
+    float target_open_l = blink_open;
+    float target_open_r = blink_open;
+    float target_happy = 0.0f;
+    float target_sleepy = is_sleeping ? 1.0f : 0.0f;
+    float target_yawn = 0.0f;
+    float target_curious = 0.0f;
 
     switch (a.state) {
     case MOCHI_FACE_SLEEPING:
         target_gx = 0.0f;
-        target_gy = 4.0f;
+        target_gy = 6.0f;
         target_mouth = 0.0f;
+        target_open_l = 0.0f;
+        target_open_r = 0.0f;
         break;
     case MOCHI_FACE_LISTENING:
-        target_gx = std::sin(a.t * 1.1f) * 3.0f;
-        target_gy = -4.5f;
+        target_gx = std::sin(a.t * 1.1f) * 3.5f;
+        target_gy = -6.0f;
         target_mouth = 0.18f + 0.25f * a.speech_lvl;
         break;
     case MOCHI_FACE_THINKING:
-        target_gx = 9.5f + std::sin(a.t * 1.6f) * 4.5f;
-        target_gy = -7.5f;
+        target_gx = 14.0f + std::sin(a.t * 1.6f) * 5.0f;
+        target_gy = -12.0f;
         target_mouth = 0.15f;
         break;
     case MOCHI_FACE_SPEAKING:
-        target_gx = std::sin(a.t * 1.4f) * 2.5f;
-        target_gy = -4.5f;
+        target_gx = std::sin(a.t * 1.4f) * 3.0f;
+        target_gy = -5.5f;
         target_mouth = std::clamp(a.speech_lvl, 0.15f, 1.0f);
         break;
     case MOCHI_FACE_CALM:
     default:
-        target_gx = std::sin(a.t * 0.55f) * 3.0f;
-        target_gy = std::sin(a.t * 0.35f) * 1.5f;
-        target_mouth = 0.0f;
+        switch (a.idle_mood) {
+        case IDLE_CENTER:
+            target_gx = std::sin(a.t * 0.7f) * 3.0f;
+            target_gy = std::sin(a.t * 0.5f) * 1.5f;
+            break;
+        case IDLE_LOOK_UP:      // 90° (cima)
+            target_gx = 0.0f;
+            target_gy = -23.0f;
+            break;
+        case IDLE_LOOK_LEFT:    // 180° (esquerda)
+            target_gx = -29.0f;
+            target_gy = 0.0f;
+            break;
+        case IDLE_LOOK_RIGHT:   // 0° (direita)
+            target_gx = 29.0f;
+            target_gy = 0.0f;
+            break;
+        case IDLE_LOOK_DOWN:    // -90° (baixo)
+            target_gx = 0.0f;
+            target_gy = 19.0f;
+            break;
+        case IDLE_DIAG_45_UR:   // +45° cima-direita
+            target_gx = 22.0f;
+            target_gy = -21.0f;
+            break;
+        case IDLE_DIAG_45_UL:   // +135° (45° cima-esquerda)
+            target_gx = -22.0f;
+            target_gy = -21.0f;
+            break;
+        case IDLE_DIAG_75_UR:   // +75° cima-direita
+            target_gx = 8.0f;
+            target_gy = -25.0f;
+            break;
+        case IDLE_DIAG_75_UL:   // +105° (75° cima-esquerda)
+            target_gx = -8.0f;
+            target_gy = -25.0f;
+            break;
+        case IDLE_DIAG_45_DR:   // -45° baixo-direita
+            target_gx = 21.0f;
+            target_gy = 16.0f;
+            break;
+        case IDLE_WINK_LEFT:    // Piscadinha!
+            target_gx = 4.0f;
+            target_gy = -2.0f;
+            target_open_l = 0.0f;
+            target_open_r = 1.0f;
+            target_happy = 0.5f;
+            break;
+        case IDLE_HAPPY_ARCS:   // Olhos felizes ^ ^
+            target_gx = 0.0f;
+            target_gy = -3.0f;
+            target_open_l = 0.0f;
+            target_open_r = 0.0f;
+            target_happy = 1.0f;
+            break;
+        case IDLE_SLEEPY_NAP:   // Cochilo Zzz
+            target_gx = 0.0f;
+            target_gy = 7.0f;
+            target_open_l = 0.0f;
+            target_open_r = 0.0f;
+            break;
+        case IDLE_YAWN: {       // Bocejo suave em sino
+            const float p = std::clamp(a.idle_elapsed / 2.0f, 0.0f, 1.0f);
+            const float bell = std::sin(p * 3.1415926f);
+            target_gx = 0.0f;
+            target_gy = -4.0f * bell;
+            target_open_l = 1.0f - 0.85f * bell;
+            target_open_r = 1.0f - 0.85f * bell;
+            target_yawn = bell;
+            target_mouth = 0.85f * bell;
+            break;
+        }
+        case IDLE_CURIOUS_O:    // Curioso / surpreso
+            target_gx = 14.0f;
+            target_gy = -14.0f;
+            target_curious = 1.0f;
+            target_mouth = 0.35f;
+            break;
+        default:
+            break;
+        }
         break;
     }
 
-    const float k = 1.0f - std::exp(-dt * 12.0f);
-    a.eye_open += (blink_open - a.eye_open) * std::min(1.0f, dt * 26.0f);
-    a.gaze_x += (target_gx - a.gaze_x) * k;
-    a.gaze_y += (target_gy - a.gaze_y) * k;
-    a.mouth_open += (target_mouth - a.mouth_open) * std::min(1.0f, dt * 18.0f);
+    const float k_gaze = 1.0f - std::exp(-dt * 8.5f);
+    const float k_lid = std::min(1.0f, dt * 22.0f);
+    a.eye_open_l += (target_open_l - a.eye_open_l) * k_lid;
+    a.eye_open_r += (target_open_r - a.eye_open_r) * k_lid;
+    a.gaze_x += (target_gx - a.gaze_x) * k_gaze;
+    a.gaze_y += (target_gy - a.gaze_y) * k_gaze;
+    a.mouth_open += (target_mouth - a.mouth_open) * std::min(1.0f, dt * 15.0f);
+    a.happy_arcs += (target_happy - a.happy_arcs) * k_gaze;
+    a.sleepy_amt += (target_sleepy - a.sleepy_amt) * (1.0f - std::exp(-dt * 5.0f));
+    a.yawn_amt += (target_yawn - a.yawn_amt) * std::min(1.0f, dt * 14.0f);
+    a.curious_amt += (target_curious - a.curious_amt) * k_gaze;
 }
 
 void draw_mochi_features(uint16_t *fb, int w, int h,
@@ -330,79 +547,93 @@ void draw_mochi_features(uint16_t *fb, int w, int h,
                          const DomeAnim &a)
 {
     const float bob_speed = (a.state == MOCHI_FACE_SPEAKING) ? 3.4f
-                          : (a.state == MOCHI_FACE_SLEEPING) ? 1.1f : 1.7f;
-    const float bob_amp = (a.state == MOCHI_FACE_SPEAKING) ? 3.5f : 2.5f;
+                          : (a.sleepy_amt > 0.5f) ? 1.05f : 1.75f;
+    const float bob_amp = (a.state == MOCHI_FACE_SPEAKING) ? 3.5f
+                        : (a.sleepy_amt > 0.5f) ? 4.2f : 2.6f;
     const float bob = std::sin(a.t * bob_speed) * bob_amp * scale;
 
     const float gx = a.gaze_x * scale;
     const float gy = a.gaze_y * scale;
     const float ey = eye_y + bob;
 
-    // Cheeks (#F29F91)
+    // Bochechas (#F29F91) com leve paralaxe 3D e rubor extra quando feliz
     const float cheek_dx = 175.0f * scale;
-    const float cheek_y = ey + 58.0f * scale + gy * 0.25f;
-    const float cheek_rx = 39.0f * scale;
-    const float cheek_ry = 17.5f * scale;
-    fill_ellipse_aa(fb, w, h, cx - cheek_dx + gx * 0.2f, cheek_y, cheek_rx, cheek_ry, 0.0f,
-                    242, 159, 145, 0.92f);
-    fill_ellipse_aa(fb, w, h, cx + cheek_dx + gx * 0.2f, cheek_y, cheek_rx, cheek_ry, 0.0f,
-                    242, 159, 145, 0.92f);
+    const float cheek_y = ey + 58.0f * scale + gy * 0.35f - a.happy_arcs * 5.0f * scale;
+    const float cheek_rx = (39.0f + 4.0f * a.happy_arcs) * scale;
+    const float cheek_ry = (17.5f + 2.0f * a.happy_arcs) * scale;
+    const float cheek_alpha = std::min(1.0f, 0.90f + 0.10f * a.happy_arcs);
+    fill_ellipse_aa(fb, w, h, cx - cheek_dx + gx * 0.35f, cheek_y, cheek_rx, cheek_ry, 0.0f,
+                    242, 159, 145, cheek_alpha);
+    fill_ellipse_aa(fb, w, h, cx + cheek_dx + gx * 0.35f, cheek_y, cheek_rx, cheek_ry, 0.0f,
+                    242, 159, 145, cheek_alpha);
 
-    // Eyes (#241410)
+    // Olhos (#241410)
     const float eye_dx = 109.0f * scale;
-    const float listen_boost = (a.state == MOCHI_FACE_LISTENING) ? 1.05f : 1.0f;
-    const float eye_r = 40.5f * scale * listen_boost;
+    const float size_boost = (a.state == MOCHI_FACE_LISTENING) ? 1.06f
+                           : (1.0f + 0.09f * a.curious_amt);
+    const float eye_r = 40.5f * scale * size_boost;
 
     for (int side = -1; side <= 1; side += 2) {
+        const float open = (side < 0) ? a.eye_open_l : a.eye_open_r;
         const float ex = cx + side * eye_dx + gx;
         const float ecy = ey + gy;
 
-        if (a.eye_open < 0.22f) {
-            // Closed happy/sleeping curved eyelid
+        if (open < 0.24f) {
             const float w_lid = eye_r * 0.88f;
-            const float dip = (a.state == MOCHI_FACE_SLEEPING) ? (12.0f * scale) : (7.0f * scale);
+            // Arco feliz para cima (^ ^ ou piscadinha) vs pálpebra dormindo para baixo (◡ ◡)
+            const bool happy_up = (a.happy_arcs > 0.35f) && (a.sleepy_amt < 0.3f);
+            const float ctrl_y = happy_up ? (ecy - 22.0f * scale)
+                               : (a.sleepy_amt > 0.4f ? (ecy + 16.0f * scale) : (ecy + 8.0f * scale));
+            const float end_y = happy_up ? (ecy + 6.0f * scale) : (ecy + 2.0f * scale);
             stroke_quad_bezier_aa(fb, w, h,
-                                  ex - w_lid, ecy + 2.0f * scale,
-                                  ex, ecy + dip,
-                                  ex + w_lid, ecy + 2.0f * scale,
-                                  3.6f * scale, 36, 20, 16);
+                                  ex - w_lid, end_y,
+                                  ex, ctrl_y,
+                                  ex + w_lid, end_y,
+                                  4.0f * scale, 36, 20, 16);
         } else {
-            const float ry = eye_r * (0.25f + 0.75f * a.eye_open);
+            const float ry = eye_r * (0.25f + 0.75f * open);
             fill_ellipse_aa(fb, w, h, ex, ecy, eye_r, ry, 0.0f, 36, 20, 16, 1.0f);
 
-            // Only draw sparkles when eye is sufficiently open
-            if (a.eye_open > 0.55f) {
-                const float sa = std::clamp((a.eye_open - 0.55f) / 0.35f, 0.0f, 1.0f);
-                // Top-left large crisp white highlight
+            if (open > 0.50f) {
+                const float sa = std::clamp((open - 0.50f) / 0.35f, 0.0f, 1.0f);
+                // Brilhos acompanham levemente a direção do olhar
+                const float sgx = gx * 0.14f;
+                const float sgy = gy * 0.14f;
+                // Brilho branco superior esquerdo
                 fill_ellipse_aa(fb, w, h,
-                                ex - 10.5f * scale, ecy - 17.5f * scale,
+                                ex - 10.5f * scale + sgx, ecy - 17.5f * scale + sgy,
                                 13.5f * scale, 9.8f * scale, -0.42f,
                                 255, 255, 255, sa);
-                // Lower-right warm amber sparkle
+                // Brilho âmbar inferior direito
                 fill_ellipse_aa(fb, w, h,
-                                ex + 17.5f * scale, ecy + 5.5f * scale,
+                                ex + 17.5f * scale + sgx * 0.5f, ecy + 5.5f * scale + sgy * 0.5f,
                                 8.8f * scale, 6.2f * scale, -0.58f,
                                 245, 186, 107, sa);
-                // Smaller lower-right amber dot
+                // Pontinho âmbar menor
                 fill_ellipse_aa(fb, w, h,
-                                ex + 9.2f * scale, ecy + 17.5f * scale,
+                                ex + 9.2f * scale + sgx * 0.5f, ecy + 17.5f * scale + sgy * 0.5f,
                                 3.9f * scale, 3.8f * scale, 0.0f,
                                 245, 186, 107, sa);
             }
         }
     }
 
-    // Mouth (#241410 + optional #EB8E82 pink tongue when speaking)
-    const float mx = cx + gx * 0.45f;
-    const float my = ey + 52.0f * scale + gy * 0.35f;
+    // Boca (#241410 + língua #EB8E82)
+    const float mx = cx + gx * 0.62f;
+    const float my = ey + 52.0f * scale + gy * 0.55f;
 
-    if (a.state == MOCHI_FACE_SPEAKING && a.mouth_open > 0.12f) {
-        const float mrx = (16.0f + 7.5f * a.mouth_open) * scale;
-        const float mry = (7.5f + 9.5f * a.mouth_open) * scale;
+    if ((a.state == MOCHI_FACE_SPEAKING && a.mouth_open > 0.12f) || a.yawn_amt > 0.20f) {
+        const float lvl = std::max(a.mouth_open, a.yawn_amt * 0.95f);
+        const float mrx = (16.0f + 7.5f * lvl) * scale;
+        const float mry = (8.0f + 11.0f * lvl) * scale;
         fill_ellipse_aa(fb, w, h, mx, my + 2.0f * scale, mrx, mry, 0.0f, 36, 20, 16, 1.0f);
         if (mry > 7.0f * scale) {
             fill_tongue_in_mouth(fb, w, h, mx, my + 2.0f * scale, mrx, mry, 235, 142, 130);
         }
+    } else if (a.curious_amt > 0.35f) {
+        const float mrx = 10.5f * scale;
+        const float mry = 11.5f * scale;
+        fill_ellipse_aa(fb, w, h, mx, my + 4.0f * scale, mrx, mry, 0.0f, 36, 20, 16, 1.0f);
     } else if (a.state == MOCHI_FACE_THINKING) {
         const float mrx = 11.5f * scale;
         const float mry = 6.5f * scale;
@@ -413,14 +644,26 @@ void draw_mochi_features(uint16_t *fb, int w, int h,
         const float mry = (6.0f + 5.5f * a.mouth_open) * scale;
         fill_ellipse_aa(fb, w, h, mx, my + 3.0f * scale, mrx, mry, 0.0f, 36, 20, 16, 1.0f);
     } else {
-        // Classic warm U-smile from reference
-        const float mw = 28.5f * scale;
-        const float mh = (a.state == MOCHI_FACE_SLEEPING ? 14.0f : 23.0f) * scale;
+        // Sorriso clássico U (mais largo quando feliz, mais discreto dormindo)
+        const float mw = (28.5f + 6.0f * a.happy_arcs - 7.0f * a.sleepy_amt) * scale;
+        const float mh = (23.0f + 5.0f * a.happy_arcs - 11.0f * a.sleepy_amt) * scale;
         stroke_quad_bezier_aa(fb, w, h,
                               mx - mw, my - 5.0f * scale,
                               mx, my + mh,
                               mx + mw, my - 5.0f * scale,
                               3.8f * scale, 36, 20, 16);
+    }
+
+    // Zzz flutuando suavemente quando dormindo / cochilando (apenas no modo cheio)
+    if (a.sleepy_amt > 0.30f && scale > 0.7f) {
+        for (int i = 0; i < 3; ++i) {
+            const float phase = std::fmod(a.t * 0.38f + i * 0.333f, 1.0f);
+            const float zx = cx + (135.0f + phase * 36.0f + std::sin(phase * 6.28f) * 6.0f) * scale;
+            const float zy = eye_y - (42.0f + phase * 68.0f) * scale;
+            const float zsz = (12.0f + phase * 11.0f) * scale;
+            const float fade = std::sin(phase * 3.1415926f) * a.sleepy_amt * 0.90f;
+            draw_sleep_z(fb, w, h, zx, zy, zsz, fade);
+        }
     }
 }
 
@@ -602,7 +845,6 @@ extern "C" {
 
 void mochi_init(void)
 {
-    // Personagem único Mochi (novo dome animado nativo)
     s_face_anim = DomeAnim{};
     s_show_anim = DomeAnim{};
 }
@@ -651,7 +893,6 @@ lv_obj_t *mochi_face_create(lv_obj_t *parent, int size_px)
         return nullptr;
     }
 
-    // Bake glossy dome backdrops once into PSRAM
     bake_dome_backdrop(s_face_bg_full, kFullW, kFullH,
                        kFullW * 0.5f, 304.0f, 316.0f, 290.0f);
     bake_dome_backdrop(s_face_bg_compact, kCompactW, kCompactH,
@@ -681,6 +922,7 @@ lv_obj_t *mochi_face_create(lv_obj_t *parent, int size_px)
     s_face_last_us = esp_timer_get_time();
     s_face_speak_start_us = s_face_last_us;
     s_face_anim.state = MOCHI_FACE_CALM;
+    s_face_anim.rng ^= static_cast<uint32_t>(s_face_last_us);
     render_face_now();
 
     s_face_timer = lv_timer_create(on_face_frame, 33, nullptr);
@@ -700,6 +942,11 @@ void mochi_face_set_compact(bool compact)
     lv_obj_set_size(s_face_img, static_cast<int32_t>(w), static_cast<int32_t>(h));
     lv_image_set_src(s_face_img, &s_face_dsc);
     render_face_now();
+}
+
+void mochi_face_next_idle_pose(void)
+{
+    pick_next_idle_mood(s_face_anim, true);
 }
 
 void mochi_face_set_state(mochi_face_state_t st, int audio_level_0_100)
@@ -772,7 +1019,6 @@ void mochi_showcase_open(const lv_font_t *font_title, const lv_font_t *font_smal
         on_close, nullptr);
     lv_obj_align(btn_close, LV_ALIGN_TOP_RIGHT, -16, 16);
 
-    // 5 reaction pills in 2 compact rows above the dome
     lv_obj_t *row1 = lv_obj_create(s_panel);
     lv_obj_remove_style_all(row1);
     lv_obj_set_size(row1, 444, 48);

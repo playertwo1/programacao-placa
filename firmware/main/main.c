@@ -100,6 +100,14 @@ static lv_obj_t *s_err_icon, *s_err_title, *s_err_msg, *s_err_btn1, *s_err_btn1_
 
 static bool s_chat_expanded = false;
 static bool s_chat_dirty = true;
+static bool s_chat_manual_open = false;
+static lv_point_t s_swipe_start;
+static bool s_swipe_valid = false;
+static bool s_swipe_consumed = false;
+static bool s_face_hold_active = false;
+static int64_t s_face_hold_start_us = 0;
+static lv_point_t s_face_hold_pt;
+static lv_indev_t *s_face_hold_indev = NULL;
 static EXT_RAM_BSS_ATTR memory_turn_t s_chat_turns[8];
 
 typedef enum { ALERT_NONE = 0, ALERT_TASK, ALERT_ALARM } alert_kind_t;
@@ -255,6 +263,37 @@ static void poll_hold_inputs(void)
         s_hold_src = HOLD_NONE;
         s_hold_indev = NULL;
     }
+
+    // Segurar 2 segundos no Mochi na tela inicial abre a tela de conversa
+    if (s_face_hold_active) {
+        if (s_last_view != VIEW_IDLE || !any_touch_pressed()) {
+            s_face_hold_active = false;
+            s_face_hold_indev = NULL;
+        } else {
+            if (s_face_hold_indev) {
+                lv_point_t cur;
+                lv_indev_get_point(s_face_hold_indev, &cur);
+                if (abs(cur.x - s_face_hold_pt.x) > 35 || abs(cur.y - s_face_hold_pt.y) > 35) {
+                    s_face_hold_active = false;
+                    s_face_hold_indev = NULL;
+                }
+            }
+            if (s_face_hold_active && (esp_timer_get_time() - s_face_hold_start_us) >= 2000000LL) {
+                s_face_hold_active = false;
+                s_face_hold_indev = NULL;
+                s_swipe_valid = false;
+                s_swipe_consumed = true;
+                s_chat_manual_open = true;
+                s_chat_expanded = false;
+                s_chat_dirty = true;
+                s_dismissed = false;
+                s_preview = UI_PREVIEW_NONE;
+                s_done_at_us = esp_timer_get_time();
+                audio_beep();
+                ESP_LOGI(TAG, "hold 2s no Mochi: abrindo conversa");
+            }
+        }
+    }
 }
 
 static void on_wifi(lv_event_t *e)
@@ -262,10 +301,6 @@ static void on_wifi(lv_event_t *e)
     (void)e;
     wifi_ui_open();
 }
-
-static lv_point_t s_swipe_start;
-static bool s_swipe_valid = false;
-static bool s_swipe_consumed = false;
 
 static void on_idle_touch(lv_event_t *e)
 {
@@ -279,7 +314,15 @@ static void on_idle_touch(lv_event_t *e)
         s_swipe_start = pt;
         s_swipe_valid = true;
         s_swipe_consumed = false;
+        if (lv_event_get_target(e) == s_face) {
+            s_face_hold_active = true;
+            s_face_hold_start_us = esp_timer_get_time();
+            s_face_hold_pt = pt;
+            s_face_hold_indev = indev;
+        }
     } else if (code == LV_EVENT_RELEASED && s_swipe_valid) {
+        s_face_hold_active = false;
+        s_face_hold_indev = NULL;
         s_swipe_valid = false;
         int dx = pt.x - s_swipe_start.x;
         int dy = pt.y - s_swipe_start.y;
@@ -291,6 +334,9 @@ static void on_idle_touch(lv_event_t *e)
             s_swipe_consumed = true;
             settings_ui_open();
         }
+    } else if (code == LV_EVENT_RELEASED) {
+        s_face_hold_active = false;
+        s_face_hold_indev = NULL;
     }
 }
 
@@ -350,6 +396,7 @@ static void on_act_foot(lv_event_t *e)
         return;
     }
     s_chat_expanded = false;
+    s_chat_manual_open = false;
     s_dismissed = true;
     s_preview = UI_PREVIEW_NONE;
     refresh_ui(NULL);
@@ -695,6 +742,7 @@ static view_mode_t resolve_view_mode(audio_state_t ast, ai_state_t st)
         }
         return VIEW_ERR_AI;
     }
+    if (s_chat_manual_open) return VIEW_SPEAKING;
     return VIEW_IDLE;
 }
 
@@ -739,7 +787,7 @@ static void refresh_ui(lv_timer_t *t)
         } else if (s_err_wifi && now_us - s_done_at_us >= AUTO_ERROR_US) {
             s_err_wifi = false;
         } else if (!s_dismissed && ast != AUDIO_RECORDING) {
-            if (!s_chat_expanded && st == AI_DONE && now_us - s_done_at_us >= AUTO_DONE_US) {
+            if (!s_chat_expanded && !s_chat_manual_open && st == AI_DONE && now_us - s_done_at_us >= AUTO_DONE_US) {
                 s_dismissed = true;
             } else if (st == AI_ERROR && now_us - s_done_at_us >= AUTO_ERROR_US) {
                 s_dismissed = true;
@@ -773,7 +821,8 @@ static void refresh_ui(lv_timer_t *t)
     if (is_idle) {
         mochi_face_set_compact(false);
         lv_obj_set_pos(s_face, 0, 180);
-        mochi_face_set_state(MOCHI_FACE_CALM, 0);
+        bool holding_face = (s_face_hold_active && (now_us - s_face_hold_start_us) >= 300000LL);
+        mochi_face_set_state(holding_face ? MOCHI_FACE_LISTENING : MOCHI_FACE_CALM, holding_face ? 40 : 0);
 
         bool want_short = (s_preview == UI_PREVIEW_NONE && s_short_hold_us > 0 && (now_us - s_short_hold_us) < 3500000LL);
         if (mode_changed || t == NULL || want_short != s_short_hint_shown || (now_us - s_last_idle_us) >= 900000LL) {
@@ -853,7 +902,7 @@ static void refresh_ui(lv_timer_t *t)
                 ans = "Você me disse que seu número da sorte é 13. Anotei também o lembrete para amanhã às 09:00 e deixei tudo salvo na memória da placa.";
             } else {
                 ai_texts(s_heard, sizeof(s_heard), s_answer, sizeof(s_answer));
-                ans = s_answer;
+                ans = s_answer[0] ? s_answer : "Olá! Segure o microfone ou o botão lateral para conversar. Toque aqui para ver o histórico.";
             }
             set_active_body(ans, COL_IVORY, mode_changed, st == AI_SPEAKING);
         }
