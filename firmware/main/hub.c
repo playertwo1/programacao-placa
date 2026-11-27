@@ -1,3 +1,27 @@
+/* Política de atividade e apresentação de ritmo adaptadas do VibePulse.
+ * https://github.com/niclasvestlund-YT/vibepulse
+ * MIT License
+ *
+ * Copyright (c) 2026 Niclas Vestlund
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
 // Hub unificado em tarefa unica na PSRAM:
 // - Painel de uso (Claude/Codex 5h e semana, LAN ou Relay, U1/U2)
 // - Painel de agentes ("Sua vez" e aprovacao segura com hold 2s, V8)
@@ -61,6 +85,31 @@ static EXT_RAM_BSS_ATTR char s_relay_key[128];
 static EXT_RAM_BSS_ATTR hub_usage_t s_usage;
 static EXT_RAM_BSS_ATTR agenda_ev_t s_agenda[6];
 static int s_agenda_count = 0;
+
+#define STATUS_VALIDADE_MS 120000
+#define STATUS_JOBS_MAX 8
+
+typedef struct {
+    uint32_t idade_ms;
+    uint8_t provedor;
+    uint8_t estado;
+    char projeto[48];
+    char modelo[24];
+    char esforco[16];
+    char atividade[20];
+} status_job_t;
+
+typedef struct {
+    int64_t recebido_us;
+    double seq;
+    unsigned total;
+    status_job_t jobs[STATUS_JOBS_MAX];
+} status_agentes_t;
+
+static EXT_RAM_BSS_ATTR status_agentes_t s_status_agentes;
+static EXT_RAM_BSS_ATTR status_agentes_t s_status_preview;
+static EXT_RAM_BSS_ATTR bool s_preview_status;
+static EXT_RAM_BSS_ATTR lv_obj_t *s_lista_jobs;
 
 static EXT_RAM_BSS_ATTR struct {
     bool your_turn;
@@ -220,6 +269,93 @@ static void derive_url_from_usage(const char *usage_url, const char *suffix, cha
     } else {
         snprintf(out, len, "%s%s", usage_url, suffix);
     }
+}
+
+static const char *texto_json(const cJSON *obj, const char *chave)
+{
+    const char *texto = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(obj, chave));
+    return texto ? texto : "";
+}
+
+// Aceita apenas rótulos, com limite em fronteira de caractere UTF-8.
+static void copiar_rotulo(char *destino, size_t capacidade, const char *texto)
+{
+    if (strpbrk(texto, "/\\:\r\n\t")) texto = "";
+    size_t n = strlen(texto);
+    if (n >= capacidade) {
+        n = capacidade - 1;
+        while (n && ((unsigned char)texto[n] & 0xc0) == 0x80) n--;
+    }
+    memcpy(destino, texto, n);
+    destino[n] = '\0';
+}
+
+static bool parse_status_agentes(const char *json, status_agentes_t *saida)
+{
+    cJSON *raiz = cJSON_ParseWithOpts(json, NULL, true);
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(raiz, "v");
+    const cJSON *seq = cJSON_GetObjectItemCaseSensitive(raiz, "seq");
+    const cJSON *agentes = cJSON_GetObjectItemCaseSensitive(raiz, "agents");
+    bool valido = cJSON_IsNumber(v) && v->valuedouble == 2 &&
+                  cJSON_IsNumber(seq) && cJSON_IsObject(agentes);
+    if (valido) {
+        static const char *const provedores[] = {"claude", "codex"};
+        *saida = (status_agentes_t){.recebido_us = esp_timer_get_time(), .seq = seq->valuedouble};
+        for (unsigned p = 0; p < 2; p++) {
+            const cJSON *jobs = cJSON_GetObjectItemCaseSensitive(
+                cJSON_GetObjectItemCaseSensitive(agentes, provedores[p]), "jobs");
+            if (!cJSON_IsArray(jobs)) continue;
+            const cJSON *item;
+            unsigned i = 0;
+            cJSON_ArrayForEach(item, jobs) {
+                if (i++ == 4) break;
+                const cJSON *idade = cJSON_GetObjectItemCaseSensitive(item, "updated_ms");
+                if (!cJSON_IsNumber(idade) || idade->valuedouble < 0 ||
+                    idade->valuedouble > STATUS_VALIDADE_MS) continue;
+                const char *estado = texto_json(item, "state");
+                status_job_t *job = &saida->jobs[saida->total];
+                if (!strcmp(estado, "working")) job->estado = 1;
+                else if (!strcmp(estado, "waiting")) job->estado = 2;
+                else if (!strcmp(estado, "error")) job->estado = 3;
+                else continue;
+                job->idade_ms = idade->valuedouble;
+                job->provedor = p;
+                copiar_rotulo(job->projeto, sizeof(job->projeto), texto_json(item, "project"));
+                const char *modelo = texto_json(item, "model");
+                if (str_contains_ci(modelo, "opus")) modelo = "opus";
+                else if (str_contains_ci(modelo, "sonnet")) modelo = "sonnet";
+                else if (str_contains_ci(modelo, "haiku")) modelo = "haiku";
+                copiar_rotulo(job->modelo, sizeof(job->modelo), modelo);
+                copiar_rotulo(job->esforco, sizeof(job->esforco), texto_json(item, "effort"));
+                copiar_rotulo(job->atividade, sizeof(job->atividade), texto_json(item, "activity"));
+                saida->total++;
+            }
+        }
+    }
+    cJSON_Delete(raiz);
+    return valido;
+}
+
+static bool consultar_status_agentes(void)
+{
+    char base[128], url[160];
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    strlcpy(base, s_usage_url[0] ? s_usage_url : s_bridge_url, sizeof(base));
+    xSemaphoreGive(s_lock);
+    if (!base[0]) return false;
+
+    derive_url_from_usage(base, "/api/agent-status", url, sizeof(url));
+    char *resp = NULL;
+    int http = http_request_psram(url, HTTP_METHOD_GET, NULL, NULL, NULL, 0, 900, &resp, HTTP_SMALL_MAX);
+    status_agentes_t status;
+    bool ok = http == 200 && resp && parse_status_agentes(resp, &status);
+    free(resp);
+    if (ok) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_status_agentes = status;
+        xSemaphoreGive(s_lock);
+    }
+    return ok;
 }
 
 static void poll_usage(void)
@@ -425,8 +561,10 @@ static void hub_task(void *arg)
     int64_t last_bridge = 0;
     int64_t last_agenda = -999999999LL;
 
+    int64_t proximo_status_us = 0;
+    int espera_status_s = 1;
     for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        vTaskDelay(pdMS_TO_TICKS(100));
         int dec = s_pending_decision;
         if (dec != 0) {
             s_pending_decision = 0;
@@ -438,6 +576,11 @@ static void hub_task(void *arg)
         if (ast == AI_TRANSCRIBING || ast == AI_THINKING || ast == AI_SPEAKING) continue;
 
         int64_t now = esp_timer_get_time();
+        if (now >= proximo_status_us) {
+            bool ok = consultar_status_agentes();
+            espera_status_s = ok ? 1 : (espera_status_s >= 15 ? 30 : espera_status_s * 2);
+            proximo_status_us = (ok ? now : esp_timer_get_time()) + espera_status_s * 1000000LL;
+        }
         if (now - last_agent >= 5000000LL) {
             last_agent = now;
             poll_agents();
@@ -695,6 +838,130 @@ static void add_back_btn(lv_obj_t *parent, lv_event_cb_t cb)
     lv_obj_center(l);
 }
 
+static unsigned jobs_ativos(status_job_t *jobs)
+{
+    if (!s_lock || !xSemaphoreTake(s_lock, 0)) return 0;
+    const status_agentes_t *status = s_preview_status ? &s_status_preview : &s_status_agentes;
+    int64_t idade = s_preview_status ? 0 : (esp_timer_get_time() - status->recebido_us) / 1000;
+    unsigned total = 0;
+    for (unsigned i = 0; i < status->total; i++) {
+        if (idade + status->jobs[i].idade_ms <= STATUS_VALIDADE_MS) {
+            jobs[total++] = status->jobs[i];
+        }
+    }
+    xSemaphoreGive(s_lock);
+    return total;
+}
+
+static uint32_t cor_job(const status_job_t *job)
+{
+    return job->provedor ? 0xBF9AFF : 0xE99A3D;
+}
+
+static const char *atividade_job(const status_job_t *job)
+{
+    if (job->estado == 2) return "Aguardando";
+    if (job->estado == 3) return "Com erro";
+    if (str_contains_ci(job->atividade, "read")) return "Lendo";
+    if (str_contains_ci(job->atividade, "edit")) return "Editando";
+    if (str_contains_ci(job->atividade, "test")) return "Testando";
+    if (str_contains_ci(job->atividade, "build")) return "Compilando";
+    return "Trabalhando";
+}
+
+void hub_jobs_fechar(void)
+{
+    if (s_lista_jobs) lv_obj_delete(s_lista_jobs);
+    s_lista_jobs = NULL;
+}
+
+static void ao_fechar_jobs(lv_event_t *e) { (void)e; hub_jobs_fechar(); }
+
+static void ao_abrir_jobs(lv_event_t *e)
+{
+    (void)e;
+    status_job_t jobs[STATUS_JOBS_MAX];
+    unsigned total = jobs_ativos(jobs);
+    if (!total || s_lista_jobs) return;
+
+    s_lista_jobs = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(s_lista_jobs);
+    lv_obj_set_size(s_lista_jobs, 480, 480);
+    lv_obj_set_style_bg_color(s_lista_jobs, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s_lista_jobs, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(s_lista_jobs, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_pos(make_lbl(s_lista_jobs, &font_inter_36, 0xF3EEE6, "Agentes ativos"), 24, 10);
+    add_back_btn(s_lista_jobs, ao_fechar_jobs);
+
+    lv_obj_t *lista = lv_obj_create(s_lista_jobs);
+    lv_obj_remove_style_all(lista);
+    lv_obj_set_size(lista, 432, 396);
+    lv_obj_set_pos(lista, 24, 68);
+    lv_obj_set_scroll_dir(lista, LV_DIR_VER);
+    lv_obj_set_flex_flow(lista, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(lista, 12, 0);
+    for (unsigned i = 0; i < total; i++) {
+        lv_obj_t *linha = make_lbl(lista, &font_inter_20, cor_job(&jobs[i]), "");
+        lv_obj_set_width(linha, 420);
+        lv_label_set_long_mode(linha, LV_LABEL_LONG_MODE_DOTS);
+        lv_label_set_text_fmt(linha, "%s · %s\n%s", jobs[i].provedor ? "Codex" : "Claude",
+                              jobs[i].projeto[0] ? jobs[i].projeto : "Projeto", atividade_job(&jobs[i]));
+    }
+}
+
+lv_obj_t *hub_faixa_agentes(lv_obj_t *pai, int x, int y, int largura)
+{
+    lv_obj_t *l = make_lbl(pai, &font_inter_20, 0xE99A3D, "");
+    lv_obj_set_size(l, largura, 34);
+    lv_obj_set_pos(l, x, y);
+    lv_obj_set_style_pad_ver(l, 4, 0);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_add_flag(l, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_event_cb(l, ao_abrir_jobs, LV_EVENT_CLICKED, NULL);
+    return l;
+}
+
+bool hub_atualizar_faixa(lv_obj_t *faixa)
+{
+    if (!faixa) return false;
+    status_job_t jobs[STATUS_JOBS_MAX];
+    unsigned total = jobs_ativos(jobs);
+    if (!total) {
+        lv_obj_add_flag(faixa, LV_OBJ_FLAG_HIDDEN);
+        return false;
+    }
+    char texto[80];
+    if (total == 1) {
+        snprintf(texto, sizeof(texto), "Agora%s%s%s%s",
+                 jobs[0].modelo[0] ? " · " : "", jobs[0].modelo,
+                 jobs[0].esforco[0] ? " · " : "", jobs[0].esforco);
+    } else {
+        snprintf(texto, sizeof(texto), "%u agentes ativos", total);
+    }
+    if (strcmp(lv_label_get_text(faixa), texto)) lv_label_set_text(faixa, texto);
+    lv_color_t cor = lv_color_hex(total == 1 ? cor_job(&jobs[0]) : 0xE99A3D);
+    if (!lv_color_eq(lv_obj_get_style_text_color(faixa, 0), cor)) {
+        lv_obj_set_style_text_color(faixa, cor, 0);
+    }
+    lv_obj_remove_flag(faixa, LV_OBJ_FLAG_HIDDEN);
+    return true;
+}
+
+void hub_preview_agentes(unsigned quantidade)
+{
+    static const char exemplo[] =
+        "{\"v\":2,\"seq\":1,\"agents\":{\"claude\":{\"active_count\":1,\"jobs\":["
+        "{\"task_id\":\"1\",\"state\":\"working\",\"project\":\"Mochi\",\"activity\":\"editing\","
+        "\"model\":\"claude-opus-4-8\",\"effort\":\"alto\",\"updated_ms\":120}]},"
+        "\"codex\":{\"active_count\":1,\"jobs\":[{\"task_id\":\"2\",\"state\":\"waiting\","
+        "\"project\":\"Lumen\",\"activity\":\"testing\",\"model\":\"gpt-5.5\",\"effort\":\"médio\","
+        "\"updated_ms\":240}]}}}";
+    s_preview_status = quantidade && parse_status_agentes(exemplo, &s_status_preview);
+    if (s_preview_status && quantidade == 1) s_status_preview.total = 1;
+}
+
+static EXT_RAM_BSS_ATTR lv_obj_t *s_faixa_uso;
+
 static void fmt_reset(int mins, char *out, size_t len)
 {
     if (mins < 0) strlcpy(out, "zera em —", len);
@@ -791,6 +1058,8 @@ void hub_usage_ui_open(void)
     lv_obj_t *sub = make_lbl(s_usage_panel, &font_inter_20, u.online ? 0xE99A3D : 0xAAA6A0, st_txt);
     lv_obj_set_pos(sub, 24, 52);
     add_back_btn(s_usage_panel, on_usage_back);
+    s_faixa_uso = hub_faixa_agentes(s_usage_panel, 126, 14, 215);
+    hub_atualizar_faixa(s_faixa_uso);
 
     add_provider_card(s_usage_panel, "Claude", u.claude_stale,
                       u.claude_5h_pct, u.claude_5h_min, u.claude_wk_pct, u.claude_wk_min, 84);
@@ -813,6 +1082,7 @@ void hub_usage_ui_close(void)
 {
     if (s_usage_panel) lv_obj_delete(s_usage_panel);
     s_usage_panel = NULL;
+    s_faixa_uso = NULL;
 }
 
 bool hub_usage_ui_is_open(void) { return s_usage_panel != NULL; }
@@ -1102,6 +1372,7 @@ bool hub_pair_ui_is_open(void) { return s_pair_panel != NULL; }
 
 void hub_tick_lvgl(void)
 {
+    hub_atualizar_faixa(s_faixa_uso);
     if (s_open_agent_req) {
         s_open_agent_req = false;
         hub_agent_ui_open();

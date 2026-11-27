@@ -271,6 +271,8 @@ static void close_all_overlays(void)
     tasks_ui_close();
     alarms_ui_close();
     sdcard_ui_close();
+    hub_jobs_fechar();
+    hub_preview_agentes(0);
     hub_usage_ui_close();
     hub_agent_ui_close();
     hub_pair_ui_close();
@@ -807,6 +809,17 @@ static void handle_line(const char *line)
             alarms_ui_open();
             bsp_display_unlock();
             usj_printf("OK ui alarms\n");
+            return;
+        }
+        if (!strcmp(m, "agents_preview") || !strcmp(m, "agents_multi_preview") ||
+            !strcmp(m, "agents_chat_preview") || !strcmp(m, "agents_usage_preview")) {
+            bsp_display_lock(-1);
+            close_all_overlays();
+            hub_preview_agentes(!strcmp(m, "agents_multi_preview") ? 2 : 1);
+            ui_set_preview(!strcmp(m, "agents_chat_preview") ? UI_PREVIEW_SPEAKING : UI_PREVIEW_IDLE);
+            if (!strcmp(m, "agents_usage_preview")) hub_usage_ui_open();
+            bsp_display_unlock();
+            usj_printf("OK ui %s\n", m);
             return;
         }
         if (strcmp(m, "sd_info") == 0 || strcmp(m, "usage") == 0 ||

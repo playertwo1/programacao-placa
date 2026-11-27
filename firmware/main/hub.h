@@ -2,6 +2,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "lvgl.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -60,6 +61,11 @@ bool hub_alert_active(void);
 // Para uso de V8.5 / testes: valida deteccao de comando perigoso e regra de segurar >= 2000 ms.
 bool hub_command_is_dangerous(const char *tool, const char *cmd);
 bool hub_approval_gate_allows(bool dangerous, int held_ms);
+
+lv_obj_t *hub_faixa_agentes(lv_obj_t *pai, int x, int y, int largura);
+bool hub_atualizar_faixa(lv_obj_t *faixa);
+void hub_preview_agentes(unsigned quantidade);
+void hub_jobs_fechar(void);
 
 void hub_usage_ui_open(void);
 void hub_usage_ui_close(void);

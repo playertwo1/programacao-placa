@@ -351,7 +351,7 @@ def build_parser() -> argparse.ArgumentParser:
     ui_p = subparsers.add_parser("ui", help="Send !ui <mode> to force or reset UI mode")
     ui_p.add_argument(
         "mode",
-        choices=("idle", "listening", "thinking", "speaking", "tasks", "task_added", "reminder", "alarms", "sd_info", "usage", "agent_turn", "agent_approve", "pair", "notif", "music", "home", "web", "settings", "err_wifi", "err_ai", "err_limit", "auto"),
+        choices=("idle", "listening", "thinking", "speaking", "tasks", "task_added", "reminder", "alarms", "sd_info", "usage", "agents_preview", "agents_multi_preview", "agents_chat_preview", "agents_usage_preview", "agent_turn", "agent_approve", "pair", "notif", "music", "home", "web", "settings", "err_wifi", "err_ai", "err_limit", "auto"),
         help="Target UI mode",
     )
 

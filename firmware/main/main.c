@@ -92,6 +92,7 @@ static int64_t s_short_hold_us = 0;
 static bool s_short_hint_shown = false;
 
 static lv_obj_t *s_face;
+static EXT_RAM_BSS_ATTR lv_obj_t *s_faixa_descanso, *s_faixa_conversa, *s_wifi_btn;
 static lv_obj_t *s_idle_view, *s_active_view, *s_task_view, *s_rem_view, *s_err_view;
 static lv_obj_t *s_wifi, *s_batt, *s_clock, *s_date, *s_weather_lbl;
 static lv_obj_t *s_act_badge, *s_act_show_mochi_btn, *s_meter, *s_act_scroll, *s_act_body, *s_chat_scroll;
@@ -241,6 +242,7 @@ static void poll_hold_inputs(void)
                     if (alarms_ui_is_open()) alarms_ui_close();
                     if (mochi_showcase_is_open()) mochi_showcase_close();
                     if (sdcard_ui_is_open()) sdcard_ui_close();
+                    hub_jobs_fechar();
                     if (hub_usage_ui_is_open()) hub_usage_ui_close();
                     if (hub_agent_ui_is_open()) hub_agent_ui_close();
                     if (hub_pair_ui_is_open()) hub_pair_ui_close();
@@ -760,6 +762,11 @@ static void refresh_ui(lv_timer_t *t)
         poll_hold_inputs();
         poll_alerts_1s(now_us);
         hub_tick_lvgl();
+        int largura_wifi = hub_atualizar_faixa(s_faixa_descanso) ? 130 : 250;
+        if (lv_obj_get_width(s_wifi_btn) != largura_wifi) {
+            lv_obj_set_width(s_wifi_btn, largura_wifi);
+            lv_obj_set_width(s_wifi, largura_wifi - 4);
+        }
         notif_ui_tick_lvgl();
     }
     tasks_ui_refresh_if_dirty();
@@ -839,6 +846,8 @@ static void refresh_ui(lv_timer_t *t)
 
     if (is_act) {
         bool allow_expand = (mode == VIEW_SPEAKING || mode == VIEW_THINKING);
+        if (allow_expand) hub_atualizar_faixa(s_faixa_conversa);
+        else lv_obj_set_hidden(s_faixa_conversa, true);
         if (!allow_expand) s_chat_expanded = false;
 
         set_visible(s_act_show_mochi_btn, s_chat_expanded);
@@ -999,6 +1008,7 @@ static void build_idle_view(lv_obj_t *scr)
     lv_obj_set_pos(top, 22, 12);
 
     lv_obj_t *wifi_btn = lv_button_create(top);
+    s_wifi_btn = wifi_btn;
     lv_obj_remove_style_all(wifi_btn);
     lv_obj_set_size(wifi_btn, 250, 42);
     lv_obj_align(wifi_btn, LV_ALIGN_LEFT_MID, 0, 0);
@@ -1009,6 +1019,8 @@ static void build_idle_view(lv_obj_t *scr)
     lv_obj_set_width(s_wifi, 246);
     lv_label_set_long_mode(s_wifi, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_align(s_wifi, LV_ALIGN_LEFT_MID, 0, 0);
+
+    s_faixa_descanso = hub_faixa_agentes(top, 134, 5, 209);
 
     s_batt = make_label(top, &font_inter_20, COL_MUTED);
     lv_obj_align(s_batt, LV_ALIGN_RIGHT_MID, 0, 0);
@@ -1041,6 +1053,7 @@ static void build_active_view(lv_obj_t *scr)
 {
     s_active_view = make_view(scr);
 
+    s_faixa_conversa = hub_faixa_agentes(s_active_view, 110, 12, 180);
     s_act_badge = make_label(s_active_view, &font_inter_24, COL_AMBER);
     lv_obj_set_pos(s_act_badge, 26, 16);
 
