@@ -849,6 +849,10 @@ bool hub_usage_snapshot(hub_usage_t *out)
         out->claude_5h_pct = out->claude_5h_min = out->claude_wk_pct = out->claude_wk_min = -1;
         out->codex_5h_pct = out->codex_5h_min = out->codex_wk_pct = out->codex_wk_min = -1;
         out->ag_5h_pct = out->ag_5h_min = out->ag_wk_pct = out->ag_wk_min = -1;
+        out->claude_modelo_sem_pct = out->claude_modelo_sem_min = -1;
+        out->claude_modelo_sem_rotulo[0] = '\0';
+        out->claude_ritmo = (hub_ritmo_t){0};
+        out->codex_ritmo = (hub_ritmo_t){0};
     }
     return out->has_data;
 }
@@ -899,7 +903,7 @@ static void add_back_btn(lv_obj_t *parent, lv_event_cb_t cb)
 
 static unsigned jobs_ativos(status_job_t *jobs)
 {
-    if (!s_lock || !xSemaphoreTake(s_lock, 0)) return 0;
+    if (!s_lock || !xSemaphoreTake(s_lock, pdMS_TO_TICKS(5))) return 0;
     const status_agentes_t *status = s_preview_status ? &s_status_preview : &s_status_agentes;
     int64_t idade = s_preview_status ? 0 : (esp_timer_get_time() - status->recebido_us) / 1000;
     unsigned total = 0;
@@ -990,10 +994,12 @@ bool hub_atualizar_faixa(lv_obj_t *faixa)
         return false;
     }
     char texto[80];
-    if (total == 1) {
+    if (total == 1 && jobs[0].estado == 1) {
         snprintf(texto, sizeof(texto), "Agora%s%s%s%s",
                  jobs[0].modelo[0] ? " · " : "", jobs[0].modelo,
                  jobs[0].esforco[0] ? " · " : "", jobs[0].esforco);
+    } else if (total == 1) {
+        strlcpy(texto, "1 agente ativo", sizeof(texto));
     } else {
         snprintf(texto, sizeof(texto), "%u agentes ativos", total);
     }
@@ -1543,13 +1549,40 @@ void hub_pair_ui_close(void)
 
 bool hub_pair_ui_is_open(void) { return s_pair_panel != NULL; }
 
+static bool ritmo_igual(const hub_ritmo_t *a, const hub_ritmo_t *b)
+{
+    return a->estado == b->estado &&
+           a->pct_no_reset == b->pct_no_reset &&
+           a->fator == b->fator &&
+           a->acaba_em == b->acaba_em &&
+           a->deslocamento_min == b->deslocamento_min;
+}
+
+static bool uso_igual(const hub_usage_t *a, const hub_usage_t *b)
+{
+    return a->claude_5h_pct == b->claude_5h_pct && a->claude_5h_min == b->claude_5h_min &&
+           a->claude_wk_pct == b->claude_wk_pct && a->claude_wk_min == b->claude_wk_min &&
+           a->codex_5h_pct == b->codex_5h_pct && a->codex_5h_min == b->codex_5h_min &&
+           a->codex_wk_pct == b->codex_wk_pct && a->codex_wk_min == b->codex_wk_min &&
+           a->ag_5h_pct == b->ag_5h_pct && a->ag_5h_min == b->ag_5h_min &&
+           a->ag_wk_pct == b->ag_wk_pct && a->ag_wk_min == b->ag_wk_min &&
+           a->claude_modelo_sem_pct == b->claude_modelo_sem_pct &&
+           a->claude_modelo_sem_min == b->claude_modelo_sem_min &&
+           !strcmp(a->claude_modelo_sem_rotulo, b->claude_modelo_sem_rotulo) &&
+           ritmo_igual(&a->claude_ritmo, &b->claude_ritmo) &&
+           ritmo_igual(&a->codex_ritmo, &b->codex_ritmo) &&
+           a->claude_stale == b->claude_stale && a->codex_stale == b->codex_stale &&
+           a->ag_stale == b->ag_stale && a->has_data == b->has_data &&
+           a->online == b->online && a->via_relay == b->via_relay;
+}
+
 void hub_tick_lvgl(void)
 {
     if (s_usage_panel && !s_preview_ritmo && !lv_obj_is_scrolling(s_cartoes_uso) &&
         lv_obj_get_child(lv_layer_top(), -1) == s_usage_panel) {
         hub_usage_t uso = {0};
         hub_usage_snapshot(&uso);
-        if (memcmp(&uso, &s_uso_exibido, sizeof(uso))) renderizar_uso(uso);
+        if (!uso_igual(&uso, &s_uso_exibido)) renderizar_uso(uso);
     }
     hub_atualizar_faixa(s_faixa_uso);
     if (s_open_agent_req) {

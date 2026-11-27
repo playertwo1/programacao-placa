@@ -762,12 +762,12 @@ static void refresh_ui(lv_timer_t *t)
         poll_hold_inputs();
         poll_alerts_1s(now_us);
         hub_tick_lvgl();
-        int largura_wifi = hub_atualizar_faixa(s_faixa_descanso) ? 130 : 250;
-        if (lv_obj_get_width(s_wifi_btn) != largura_wifi) {
-            lv_obj_set_width(s_wifi_btn, largura_wifi);
-            lv_obj_set_width(s_wifi, largura_wifi - 4);
-        }
         notif_ui_tick_lvgl();
+    }
+    int largura_wifi = hub_atualizar_faixa(s_faixa_descanso) ? 130 : 250;
+    if (lv_obj_get_width(s_wifi_btn) != largura_wifi) {
+        lv_obj_set_width(s_wifi_btn, largura_wifi);
+        lv_obj_set_width(s_wifi, largura_wifi - 4);
     }
     tasks_ui_refresh_if_dirty();
 
@@ -846,8 +846,15 @@ static void refresh_ui(lv_timer_t *t)
 
     if (is_act) {
         bool allow_expand = (mode == VIEW_SPEAKING || mode == VIEW_THINKING);
-        if (allow_expand) hub_atualizar_faixa(s_faixa_conversa);
-        else lv_obj_set_hidden(s_faixa_conversa, true);
+        if (allow_expand) {
+            int fx = (mode == VIEW_THINKING) ? 148 : 110;
+            int fw = (mode == VIEW_THINKING) ? 144 : 180;
+            if (lv_obj_get_x(s_faixa_conversa) != fx) lv_obj_set_x(s_faixa_conversa, fx);
+            if (lv_obj_get_width(s_faixa_conversa) != fw) lv_obj_set_width(s_faixa_conversa, fw);
+            hub_atualizar_faixa(s_faixa_conversa);
+        } else {
+            lv_obj_set_hidden(s_faixa_conversa, true);
+        }
         if (!allow_expand) s_chat_expanded = false;
 
         set_visible(s_act_show_mochi_btn, s_chat_expanded);
