@@ -822,6 +822,14 @@ static void handle_line(const char *line)
             usj_printf("OK ui %s\n", m);
             return;
         }
+        if (!strcmp(m, "usage_forecast_preview")) {
+            bsp_display_lock(-1);
+            close_all_overlays();
+            bool ok = hub_usage_ui_preview_ritmo();
+            bsp_display_unlock();
+            usj_printf(ok ? "OK ui usage_forecast_preview\n" : "ERR ui usage_forecast_preview\n");
+            return;
+        }
         if (strcmp(m, "sd_info") == 0 || strcmp(m, "usage") == 0 ||
             strcmp(m, "agent_turn") == 0 || strcmp(m, "agent_approve") == 0 ||
             strcmp(m, "pair") == 0 || strcmp(m, "notif") == 0 ||

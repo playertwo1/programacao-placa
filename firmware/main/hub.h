@@ -14,6 +14,21 @@ typedef enum {
     HUB_BRIDGE_RELAY = 2,
 } hub_bridge_mode_t;
 
+typedef enum {
+    HUB_RITMO_INDISPONIVEL,
+    HUB_RITMO_APRENDENDO,
+    HUB_RITMO_ATE_RESET,
+    HUB_RITMO_ACABA,
+} hub_ritmo_estado_t;
+
+typedef struct {
+    hub_ritmo_estado_t estado;
+    double pct_no_reset;
+    double fator;
+    int64_t acaba_em;
+    int deslocamento_min;
+} hub_ritmo_t;
+
 typedef struct {
     int claude_5h_pct;
     int claude_5h_min;
@@ -27,6 +42,11 @@ typedef struct {
     int ag_5h_min;
     int ag_wk_pct;
     int ag_wk_min;
+    int claude_modelo_sem_pct;
+    int claude_modelo_sem_min;
+    char claude_modelo_sem_rotulo[24];
+    hub_ritmo_t claude_ritmo;
+    hub_ritmo_t codex_ritmo;
     bool claude_stale;
     bool codex_stale;
     bool ag_stale;
@@ -68,6 +88,7 @@ void hub_preview_agentes(unsigned quantidade);
 void hub_jobs_fechar(void);
 
 void hub_usage_ui_open(void);
+bool hub_usage_ui_preview_ritmo(void);
 void hub_usage_ui_close(void);
 bool hub_usage_ui_is_open(void);
 

@@ -193,6 +193,11 @@ static void reset_usage_locked(void)
     s_usage.codex_5h_min = -1;
     s_usage.codex_wk_pct = -1;
     s_usage.codex_wk_min = -1;
+    s_usage.claude_modelo_sem_pct = -1;
+    s_usage.claude_modelo_sem_min = -1;
+    s_usage.claude_modelo_sem_rotulo[0] = '\0';
+    s_usage.claude_ritmo = (hub_ritmo_t){0};
+    s_usage.codex_ritmo = (hub_ritmo_t){0};
     s_usage.claude_stale = true;
     s_usage.codex_stale = true;
     s_usage.has_data = false;
@@ -226,34 +231,88 @@ static int json_opt_int(cJSON *obj, const char *key)
     return cJSON_IsNumber(it) ? it->valueint : -1;
 }
 
-static bool parse_usage_json(const char *json_str, bool via_relay)
+static const char *texto_json(const cJSON *obj, const char *chave);
+static void copiar_rotulo(char *destino, size_t capacidade, const char *texto);
+
+static double numero_ritmo(const cJSON *obj, const char *provedor, const char *campo)
+{
+    char chave[40];
+    snprintf(chave, sizeof(chave), "%sForecast%s", provedor, campo);
+    const cJSON *valor = cJSON_GetObjectItemCaseSensitive(obj, chave);
+    return cJSON_IsNumber(valor) ? valor->valuedouble : NAN;
+}
+
+static hub_ritmo_t ler_ritmo(const cJSON *obj, const char *provedor)
+{
+    char chave[32];
+    snprintf(chave, sizeof(chave), "%sForecastState", provedor);
+    const char *estado = texto_json(obj, chave);
+    if (!strcmp(estado, "collecting")) {
+        return (hub_ritmo_t){.estado = HUB_RITMO_APRENDENDO};
+    }
+    if (!strcmp(estado, "at_reset")) {
+        double pct = numero_ritmo(obj, provedor, "PctAtReset");
+        double fator = numero_ritmo(obj, provedor, "PaceFactor");
+        if (pct >= 0 && pct <= 100 && fator > 0 && fator <= 1000) {
+            return (hub_ritmo_t){.estado = HUB_RITMO_ATE_RESET, .pct_no_reset = pct, .fator = fator};
+        }
+    }
+    if (!strcmp(estado, "exhausts")) {
+        double at = numero_ritmo(obj, provedor, "At");
+        double min = numero_ritmo(obj, provedor, "OffsetMin");
+        if (min >= INT32_MIN && min <= 0 && trunc(min) == min &&
+            (min == 0 || (at > 0 && at < 253402300800.0 && trunc(at) == at))) {
+            return (hub_ritmo_t){
+                .estado = HUB_RITMO_ACABA, .acaba_em = min < 0 ? (int64_t)at : 0,
+                .deslocamento_min = (int)min,
+            };
+        }
+    }
+    return (hub_ritmo_t){0};
+}
+
+static bool ler_uso(const char *json_str, bool via_relay, hub_usage_t *uso)
 {
     cJSON *j = cJSON_Parse(json_str);
     if (!j || !cJSON_IsObject(j)) {
         cJSON_Delete(j);
         return false;
     }
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_usage.claude_5h_pct = json_opt_int(j, "claudeSessionPct");
-    s_usage.claude_5h_min = json_opt_int(j, "claudeSessionResetMin");
-    s_usage.claude_wk_pct = json_opt_int(j, "claudeWeekPct");
-    s_usage.claude_wk_min = json_opt_int(j, "claudeWeekResetMin");
-    s_usage.codex_5h_pct = json_opt_int(j, "codexSessionPct");
-    s_usage.codex_5h_min = json_opt_int(j, "codexSessionResetMin");
-    s_usage.codex_wk_pct = json_opt_int(j, "codexWeekPct");
-    s_usage.codex_wk_min = json_opt_int(j, "codexWeekResetMin");
-    s_usage.ag_5h_pct = json_opt_int(j, "antigravitySessionPct");
-    s_usage.ag_5h_min = json_opt_int(j, "antigravitySessionResetMin");
-    s_usage.ag_wk_pct = json_opt_int(j, "antigravityWeekPct");
-    s_usage.ag_wk_min = json_opt_int(j, "antigravityWeekResetMin");
-    s_usage.claude_stale = cJSON_IsTrue(cJSON_GetObjectItem(j, "claudeStale"));
-    s_usage.codex_stale = cJSON_IsTrue(cJSON_GetObjectItem(j, "codexStale"));
-    s_usage.ag_stale = (s_usage.ag_5h_pct < 0) || cJSON_IsTrue(cJSON_GetObjectItem(j, "antigravityStale"));
-    s_usage.has_data = true;
-    s_usage.online = true;
-    s_usage.via_relay = via_relay;
-    xSemaphoreGive(s_lock);
+    uso->claude_5h_pct = json_opt_int(j, "claudeSessionPct");
+    uso->claude_5h_min = json_opt_int(j, "claudeSessionResetMin");
+    uso->claude_wk_pct = json_opt_int(j, "claudeWeekPct");
+    uso->claude_wk_min = json_opt_int(j, "claudeWeekResetMin");
+    uso->codex_5h_pct = json_opt_int(j, "codexSessionPct");
+    uso->codex_5h_min = json_opt_int(j, "codexSessionResetMin");
+    uso->codex_wk_pct = json_opt_int(j, "codexWeekPct");
+    uso->codex_wk_min = json_opt_int(j, "codexWeekResetMin");
+    uso->ag_5h_pct = json_opt_int(j, "antigravitySessionPct");
+    uso->ag_5h_min = json_opt_int(j, "antigravitySessionResetMin");
+    uso->ag_wk_pct = json_opt_int(j, "antigravityWeekPct");
+    uso->ag_wk_min = json_opt_int(j, "antigravityWeekResetMin");
+    uso->claude_stale = cJSON_IsTrue(cJSON_GetObjectItem(j, "claudeStale"));
+    uso->codex_stale = cJSON_IsTrue(cJSON_GetObjectItem(j, "codexStale"));
+    uso->ag_stale = (uso->ag_5h_pct < 0) || cJSON_IsTrue(cJSON_GetObjectItem(j, "antigravityStale"));
+    uso->has_data = true;
+    uso->online = true;
+    uso->via_relay = via_relay;
+    uso->claude_ritmo = ler_ritmo(j, "claude");
+    uso->codex_ritmo = ler_ritmo(j, "codex");
+    uso->claude_modelo_sem_pct = json_opt_int(j, "claudeModelWeekPct");
+    uso->claude_modelo_sem_min = json_opt_int(j, "claudeModelWeekResetMin");
+    copiar_rotulo(uso->claude_modelo_sem_rotulo, sizeof(uso->claude_modelo_sem_rotulo),
+                  texto_json(j, "claudeModelWeekLabel"));
     cJSON_Delete(j);
+    return true;
+}
+
+static bool parse_usage_json(const char *json_str, bool via_relay)
+{
+    hub_usage_t uso = {0};
+    if (!ler_uso(json_str, via_relay, &uso)) return false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_usage = uso;
+    xSemaphoreGive(s_lock);
     return true;
 }
 
@@ -961,13 +1020,16 @@ void hub_preview_agentes(unsigned quantidade)
 }
 
 static EXT_RAM_BSS_ATTR lv_obj_t *s_faixa_uso;
+static EXT_RAM_BSS_ATTR lv_obj_t *s_cartoes_uso;
+static EXT_RAM_BSS_ATTR hub_usage_t s_uso_exibido;
+static EXT_RAM_BSS_ATTR bool s_preview_ritmo;
 
-static void fmt_reset(int mins, char *out, size_t len)
+static void fmt_reset(int mins, const char *verbo, char *out, size_t len)
 {
     if (mins < 0) strlcpy(out, "zera em —", len);
-    else if (mins >= 1440) snprintf(out, len, "zera em %dd %dh", mins / 1440, (mins % 1440) / 60);
-    else if (mins >= 60) snprintf(out, len, "zera em %dh %02dmin", mins / 60, mins % 60);
-    else snprintf(out, len, "zera em %dmin", mins);
+    else if (mins >= 1440) snprintf(out, len, "%s em %dd %dh", verbo, mins / 1440, (mins % 1440) / 60);
+    else if (mins >= 60) snprintf(out, len, "%s em %dh %02dmin", verbo, mins / 60, mins % 60);
+    else snprintf(out, len, "%s em %dmin", verbo, mins);
 }
 
 static void add_segmented_bar(lv_obj_t *card, int pct, int y)
@@ -989,18 +1051,21 @@ static void add_segmented_bar(lv_obj_t *card, int pct, int y)
     }
 }
 
-static void add_quota_row(lv_obj_t *card, const char *lbl, int pct, int reset_min, int y)
+static void add_quota_row(lv_obj_t *card, const char *lbl, int pct, int reset_min, int y,
+                          int x_contagem, bool acaba_antes)
 {
     char pstr[16], rstr[32];
     if (pct >= 0) snprintf(pstr, sizeof(pstr), "%d%%", pct > 100 ? 100 : pct);
     else strlcpy(pstr, "—", sizeof(pstr));
-    fmt_reset(reset_min, rstr, sizeof(rstr));
+    fmt_reset(reset_min, acaba_antes ? "acaba" : "zera", rstr, sizeof(rstr));
 
     lv_obj_t *l = make_lbl(card, &font_inter_20, 0xF3EEE6, lbl);
+    lv_obj_set_width(l, x_contagem - 20);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_pos(l, 16, y);
 
     lv_obj_t *r = make_lbl(card, &font_inter_20, 0xAAA6A0, rstr);
-    lv_obj_set_pos(r, 88, y);
+    lv_obj_set_pos(r, x_contagem, y);
 
     lv_obj_t *pv = make_lbl(card, &font_inter_20, pct >= 0 ? 0xE99A3D : 0xAAA6A0, pstr);
     lv_obj_align(pv, LV_ALIGN_TOP_RIGHT, -16, y);
@@ -1011,12 +1076,53 @@ static void add_quota_row(lv_obj_t *card, const char *lbl, int pct, int reset_mi
 static void on_usage_back(lv_event_t *e) { (void)e; hub_usage_ui_close(); }
 static void on_open_pair(lv_event_t *e) { (void)e; hub_usage_ui_close(); hub_pair_ui_open(); }
 
-static void add_provider_card(lv_obj_t *parent, const char *name, bool stale,
-                              int p5h, int m5h, int pwk, int mwk, int y)
+static void texto_ritmo(const hub_ritmo_t *ritmo, char *texto, size_t capacidade)
+{
+    if (!ritmo) return;
+    if (ritmo->estado == HUB_RITMO_APRENDENDO) {
+        strlcpy(texto, "aprendendo o ritmo", capacidade);
+    } else if (ritmo->estado == HUB_RITMO_ATE_RESET) {
+        int decimos = (int)(ritmo->fator * 10 + 0.5);
+        if (decimos >= 11) {
+            snprintf(texto, capacidade, "dá para acelerar %d,%d×", decimos / 10, decimos % 10);
+        } else if (decimos == 10) {
+            strlcpy(texto, "no ritmo", capacidade);
+        }
+    } else if (ritmo->estado == HUB_RITMO_ACABA) {
+        int64_t antecipacao = -(int64_t)ritmo->deslocamento_min;
+        if (!antecipacao) {
+            strlcpy(texto, "acaba no reset", capacidade);
+            return;
+        }
+        static const char *const dias[] = {"dom", "seg", "ter", "qua", "qui", "sex", "sáb"};
+        time_t instante = ritmo->acaba_em;
+        struct tm local;
+        if (!localtime_r(&instante, &local)) return;
+        char antes[28];
+        if (antecipacao >= 1440) {
+            snprintf(antes, sizeof(antes), "%dd %dh", (int)(antecipacao / 1440), (int)(antecipacao / 60 % 24));
+        } else if (antecipacao >= 60) {
+            snprintf(antes, sizeof(antes), "%dh %02dmin", (int)(antecipacao / 60), (int)(antecipacao % 60));
+        } else {
+            snprintf(antes, sizeof(antes), "%dmin", (int)antecipacao);
+        }
+        snprintf(texto, capacidade, "acaba %s %02d:%02d · %s antes",
+                 dias[local.tm_wday], local.tm_hour, local.tm_min, antes);
+    }
+}
+
+static int add_provider_card(lv_obj_t *parent, const char *name, bool stale,
+                             int p5h, int m5h, int pwk, int mwk, int y,
+                             const hub_ritmo_t *ritmo, const hub_usage_t *modelo)
 {
     lv_obj_t *card = lv_obj_create(parent);
     lv_obj_remove_style_all(card);
-    lv_obj_set_size(card, 432, 114);
+    char previsao[80] = "";
+    if (!stale && pwk >= 0) texto_ritmo(ritmo, previsao, sizeof(previsao));
+    bool tem_modelo = modelo && modelo->claude_modelo_sem_pct >= 0;
+    int altura = 114 + (tem_modelo ? 38 : 0) + (previsao[0] ? 30 : 0);
+    lv_obj_set_size(card, 432, altura);
+    lv_obj_set_scrollable(card, false);
     lv_obj_set_pos(card, 24, y);
     lv_obj_set_style_radius(card, 14, 0);
     lv_obj_set_style_bg_color(card, lv_color_hex(0x161412), 0);
@@ -1030,23 +1136,37 @@ static void add_provider_card(lv_obj_t *parent, const char *name, bool stale,
     lv_obj_t *sh = make_lbl(card, &font_inter_20, 0x85817B, badge);
     lv_obj_align(sh, LV_ALIGN_TOP_RIGHT, -16, 8);
 
-    add_quota_row(card, "5 h", p5h, m5h, 35);
-    add_quota_row(card, "Sem.", pwk, mwk, 73);
+    int ate_acabar = mwk;
+    if (ritmo && previsao[0] && ritmo->estado == HUB_RITMO_ACABA) {
+        int64_t minutos = (int64_t)mwk + ritmo->deslocamento_min;
+        if (minutos > 0) ate_acabar = (int)minutos;
+    }
+    add_quota_row(card, "5 h", p5h, m5h, 35, 88, false);
+    add_quota_row(card, "Sem.", pwk, ate_acabar, 73, 88, ate_acabar < mwk);
+    if (tem_modelo) {
+        char rotulo[36];
+        const char *nome = modelo->claude_modelo_sem_rotulo;
+        if (str_contains_ci(nome, "opus")) nome = "OPUS";
+        else if (str_contains_ci(nome, "sonnet")) nome = "SONNET";
+        else if (!nome[0]) nome = "MODELO";
+        const char *sufixo = strstr(nome, " · ");
+        int tamanho = sufixo ? (int)(sufixo - nome) : (int)strlen(nome);
+        snprintf(rotulo, sizeof(rotulo), "%.*s · SEM.", tamanho, nome);
+        add_quota_row(card, rotulo, modelo->claude_modelo_sem_pct,
+                      modelo->claude_modelo_sem_min, 111, 179, false);
+    }
+    if (previsao[0]) {
+        lv_obj_t *frase = make_lbl(card, &font_inter_20, 0xE99A3D, previsao);
+        lv_obj_set_pos(frase, 16, altura - 32);
+    }
+    return altura + 8;
 }
 
-void hub_usage_ui_open(void)
+static void renderizar_uso(hub_usage_t u)
 {
-    if (s_usage_panel) hub_usage_ui_close();
-    hub_usage_t u;
-    hub_usage_snapshot(&u);
-
-    s_usage_panel = lv_obj_create(lv_layer_top());
-    lv_obj_remove_style_all(s_usage_panel);
-    lv_obj_set_size(s_usage_panel, 480, 480);
-    lv_obj_set_style_bg_color(s_usage_panel, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(s_usage_panel, LV_OPA_COVER, 0);
-    lv_obj_add_flag(s_usage_panel, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_remove_flag(s_usage_panel, LV_OBJ_FLAG_SCROLLABLE);
+    int rolagem = s_cartoes_uso ? lv_obj_get_scroll_y(s_cartoes_uso) : 0;
+    lv_obj_clean(s_usage_panel);
+    s_uso_exibido = u;
 
     lv_obj_t *t = make_lbl(s_usage_panel, &font_inter_36, 0xF3EEE6, "Uso");
     lv_obj_set_pos(t, 24, 8);
@@ -1061,12 +1181,22 @@ void hub_usage_ui_open(void)
     s_faixa_uso = hub_faixa_agentes(s_usage_panel, 126, 14, 215);
     hub_atualizar_faixa(s_faixa_uso);
 
-    add_provider_card(s_usage_panel, "Claude", u.claude_stale,
-                      u.claude_5h_pct, u.claude_5h_min, u.claude_wk_pct, u.claude_wk_min, 84);
-    add_provider_card(s_usage_panel, "Codex", u.codex_stale,
-                      u.codex_5h_pct, u.codex_5h_min, u.codex_wk_pct, u.codex_wk_min, 206);
-    add_provider_card(s_usage_panel, "Antigravity", u.ag_stale,
-                      u.ag_5h_pct, u.ag_5h_min, u.ag_wk_pct, u.ag_wk_min, 328);
+    lv_obj_t *cartoes = lv_obj_create(s_usage_panel);
+    s_cartoes_uso = cartoes;
+    lv_obj_remove_style_all(cartoes);
+    lv_obj_set_size(cartoes, 480, 358);
+    lv_obj_set_pos(cartoes, 0, 84);
+    lv_obj_set_scroll_dir(cartoes, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(cartoes, LV_SCROLLBAR_MODE_AUTO);
+
+    int y = add_provider_card(cartoes, "Claude", u.claude_stale,
+                              u.claude_5h_pct, u.claude_5h_min, u.claude_wk_pct, u.claude_wk_min,
+                              0, &u.claude_ritmo, &u);
+    y += add_provider_card(cartoes, "Codex", u.codex_stale,
+                           u.codex_5h_pct, u.codex_5h_min, u.codex_wk_pct, u.codex_wk_min,
+                           y, &u.codex_ritmo, NULL);
+    add_provider_card(cartoes, "Antigravity", u.ag_stale,
+                      u.ag_5h_pct, u.ag_5h_min, u.ag_wk_pct, u.ag_wk_min, y, NULL, NULL);
 
     lv_obj_t *pbtn = lv_button_create(s_usage_panel);
     lv_obj_remove_style_all(pbtn);
@@ -1076,6 +1206,48 @@ void hub_usage_ui_open(void)
     char bbuf[64];
     snprintf(bbuf, sizeof(bbuf), "Ponte: %s · Parear", hub_bridge_mode_label());
     make_lbl(pbtn, &font_inter_20, 0xAAA6A0, bbuf);
+    if (rolagem > 0) {
+        lv_obj_update_layout(cartoes);
+        lv_obj_scroll_to_y(cartoes, rolagem, LV_ANIM_OFF);
+    }
+}
+
+static void abrir_uso(hub_usage_t uso, bool previa)
+{
+    hub_usage_ui_close();
+    s_preview_ritmo = previa;
+    s_usage_panel = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(s_usage_panel);
+    lv_obj_set_size(s_usage_panel, 480, 480);
+    lv_obj_set_style_bg_color(s_usage_panel, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s_usage_panel, LV_OPA_COVER, 0);
+    lv_obj_set_clickable(s_usage_panel, true);
+    lv_obj_set_scrollable(s_usage_panel, false);
+    renderizar_uso(uso);
+}
+
+void hub_usage_ui_open(void)
+{
+    hub_usage_t uso = {0};
+    hub_usage_snapshot(&uso);
+    abrir_uso(uso, false);
+}
+
+bool hub_usage_ui_preview_ritmo(void)
+{
+    static const char exemplo[] =
+        "{\"claudeSessionPct\":26,\"claudeSessionResetMin\":168,"
+        "\"claudeWeekPct\":78,\"claudeWeekResetMin\":1840,"
+        "\"claudeModelWeekPct\":64,\"claudeModelWeekResetMin\":1840,\"claudeModelWeekLabel\":\"Opus\","
+        "\"claudeForecastState\":\"exhausts\",\"claudeForecastAt\":1795888800,\"claudeForecastOffsetMin\":-180,"
+        "\"codexSessionPct\":15,\"codexSessionResetMin\":210,\"codexWeekPct\":42,\"codexWeekResetMin\":2650,"
+        "\"codexForecastState\":\"at_reset\",\"codexForecastPctAtReset\":75,\"codexForecastPaceFactor\":1.6,"
+        "\"antigravitySessionPct\":32,\"antigravitySessionResetMin\":120,"
+        "\"antigravityWeekPct\":58,\"antigravityWeekResetMin\":3000}";
+    hub_usage_t uso = {0};
+    if (!ler_uso(exemplo, false, &uso)) return false;
+    abrir_uso(uso, true);
+    return true;
 }
 
 void hub_usage_ui_close(void)
@@ -1083,6 +1255,7 @@ void hub_usage_ui_close(void)
     if (s_usage_panel) lv_obj_delete(s_usage_panel);
     s_usage_panel = NULL;
     s_faixa_uso = NULL;
+    s_cartoes_uso = NULL;
 }
 
 bool hub_usage_ui_is_open(void) { return s_usage_panel != NULL; }
@@ -1372,6 +1545,12 @@ bool hub_pair_ui_is_open(void) { return s_pair_panel != NULL; }
 
 void hub_tick_lvgl(void)
 {
+    if (s_usage_panel && !s_preview_ritmo && !lv_obj_is_scrolling(s_cartoes_uso) &&
+        lv_obj_get_child(lv_layer_top(), -1) == s_usage_panel) {
+        hub_usage_t uso = {0};
+        hub_usage_snapshot(&uso);
+        if (memcmp(&uso, &s_uso_exibido, sizeof(uso))) renderizar_uso(uso);
+    }
     hub_atualizar_faixa(s_faixa_uso);
     if (s_open_agent_req) {
         s_open_agent_req = false;
