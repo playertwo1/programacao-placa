@@ -101,7 +101,7 @@ static void on_vol_delta(lv_event_t *e)
     int delta = (int)(intptr_t)lv_event_get_user_data(e);
     int v = audio_get_volume() + delta;
     if (v < 0) v = 0;
-    if (v > 100) v = 100;
+    if (v > 150) v = 150;
     audio_set_volume(v);
     audio_beep();
     refresh_av_labels();

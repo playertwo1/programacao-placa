@@ -16,7 +16,8 @@
 #define FLUSH_SAMPLES   882            // 40 ms de silêncio para zerar o DMA I2S sem estalo
 #define RECORD_MAX_SECS 30
 #define REC_SAMPLES     (SAMPLE_RATE * RECORD_MAX_SECS)
-#define SPK_VOLUME      100            // 0-100
+#define SPK_VOLUME      150            // 0-150 (101-150 = boost digital com limitador suave)
+#define SPK_VOL_MAX     150
 #define MIC_GAIN_DB     30.0f
 
 typedef enum { CMD_BEEP, CMD_CHIME, CMD_RECORD, CMD_RECORD_CB, CMD_PLAY_EXT } cmd_t;
@@ -90,14 +91,21 @@ static void mix_warm_note(float *mix, int total_n, int start_idx,
     }
 }
 
+static float current_boost_gain(void)
+{
+    if (s_vol <= 100) return 1.0f;
+    // 100% -> 1.0x, 150% -> 2.15x de ganho com limitador suave tanh
+    return 1.0f + ((float)(s_vol - 100) / 50.0f) * 1.15f;
+}
+
 static void play_float_mix(const float *mix, int total_n)
 {
     int16_t *pcm = heap_caps_malloc((size_t)total_n * sizeof(int16_t), MALLOC_CAP_SPIRAM);
     if (!pcm) return;
+    const float drive = 1.45f * current_boost_gain();
     for (int i = 0; i < total_n; i++) {
-        // Soft-limiter suave evita qualquer distorção metálica no alto-falante pequeno
-        float v = tanhf(mix[i] * 1.35f);
-        pcm[i] = (int16_t)(v * 30500.0f);
+        float v = tanhf(mix[i] * drive);
+        pcm[i] = (int16_t)(v * 32400.0f);
     }
     play(pcm, total_n);
     free(pcm);
@@ -105,13 +113,13 @@ static void play_float_mix(const float *mix, int total_n)
 
 static void do_beep(void)
 {
-    // Toque curto e agradável (quinta justa ascendente E5 -> B5 estilo marimba)
-    const int total_n = (int)(0.27f * SAMPLE_RATE);
+    // Toque curto na faixa mais eficiente do alto-falante (A5 -> E6 estilo marimba)
+    const int total_n = (int)(0.26f * SAMPLE_RATE);
     float *mix = heap_caps_calloc((size_t)total_n, sizeof(float), MALLOC_CAP_SPIRAM);
     if (!mix) return;
 
-    mix_warm_note(mix, total_n, (int)(0.010f * SAMPLE_RATE), 659.25f, 0.15f, 0.44f, 15.0f);  // E5
-    mix_warm_note(mix, total_n, (int)(0.068f * SAMPLE_RATE), 987.77f, 0.19f, 0.48f, 13.0f);  // B5
+    mix_warm_note(mix, total_n, (int)(0.008f * SAMPLE_RATE), 880.00f, 0.14f, 0.52f, 13.0f);   // A5
+    mix_warm_note(mix, total_n, (int)(0.062f * SAMPLE_RATE), 1318.51f, 0.19f, 0.58f, 11.0f);  // E6
 
     play_float_mix(mix, total_n);
     free(mix);
@@ -119,15 +127,18 @@ static void do_beep(void)
 
 static void do_chime(void)
 {
-    // Arpejo acolhedor de 4 notas (C5 -> E5 -> G5 -> C6) sobrepostas para lembretes/alarmes
-    const int total_n = (int)(0.68f * SAMPLE_RATE);
+    // Arpejo alto, limpo e musical na faixa de maior projeção do alto-falante (C6 -> E6 -> G6 -> C7)
+    const int total_n = (int)(0.72f * SAMPLE_RATE);
     float *mix = heap_caps_calloc((size_t)total_n, sizeof(float), MALLOC_CAP_SPIRAM);
     if (!mix) return;
 
-    mix_warm_note(mix, total_n, (int)(0.010f * SAMPLE_RATE), 523.25f, 0.28f, 0.34f, 9.5f);   // C5
-    mix_warm_note(mix, total_n, (int)(0.095f * SAMPLE_RATE), 659.25f, 0.28f, 0.36f, 9.5f);   // E5
-    mix_warm_note(mix, total_n, (int)(0.180f * SAMPLE_RATE), 783.99f, 0.30f, 0.38f, 9.0f);   // G5
-    mix_warm_note(mix, total_n, (int)(0.265f * SAMPLE_RATE), 1046.50f, 0.40f, 0.44f, 7.5f);  // C6
+    mix_warm_note(mix, total_n, (int)(0.008f * SAMPLE_RATE), 1046.50f, 0.24f, 0.48f, 8.5f);   // C6
+    mix_warm_note(mix, total_n, (int)(0.095f * SAMPLE_RATE), 1318.51f, 0.24f, 0.50f, 8.5f);   // E6
+    mix_warm_note(mix, total_n, (int)(0.182f * SAMPLE_RATE), 1567.98f, 0.26f, 0.52f, 8.0f);   // G6
+    mix_warm_note(mix, total_n, (int)(0.270f * SAMPLE_RATE), 2093.00f, 0.42f, 0.56f, 6.5f);   // C7
+    // Corpo harmônico mais quente uma oitava abaixo
+    mix_warm_note(mix, total_n, (int)(0.008f * SAMPLE_RATE), 523.25f,  0.34f, 0.22f, 7.0f);   // C5
+    mix_warm_note(mix, total_n, (int)(0.270f * SAMPLE_RATE), 1046.50f, 0.42f, 0.26f, 6.5f);   // C6
 
     play_float_mix(mix, total_n);
     free(mix);
@@ -152,8 +163,8 @@ static void condition_speaker_pcm16(int16_t *pcm, int n)
         prev_x = x;
         prev_y = y;
 
-        // Ganho leve de presença + limitador suave (soft-knee) para não rachar nos picos
-        y = tanhf(y * 1.18f);
+        // Ganho de presença escalado pelo boost (até 150%) + limitador suave (soft-knee)
+        y = tanhf(y * (1.15f * current_boost_gain()));
 
         if (i < fade_in) {
             y *= 0.5f * (1.0f - cosf((float)M_PI * i / (float)fade_in));
@@ -162,7 +173,7 @@ static void condition_speaker_pcm16(int16_t *pcm, int n)
             y *= 0.5f * (1.0f - cosf((float)M_PI * rem / (float)fade_out));
         }
 
-        int32_t out = (int32_t)(y * 31000.0f);
+        int32_t out = (int32_t)(y * 32400.0f);
         if (out > 32767) out = 32767;
         if (out < -32768) out = -32768;
         pcm[i] = (int16_t)out;
@@ -262,7 +273,7 @@ bool audio_start(void)
         ESP_LOGE(TAG, "não consegui abrir os codecs");
         return false;
     }
-    esp_codec_dev_set_out_vol(s_spk, s_vol);
+    esp_codec_dev_set_out_vol(s_spk, s_vol > 100 ? 100 : s_vol);
     esp_codec_dev_set_in_gain(s_mic, MIC_GAIN_DB);
 
     s_rec = heap_caps_malloc(REC_SAMPLES * sizeof(int16_t), MALLOC_CAP_SPIRAM);
@@ -371,9 +382,9 @@ bool audio_play_pcm16(const int16_t *pcm, int samples, int sample_rate)
 void audio_set_volume(int vol_0_100)
 {
     if (vol_0_100 < 0) vol_0_100 = 0;
-    if (vol_0_100 > 100) vol_0_100 = 100;
+    if (vol_0_100 > SPK_VOL_MAX) vol_0_100 = SPK_VOL_MAX;
     s_vol = vol_0_100;
-    if (s_spk) esp_codec_dev_set_out_vol(s_spk, s_vol);
+    if (s_spk) esp_codec_dev_set_out_vol(s_spk, s_vol > 100 ? 100 : s_vol);
 }
 
 int audio_get_volume(void)

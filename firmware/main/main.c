@@ -492,7 +492,9 @@ static void on_rem_done(lv_event_t *e)
 static void poll_alerts_1s(int64_t now_us)
 {
     if (s_alert_kind != ALERT_NONE) {
-        if (s_alert_chimes < 3 && (now_us - s_alert_chime_us) >= 10000000LL) {
+        // Repete continuamente a cada 1.8s até o usuário apertar Parar ou Adiar (teto de segurança ~5 min)
+        if (s_alert_chimes < 160 && audio_state() == AUDIO_IDLE &&
+            (now_us - s_alert_chime_us) >= 1800000LL) {
             s_alert_chimes++;
             s_alert_chime_us = now_us;
             audio_chime();
@@ -1327,7 +1329,7 @@ static void build_rem_view(lv_obj_t *scr)
     lv_obj_set_style_bg_opa(b_done, LV_OPA_COVER, 0);
     lv_obj_add_event_cb(b_done, on_rem_done, LV_EVENT_CLICKED, NULL);
     lv_obj_t *l_done = make_label(b_done, &font_inter_24, COL_AMBER);
-    lv_label_set_text(l_done, "Concluir");
+    lv_label_set_text(l_done, "Parar");
     lv_obj_center(l_done);
 }
 
