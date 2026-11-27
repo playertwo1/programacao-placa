@@ -469,10 +469,12 @@ static void handle_line(const char *line)
         portal_stop();
         usj_printf("OK portal off\n");
     } else if (strcmp(line, "hub status") == 0) {
-        char u[128] = "", b[128] = "", r[128] = "";
+        char u[128] = "", b[128] = "", r[128] = "", rm[32] = "";
         hub_get_urls(u, sizeof(u), b, sizeof(b), r, sizeof(r));
-        usj_printf("OK hub b_url=%s u_url=%s r_url=%s paired=%d mode=%s code=%s\n",
+        hub_get_room(rm, sizeof(rm));
+        usj_printf("OK hub b_url=%s u_url=%s r_url=%s room=%s paired=%d mode=%s code=%s\n",
                    b[0] ? b : "none", u[0] ? u : "none", r[0] ? r : "none",
+                   rm[0] ? rm : "none",
                    hub_is_paired() ? 1 : 0, hub_bridge_mode_label(), hub_pair_code());
     } else if (strncmp(line, "hub set ", 8) == 0) {
         const char *args = line + 8;

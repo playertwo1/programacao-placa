@@ -44,6 +44,7 @@ void hub_get_urls(char *usage_url, size_t ulen,
                   char *relay_url, size_t rlen);
 void hub_get_bridge_url(char *buf, size_t len);
 void hub_get_bridge_key(char *buf, size_t len);
+void hub_get_room(char *buf, size_t len);
 
 hub_bridge_mode_t hub_bridge_mode(void);
 const char *hub_bridge_mode_label(void);

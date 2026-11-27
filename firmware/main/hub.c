@@ -817,6 +817,16 @@ void hub_get_bridge_key(char *buf, size_t len)
     xSemaphoreGive(s_lock);
 }
 
+void hub_get_room(char *buf, size_t len)
+{
+    if (!buf || !len) return;
+    buf[0] = '\0';
+    if (!s_lock) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    strlcpy(buf, s_room, len);
+    xSemaphoreGive(s_lock);
+}
+
 hub_bridge_mode_t hub_bridge_mode(void) { return s_bridge_mode; }
 
 const char *hub_bridge_mode_label(void)
