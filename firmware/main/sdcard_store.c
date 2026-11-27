@@ -1,8 +1,8 @@
-// Espelho opcional de tarefas, memorias, alarmes e conversas no cartao SD (V11.3)
-// e tela de estado 480x480 estilo Segunda Mente (14-sem-cartao.png).
-// Nunca formata o cartao automaticamente e mantem a NVS da flash como fonte segura.
+// Detecção, espelho opcional em FAT32 e formatação segura sob confirmação do cartão SD (V11).
+// Nunca formata o cartão automaticamente no boot; a NVS da flash permanece como fallback seguro.
 #include "sdcard_store.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,40 +12,191 @@
 
 #include "bsp/esp-bsp.h"
 #include "cJSON.h"
+#include "driver/sdmmc_host.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include "fonts.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "lvgl.h"
+#include "sdmmc_cmd.h"
 
 #define SD_DIR BSP_SD_MOUNT_POINT "/assistente"
 
 static const char *TAG = "sd_store";
 
 static bool s_mounted = false;
+static bool s_present = false;
 static esp_err_t s_mount_err = ESP_ERR_NOT_FOUND;
+static char s_fs_type[16] = "Ausente";
+static char s_card_name[16] = "";
+static uint64_t s_cap_mb = 0;
+
 static SemaphoreHandle_t s_lock = NULL;
 static lv_obj_t *s_panel = NULL;
+static lv_obj_t *s_fmt_btn = NULL;
+static lv_obj_t *s_fmt_lbl = NULL;
+static lv_obj_t *s_fmt_foot = NULL;
+static lv_timer_t *s_fmt_timer = NULL;
+static int64_t s_fmt_hold_start_us = 0;
+static bool s_fmt_running = false;
 
 static void ensure_lock(void)
 {
     if (!s_lock) s_lock = xSemaphoreCreateMutex();
 }
 
-void sdcard_store_set_mounted(bool mounted, esp_err_t mount_err)
+static sdmmc_slot_config_t make_slot_cfg(void)
 {
-    ensure_lock();
-    s_mounted = mounted && (bsp_sdcard != NULL);
-    s_mount_err = mount_err;
+    sdmmc_slot_config_t cfg = {
+        .clk = BSP_SD_CLK,
+        .cmd = BSP_SD_CMD,
+        .d0 = BSP_SD_D0,
+        .d1 = GPIO_NUM_NC,
+        .d2 = GPIO_NUM_NC,
+        .d3 = GPIO_NUM_NC,
+        .d4 = GPIO_NUM_NC,
+        .d5 = GPIO_NUM_NC,
+        .d6 = GPIO_NUM_NC,
+        .d7 = GPIO_NUM_NC,
+        .cd = SDMMC_SLOT_NO_CD,
+        .wp = SDMMC_SLOT_NO_WP,
+        .width = 1,
+        .flags = SDMMC_SLOT_FLAG_INTERNAL_PULLUP,
+    };
+    return cfg;
 }
 
-bool sdcard_is_mounted(void)
+static void copy_cid_name(const char *raw_name, char *out, size_t len)
 {
-    if (!s_mounted || bsp_sdcard == NULL) return false;
-    uint64_t tot = 0, fr = 0;
-    return esp_vfs_fat_info(BSP_SD_MOUNT_POINT, &tot, &fr) == ESP_OK;
+    size_t o = 0;
+    for (size_t i = 0; i < 5 && o + 1 < len && raw_name[i]; i++) {
+        unsigned char c = (unsigned char)raw_name[i];
+        if (isprint(c) && !isspace(c)) out[o++] = (char)c;
+    }
+    out[o] = '\0';
+    if (!out[0]) strlcpy(out, "microSD", len);
+}
+
+static void probe_raw_card_readonly(void)
+{
+    sdmmc_host_t host = SDMMC_HOST_DEFAULT();
+    sdmmc_slot_config_t slot_cfg = make_slot_cfg();
+    sdmmc_card_t *card = heap_caps_malloc(sizeof(sdmmc_card_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!card) return;
+    memset(card, 0, sizeof(*card));
+
+    bool host_inited = false;
+    bool found = false;
+    char fs[16] = "Ausente";
+    char name[16] = "";
+    uint64_t cap_mb = 0;
+
+    if (host.init && host.init() == ESP_OK) {
+        host_inited = true;
+        if (sdmmc_host_init_slot(host.slot, &slot_cfg) == ESP_OK &&
+            sdmmc_card_init(&host, card) == ESP_OK) {
+            found = true;
+            copy_cid_name(card->cid.name, name, sizeof(name));
+            cap_mb = ((uint64_t)card->csd.capacity * (uint64_t)card->csd.sector_size) / (1024ULL * 1024ULL);
+            strlcpy(fs, "Não-FAT32", sizeof(fs));
+
+            uint8_t *sec = heap_caps_malloc(512, MALLOC_CAP_DMA);
+            if (sec && sdmmc_read_sectors(card, sec, 0, 1) == ESP_OK) {
+                if (memcmp(sec + 3, "EXFAT   ", 8) == 0) {
+                    strlcpy(fs, "exFAT", sizeof(fs));
+                } else if (memcmp(sec + 3, "NTFS    ", 8) == 0) {
+                    strlcpy(fs, "NTFS", sizeof(fs));
+                } else if (sec[510] == 0x55 && sec[511] == 0xAA) {
+                    uint8_t ptype = sec[0x1BE + 4];
+                    if (ptype == 0xEE) {
+                        strlcpy(fs, "GPT", sizeof(fs));
+                    } else if (ptype == 0x07) {
+                        uint32_t lba = (uint32_t)sec[0x1C6] |
+                                       ((uint32_t)sec[0x1C7] << 8) |
+                                       ((uint32_t)sec[0x1C8] << 16) |
+                                       ((uint32_t)sec[0x1C9] << 24);
+                        if (lba > 0 && sdmmc_read_sectors(card, sec, lba, 1) == ESP_OK) {
+                            if (memcmp(sec + 3, "EXFAT   ", 8) == 0) strlcpy(fs, "exFAT", sizeof(fs));
+                            else if (memcmp(sec + 3, "NTFS    ", 8) == 0) strlcpy(fs, "NTFS", sizeof(fs));
+                        }
+                    } else if (ptype == 0x0B || ptype == 0x0C) {
+                        strlcpy(fs, "FAT32?", sizeof(fs));
+                    }
+                }
+            }
+            free(sec);
+        }
+    }
+    if (host_inited && host.deinit) host.deinit();
+    free(card);
+
+    ensure_lock();
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_present = found;
+    strlcpy(s_fs_type, fs, sizeof(s_fs_type));
+    strlcpy(s_card_name, name, sizeof(s_card_name));
+    s_cap_mb = cap_mb;
+    if (s_lock) xSemaphoreGive(s_lock);
+
+    if (found) {
+        ESP_LOGW(TAG, "cartão físico detectado: %s (%llu MB) formato=%s", name,
+                 (unsigned long long)cap_mb, fs);
+    }
+}
+
+static bool mount_internal(bool format_on_fail)
+{
+    sdmmc_host_t host = SDMMC_HOST_DEFAULT();
+    sdmmc_slot_config_t slot_cfg = make_slot_cfg();
+    const esp_vfs_fat_sdmmc_mount_config_t mount_cfg = {
+        .format_if_mount_failed = format_on_fail,
+        .max_files = 5,
+        .allocation_unit_size = 32 * 1024,
+    };
+
+    esp_err_t err = esp_vfs_fat_sdmmc_mount(BSP_SD_MOUNT_POINT, &host, &slot_cfg, &mount_cfg, &bsp_sdcard);
+    ensure_lock();
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_mount_err = err;
+    if (err == ESP_OK && bsp_sdcard != NULL) {
+        s_mounted = true;
+        s_present = true;
+        strlcpy(s_fs_type, "FAT32", sizeof(s_fs_type));
+        copy_cid_name(bsp_sdcard->cid.name, s_card_name, sizeof(s_card_name));
+        s_cap_mb = ((uint64_t)bsp_sdcard->csd.capacity * (uint64_t)bsp_sdcard->csd.sector_size) / (1024ULL * 1024ULL);
+        if (s_lock) xSemaphoreGive(s_lock);
+        return true;
+    }
+
+    s_mounted = false;
+    bsp_sdcard = NULL;
+    if (s_lock) xSemaphoreGive(s_lock);
+    return false;
+}
+
+bool sdcard_store_init(void)
+{
+    ensure_lock();
+    if (mount_internal(false)) return true;
+    probe_raw_card_readonly();
+    return false;
+}
+
+bool sdcard_store_rescan(void)
+{
+    ensure_lock();
+    if (s_mounted && bsp_sdcard != NULL) {
+        uint64_t tot = 0, fr = 0;
+        if (esp_vfs_fat_info(BSP_SD_MOUNT_POINT, &tot, &fr) == ESP_OK) return true;
+        esp_vfs_fat_sdcard_unmount(BSP_SD_MOUNT_POINT, bsp_sdcard);
+        bsp_sdcard = NULL;
+        s_mounted = false;
+    }
+    return sdcard_store_init();
 }
 
 static bool valid_name(const char *name)
@@ -65,6 +216,50 @@ static void ensure_dir(void)
     if (mkdir(SD_DIR, 0775) != 0 && errno != EEXIST) {
         ESP_LOGW(TAG, "mkdir %s falhou: errno=%d", SD_DIR, errno);
     }
+}
+
+bool sdcard_format_fat32(void)
+{
+    ensure_lock();
+    if (s_mounted && bsp_sdcard != NULL) {
+        esp_vfs_fat_sdcard_unmount(BSP_SD_MOUNT_POINT, bsp_sdcard);
+        bsp_sdcard = NULL;
+        s_mounted = false;
+    }
+    ESP_LOGW(TAG, "formatando cartão microSD em FAT32 por confirmação do usuário...");
+    bool ok = mount_internal(true);
+    if (ok) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        ensure_dir();
+        xSemaphoreGive(s_lock);
+        ESP_LOGI(TAG, "cartão formatado e montado em FAT32");
+    } else {
+        probe_raw_card_readonly();
+    }
+    return ok;
+}
+
+bool sdcard_is_present(void) { return s_present; }
+bool sdcard_is_mounted(void) { return s_mounted && (bsp_sdcard != NULL); }
+
+const char *sdcard_status_short(void)
+{
+    if (sdcard_is_mounted()) return "SD";
+    if (s_present) {
+        if (strcmp(s_fs_type, "exFAT") == 0) return "SD exFAT";
+        return "SD !";
+    }
+    return "Sem SD";
+}
+
+void sdcard_get_probe_info(char *fs_out, size_t fs_len, char *name_out, size_t name_len, uint64_t *cap_mb_out)
+{
+    ensure_lock();
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (fs_out && fs_len) strlcpy(fs_out, s_fs_type, fs_len);
+    if (name_out && name_len) strlcpy(name_out, s_card_name, name_len);
+    if (cap_mb_out) *cap_mb_out = s_cap_mb;
+    if (s_lock) xSemaphoreGive(s_lock);
 }
 
 bool sdcard_store_save_json(const char *name, const char *json)
@@ -157,15 +352,82 @@ static lv_obj_t *make_lbl(lv_obj_t *parent, const lv_font_t *font, uint32_t hex,
     return l;
 }
 
+static void stop_fmt_timer(void)
+{
+    if (s_fmt_timer) {
+        lv_timer_delete(s_fmt_timer);
+        s_fmt_timer = NULL;
+    }
+    s_fmt_hold_start_us = 0;
+}
+
 static void on_back(lv_event_t *e)
 {
     (void)e;
+    if (s_fmt_running) return;
     sdcard_ui_close();
+}
+
+static void format_task_fn(void *arg)
+{
+    (void)arg;
+    sdcard_format_fat32();
+    s_fmt_running = false;
+    if (bsp_display_lock(2000)) {
+        if (s_panel) {
+            sdcard_ui_close();
+            sdcard_ui_open();
+        }
+        bsp_display_unlock();
+    }
+    vTaskDelete(NULL);
+}
+
+static void on_fmt_tick(lv_timer_t *t)
+{
+    (void)t;
+    if (!s_fmt_hold_start_us || s_fmt_running) return;
+    if (esp_timer_get_time() - s_fmt_hold_start_us >= 2000000LL) {
+        stop_fmt_timer();
+        s_fmt_running = true;
+        if (s_fmt_lbl) lv_label_set_text(s_fmt_lbl, "Formatando FAT32...");
+        if (s_fmt_foot) lv_label_set_text(s_fmt_foot, "Aguarde alguns segundos...");
+        if (xTaskCreate(format_task_fn, "sd_fmt", 4096, NULL, 4, NULL) != pdPASS) {
+            s_fmt_running = false;
+            if (s_fmt_lbl) lv_label_set_text(s_fmt_lbl, "Segure 2 s · Formatar FAT32");
+            if (s_fmt_foot) lv_label_set_text(s_fmt_foot, "Falha ao iniciar formatação.");
+        }
+    }
+}
+
+static void on_fmt_press(lv_event_t *e)
+{
+    (void)e;
+    if (s_fmt_running) return;
+    s_fmt_hold_start_us = esp_timer_get_time();
+    if (!s_fmt_timer) s_fmt_timer = lv_timer_create(on_fmt_tick, 100, NULL);
+    if (s_fmt_lbl) lv_label_set_text(s_fmt_lbl, "Segurando...");
+}
+
+static void on_fmt_release(lv_event_t *e)
+{
+    (void)e;
+    if (s_fmt_running || !s_fmt_hold_start_us) return;
+    stop_fmt_timer();
+    if (s_fmt_lbl) lv_label_set_text(s_fmt_lbl, "Segure 2 s · Formatar FAT32");
+    if (s_fmt_foot) lv_label_set_text(s_fmt_foot, "Segure por 2 segundos para confirmar.");
 }
 
 void sdcard_ui_open(void)
 {
     if (s_panel) return;
+    if (!sdcard_is_mounted() && !s_fmt_running) sdcard_store_rescan();
+
+    bool mounted = sdcard_is_mounted();
+    bool present = sdcard_is_present();
+    char fs[16], cname[16];
+    uint64_t cap_mb = 0;
+    sdcard_get_probe_info(fs, sizeof(fs), cname, sizeof(cname), &cap_mb);
 
     s_panel = lv_obj_create(lv_layer_top());
     lv_obj_remove_style_all(s_panel);
@@ -175,10 +437,8 @@ void sdcard_ui_open(void)
     lv_obj_add_flag(s_panel, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(s_panel, LV_OBJ_FLAG_SCROLLABLE);
 
-    bool mounted = sdcard_is_mounted();
-    make_lbl(s_panel, &font_inter_36, 0xF3EEE6, mounted ? "Cartão SD" : "Sem cartão SD");
-    // Alinha o titulo no topo com margem padrao.
-    lv_obj_t *title = lv_obj_get_child(s_panel, 0);
+    lv_obj_t *title = make_lbl(s_panel, &font_inter_36, 0xF3EEE6,
+                               present ? "Cartão SD" : "Sem cartão SD");
     lv_obj_set_pos(title, 28, 22);
 
     lv_obj_t *back = lv_button_create(s_panel);
@@ -196,50 +456,78 @@ void sdcard_ui_open(void)
 
     lv_obj_t *card = lv_obj_create(s_panel);
     lv_obj_remove_style_all(card);
-    lv_obj_set_size(card, 424, 240);
-    lv_obj_set_pos(card, 28, 102);
+    lv_obj_set_size(card, 424, present && !mounted ? 216 : 240);
+    lv_obj_set_pos(card, 28, 96);
     lv_obj_set_style_radius(card, 20, 0);
     lv_obj_set_style_bg_color(card, lv_color_hex(0x1C1B19), 0);
     lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(card, 1, 0);
-    lv_obj_set_style_border_color(card, lv_color_hex(mounted ? 0xE99A3D : 0x33312E), 0);
-    lv_obj_set_style_pad_all(card, 22, 0);
+    lv_obj_set_style_border_color(card, lv_color_hex(present ? 0xE99A3D : 0x33312E), 0);
+    lv_obj_set_style_pad_all(card, 20, 0);
 
     char msg[256];
     if (mounted) {
         uint64_t tot = 0, free_b = 0;
         esp_vfs_fat_info(BSP_SD_MOUNT_POINT, &tot, &free_b);
         snprintf(msg, sizeof(msg),
-                 "Montado em %s\n%llu MB livres de %llu MB\n\nEspelho ativo:\ntasks.json · memory.json\nalarms.json · conversas.jsonl",
-                 BSP_SD_MOUNT_POINT,
+                 "%s · %.1f GB (%s)\n%llu MB livres de %llu MB\n\nEspelho ativo em /assistente",
+                 cname[0] ? cname : "microSD",
+                 cap_mb / 1024.0, fs,
                  (unsigned long long)(free_b / (1024 * 1024)),
                  (unsigned long long)(tot / (1024 * 1024)));
         make_lbl(card, &font_inter_20, 0xE99A3D, LV_SYMBOL_SD_CARD " Cartão pronto");
+    } else if (present) {
+        snprintf(msg, sizeof(msg),
+                 "Modelo: %s · %.1f GB\nFormato atual: %s\n\nO assistente precisa de FAT32.\nFormatar apaga os arquivos do SD.",
+                 cname[0] ? cname : "microSD", cap_mb / 1024.0, fs);
+        make_lbl(card, &font_inter_20, 0xE99A3D, LV_SYMBOL_SD_CARD " Cartão detectado");
     } else {
         snprintf(msg, sizeof(msg),
-                 "Não montado (%s).\nPossível cartão em exFAT ou ausente.\n\nO assistente segue funcionando normalmente pela memória interna (NVS).",
-                 esp_err_to_name(s_mount_err));
-        make_lbl(card, &font_inter_20, 0xAAA6A0, LV_SYMBOL_SD_CARD " Cartão indisponível");
+                 "Nenhum cartão detectado no slot.\n\nO assistente segue funcionando normalmente pela memória interna (NVS).");
+        make_lbl(card, &font_inter_20, 0xAAA6A0, LV_SYMBOL_SD_CARD " Slot vazio");
     }
 
     lv_obj_t *body = make_lbl(card, &font_inter_20, 0xF3EEE6, msg);
-    lv_obj_set_width(body, 380);
+    lv_obj_set_width(body, 384);
     lv_label_set_long_mode(body, LV_LABEL_LONG_MODE_WRAP);
-    lv_obj_set_pos(body, 0, 38);
+    lv_obj_set_pos(body, 0, 36);
 
-    lv_obj_t *foot = make_lbl(s_panel, &font_inter_20, 0xAAA6A0,
-                              mounted ? "Dados salvos também na NVS da placa."
-                                      : "Formatação FAT32 depende da sua confirmação.");
-    lv_obj_set_width(foot, 424);
-    lv_label_set_long_mode(foot, LV_LABEL_LONG_MODE_WRAP);
-    lv_obj_set_style_text_align(foot, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(foot, LV_ALIGN_BOTTOM_MID, 0, -28);
+    if (present && !mounted) {
+        s_fmt_btn = lv_button_create(s_panel);
+        lv_obj_set_size(s_fmt_btn, 424, 62);
+        lv_obj_set_pos(s_fmt_btn, 28, 332);
+        lv_obj_set_style_radius(s_fmt_btn, 20, 0);
+        lv_obj_set_style_bg_color(s_fmt_btn, lv_color_hex(0xE99A3D), 0);
+        lv_obj_set_style_bg_opa(s_fmt_btn, LV_OPA_COVER, 0);
+        lv_obj_set_style_shadow_width(s_fmt_btn, 0, 0);
+        lv_obj_add_event_cb(s_fmt_btn, on_fmt_press, LV_EVENT_PRESSED, NULL);
+        lv_obj_add_event_cb(s_fmt_btn, on_fmt_release, LV_EVENT_RELEASED, NULL);
+        lv_obj_add_event_cb(s_fmt_btn, on_fmt_release, LV_EVENT_PRESS_LOST, NULL);
+        s_fmt_lbl = make_lbl(s_fmt_btn, &font_inter_24, 0x000000, "Segure 2 s · Formatar FAT32");
+        lv_obj_center(s_fmt_lbl);
+    } else {
+        s_fmt_btn = NULL;
+        s_fmt_lbl = NULL;
+    }
+
+    s_fmt_foot = make_lbl(s_panel, &font_inter_20, 0xAAA6A0,
+                          mounted ? "Dados salvos também na NVS da placa."
+                          : (present ? "Sem formatar, os dados ficam só na flash."
+                                     : "Insira um microSD e reabra esta tela."));
+    lv_obj_set_width(s_fmt_foot, 424);
+    lv_label_set_long_mode(s_fmt_foot, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_align(s_fmt_foot, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(s_fmt_foot, LV_ALIGN_BOTTOM_MID, 0, -24);
 }
 
 void sdcard_ui_close(void)
 {
+    stop_fmt_timer();
     if (s_panel) lv_obj_delete(s_panel);
     s_panel = NULL;
+    s_fmt_btn = NULL;
+    s_fmt_lbl = NULL;
+    s_fmt_foot = NULL;
 }
 
 bool sdcard_ui_is_open(void)

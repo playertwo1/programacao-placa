@@ -322,7 +322,8 @@ def build_parser() -> argparse.ArgumentParser:
     snap_p = subparsers.add_parser("snap", help="Capture framebuffer and save as PNG")
     snap_p.add_argument("output", type=pathlib.Path, help="Output PNG file path")
 
-    subparsers.add_parser("sd", help="Send !sd and check SD card status")
+    sd_p = subparsers.add_parser("sd", help="Check, rescan, or FAT32-format microSD card")
+    sd_p.add_argument("action", nargs="?", choices=("status", "rescan", "format"), default="status")
     subparsers.add_parser("state", help="Send !state and print audio/ai/gpio18/memory state")
     subparsers.add_parser("timings", help="Send !timings and print recorded conversation timings")
     tasks_p = subparsers.add_parser("tasks", help="List or clear persistent tasks on the board")
@@ -408,8 +409,10 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "snap":
             print(cmd_snap(ser, args.output, args.timeout))
         elif args.command == "sd":
-            send_command(ser, "!sd")
-            print(expect_ok(ser, "OK sd ", args.timeout))
+            cmd = "!sd" if args.action == "status" else f"!sd {args.action}"
+            send_command(ser, cmd)
+            wait = max(args.timeout, 60.0) if args.action == "format" else args.timeout
+            print(expect_ok(ser, "OK sd ", wait))
         elif args.command == "state":
             send_command(ser, "!state")
             print(expect_ok(ser, "OK state ", args.timeout))

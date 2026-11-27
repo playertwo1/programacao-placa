@@ -547,7 +547,12 @@ static void update_idle_widgets(bool preview_idle)
         } else {
             lv_label_set_text(s_wifi, LV_SYMBOL_WIFI " Procurando...");
         }
-        lv_label_set_text(s_sd_lbl, s_has_sd ? "SD" : "Sem SD");
+        s_has_sd = sdcard_is_mounted();
+        lv_label_set_text(s_sd_lbl, sdcard_status_short());
+        lv_obj_set_style_text_color(
+            s_sd_lbl,
+            lv_color_hex((sdcard_is_present() && !s_has_sd) ? COL_AMBER : COL_MUTED),
+            0);
 
         bool short_hint = (s_short_hold_us > 0 && (esp_timer_get_time() - s_short_hold_us) < 4000000LL);
         s_short_hint_shown = short_hint;
@@ -1312,9 +1317,7 @@ void app_main(void)
     s_btn_raw_prev = false;
     ESP_LOGI(TAG, "botao lateral GPIO18: nivel_inicial=%d armado=%d", btn_lvl, s_btn_armed);
 
-    esp_err_t sd_err = bsp_sdcard_mount();
-    s_has_sd = (sd_err == ESP_OK);
-    sdcard_store_set_mounted(s_has_sd, sd_err);
+    s_has_sd = sdcard_store_init();
     if (s_has_sd) {
         uint64_t total = 0, free_b = 0;
         esp_vfs_fat_info(BSP_SD_MOUNT_POINT, &total, &free_b);
@@ -1322,8 +1325,14 @@ void app_main(void)
                  BSP_SD_MOUNT_POINT,
                  (unsigned long long)(free_b / (1024 * 1024)),
                  (unsigned long long)(total / (1024 * 1024)));
+    } else if (sdcard_is_present()) {
+        char fs[16], cname[16];
+        uint64_t cap_mb = 0;
+        sdcard_get_probe_info(fs, sizeof(fs), cname, sizeof(cname), &cap_mb);
+        ESP_LOGW(TAG, "cartão SD presente (%s, %llu MB, formato=%s) aguardando FAT32",
+                 cname, (unsigned long long)cap_mb, fs);
     } else {
-        ESP_LOGW(TAG, "cartão SD não montado (%s)", esp_err_to_name(sd_err));
+        ESP_LOGW(TAG, "cartão SD ausente no slot");
     }
 
     net_start();

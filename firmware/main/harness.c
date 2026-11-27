@@ -255,9 +255,23 @@ static void handle_line(const char *line)
                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     } else if (strcmp(line, "snap") == 0) {
         cmd_snap();
-    } else if (strcmp(line, "sd") == 0) {
+    } else if (strcmp(line, "sd format") == 0) {
+        bool ok = sdcard_format_fat32();
         uint64_t total = 0, free_b = 0;
-        bool mounted = (bsp_sdcard != NULL) &&
+        if (ok) esp_vfs_fat_info(BSP_SD_MOUNT_POINT, &total, &free_b);
+        if (ok) {
+            usj_printf("OK sd format mounted=1 total_mb=%llu free_mb=%llu\n",
+                       (unsigned long long)(total / (1024 * 1024)),
+                       (unsigned long long)(free_b / (1024 * 1024)));
+        } else {
+            usj_printf("ERR sd format\n");
+        }
+    } else if (strcmp(line, "sd") == 0 || strcmp(line, "sd rescan") == 0) {
+        if (!sdcard_is_mounted()) sdcard_store_rescan();
+        uint64_t total = 0, free_b = 0, cap_mb = 0;
+        char fs[16], cname[16];
+        sdcard_get_probe_info(fs, sizeof(fs), cname, sizeof(cname), &cap_mb);
+        bool mounted = sdcard_is_mounted() &&
                        (esp_vfs_fat_info(BSP_SD_MOUNT_POINT, &total, &free_b) == ESP_OK);
         int rw = 0;
         if (mounted) {
@@ -275,8 +289,9 @@ static void handle_line(const char *line)
                 remove(p);
             }
         }
-        usj_printf("OK sd mounted=%d rw=%d total_mb=%llu free_mb=%llu free_int=%u min_int=%u\n",
-                   mounted ? 1 : 0, rw,
+        usj_printf("OK sd present=%d mounted=%d fs=%s name=%s cap_mb=%llu rw=%d total_mb=%llu free_mb=%llu free_int=%u min_int=%u\n",
+                   sdcard_is_present() ? 1 : 0, mounted ? 1 : 0, fs, cname[0] ? cname : "-",
+                   (unsigned long long)cap_mb, rw,
                    (unsigned long long)(total / (1024 * 1024)),
                    (unsigned long long)(free_b / (1024 * 1024)),
                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),

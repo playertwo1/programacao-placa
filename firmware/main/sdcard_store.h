@@ -1,14 +1,21 @@
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include "esp_err.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-void sdcard_store_set_mounted(bool mounted, esp_err_t mount_err);
+bool sdcard_store_init(void);
+bool sdcard_store_rescan(void);
+bool sdcard_format_fat32(void);
+
+bool sdcard_is_present(void);
 bool sdcard_is_mounted(void);
+const char *sdcard_status_short(void);
+void sdcard_get_probe_info(char *fs_out, size_t fs_len, char *name_out, size_t name_len, uint64_t *cap_mb_out);
 
 bool sdcard_store_save_json(const char *name, const char *json);
 bool sdcard_store_load_json(const char *name, char *buf, size_t cap);
