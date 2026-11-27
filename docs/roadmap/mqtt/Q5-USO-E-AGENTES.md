@@ -1,6 +1,6 @@
 # Q5 — Uso e agentes por MQTT
 
-**Estado:** Condicional a CPQ4. **Checkpoint:** CPQ5. **Índice:** [MQTT](../MQTT.md).
+**Estado:** Substituída em 27/11 pela [P5 — Fora de casa, pelo MQTT](../vibepulse/P5-QUALQUER-REDE.md), da etapa [VibePulse](../VIBEPULSE.md), que inclui faixa de agentes, NEEDS YOU com resposta, previsão e histórico. Mantida como histórico. **Checkpoint:** CPQ5. **Índice:** [MQTT](../MQTT.md).
 
 **Resultado:** a placa recebe cotas do Claude/Codex e pedidos de aprovação de agentes por tópicos retidos, sem consultar o PC a cada 5 s e a cada 30 s, e o relay deixa de ser necessário para isso.
 

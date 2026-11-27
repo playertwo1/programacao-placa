@@ -15,7 +15,7 @@ Este arquivo é só um índice. Para trabalhar numa fase, leia apenas o document
 | Q2 | Lumen sincroniza tarefas e recebe comandos de mídia por MQTT; pareamento e sala do relay removidos | CPQ2 | Não iniciada | [Q2 — Lumen](mqtt/Q2-LUMEN.md) |
 | Q3 | Segunda Mente sincroniza tarefas e envia notificações por MQTT; BLE removido do app | CPQ3 | Não iniciada | [Q3 — Segunda Mente](mqtt/Q3-SEGUNDA-MENTE.md) |
 | Q4 | Três aparelhos juntos validados de ponta a ponta; sobras do caminho antigo apagadas | CPQ4 | Condicional a CPQ2 e CPQ3 | [Q4 — Ponta a ponta](mqtt/Q4-PONTA-A-PONTA.md) |
-| Q5 | Uso (Claude/Codex) e aprovação de agentes também por MQTT, sem consultas HTTP periódicas | CPQ5 | Condicional a CPQ4 | [Q5 — Uso e agentes](mqtt/Q5-USO-E-AGENTES.md) |
+| Q5 | Uso e agentes por MQTT — **movida para a [P5](vibepulse/P5-QUALQUER-REDE.md)** da etapa [VibePulse](VIBEPULSE.md), que amplia o escopo | CPQ5 | Substituída pela P5 (27/11) | [Q5 — Uso e agentes](mqtt/Q5-USO-E-AGENTES.md) |
 
 ## Regras da etapa
 - Nenhuma senha do broker, chave da sala ou token vai para o git (sdkconfig, secrets do coucou e armazenamento seguro do app).

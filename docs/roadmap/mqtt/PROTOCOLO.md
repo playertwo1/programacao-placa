@@ -64,6 +64,32 @@ O mesmo contrato que o Segunda Mente já usa com o Lumen (`lib/data/services/tod
 - Um aparelho que já publicou ou recebeu uma tarefa e, ao reconectar, não recebe retida dela, trata como apagada em outro aparelho. Trava: se nenhuma retida chegar, ou se sumiria mais da metade da lista (e mais de 3), não apaga nada e republica (o broker provavelmente perdeu as retidas).
 - Limite da placa: 32 tarefas; acima disso a placa ignora as mais antigas concluídas.
 
+## Agentes e cotas (etapa P, ideias do VibePulse)
+
+Lógica adaptada do [VibePulse](https://github.com/niclasvestlund-YT/vibepulse) (MIT, © 2026 Niclas Vestlund). Quem publica é o Lumen; a placa e o celular só exibem e respondem. Tudo cifrado no envelope acima.
+
+| Tópico | Quem publica | Retido | Conteúdo |
+|---|---|---|---|
+| `sm/<sala>/pc/agentes/status` | lumen | sim | snapshot v2 (abaixo), a cada mudança e no máximo 1 por segundo |
+| `sm/<sala>/pc/agentes/pedido` | lumen | sim | pedido pendente mais antigo (abaixo); **payload vazio** quando não há nenhum |
+| `sm/<sala>/pc/agentes/decisao` | placa ou celular | não | `{"request_id","view_sha256","verdict":"approve"\|"deny"\|"terminal","ts"}` |
+| `sm/<sala>/pc/uso` | lumen | sim | mesmos campos de `/api/tokens` + previsão e semanal do modelo mais pesado |
+| `sm/<sala>/pc/max-tracker` | lumen | sim | JSON v1 do Max Tracker, quando muda (no máximo 1 a cada 5 min) |
+
+**Snapshot de agentes (v2):** `{"v":2,"seq":N,"agents":{"claude":{"active_count":n,"jobs":[{"task_id","state","project","activity","model","effort","updated_ms"}]},"codex":{...}}}`. `state` ∈ `working`, `waiting`, `done`, `error`, `unknown`; `updated_ms` é idade em ms. Ativo = `working`, ou `waiting`/`error` com idade ≤ 120 s. No máximo 4 jobs por provedor; só o nome da pasta do projeto, nunca o caminho.
+
+**Pedido pendente:** `{"request_id","provider":"claude"|"codex","kind":"question"|"permission","project","expires_at","hold_ms","view_sha256","can_approve","title","subtitle","prompt","options_total","tool"}`. Textos cortados em 96/64/64 bytes; `expires_at` em segundos Unix. Quem recebe ignora pedido vencido.
+
+**Regras da decisão (no Lumen):**
+- só vale para o `request_id` pendente, com o mesmo `view_sha256` (SHA-256 do JSON canônico da view), `ts` a ±90 s e uso único;
+- `approve` só com `can_approve`; silêncio, `terminal` ou vencimento devolvem a pergunta ao terminal, **nunca aprovam**;
+- `can_approve` só quando:
+  - **pergunta do Claude:** uma questão, sem múltipla escolha, e uma opção marcada `(recommended)` pelo próprio agente;
+  - **pergunta do Codex:** 2 ou 3 opções e exatamente uma recomendada;
+  - **permissão do Codex:** a faixa de comandos seguros (leitura, testes e builds sem metacaracteres de shell).
+
+**Previsão (em `pc/uso`):** `claudeForecastState`/`codexForecastState` ∈ `collecting`, `unavailable`, `at_reset`, `exhausts`; com `...PctAtReset`, `...PaceFactor`, `...At`, `...OffsetMin` (negativo = acaba antes do reset). Semanal do modelo mais pesado: `claudeModelWeekPct`, `claudeModelWeekResetMin`, `claudeModelWeekLabel`.
+
 ## O que fica fora do MQTT
 
 - **Voz pelo PC** (`/v1/voice`, WAV de dezenas de KB): continua HTTP na rede local até haver motivo para mudar.
