@@ -1,5 +1,7 @@
 # V7 — Ponte com o celular
 
+> **Atualização 27/11/2026:** a ponte Bluetooth LE foi removida da placa e substituída pelo MQTT ([roadmap MQTT](../MQTT.md), Q1/Q3; no app, F17 com a decisão D-082). As subfases abaixo ficam como histórico; os checkpoints presenciais delas não serão feitos.
+
 **Estado:** Em andamento (V7.1–V7.7 implementadas no firmware da placa e validadas com Wi-Fi + TLS ativos na `COM7`; falta cliente BLE no app Android externo `segundamente` e teste presencial CP7). **Checkpoint:** CP7. **Índice:** [ASSISTENTE-DE-VOZ](../ASSISTENTE-DE-VOZ.md).
 
 **Resultado:** com o celular perto, a placa conversa com o Segunda Mente por Bluetooth LE: as tarefas vão e voltam entre a placa e o app, as notificações do celular aparecem na placa e a placa pode ser configurada pelo app (D36 a D40).

@@ -1,5 +1,7 @@
 # V5 — Persona e memória
 
+> **Atualização 27/11/2026:** só o Mochi existe. As personas Sprout, Peach e Nimbus e a ferramenta `trocar_personagem` saíram na revisão ([R0](../firmware/R0-REVISAO-APLICADA.md)); a escolha de nome do CP5 está fechada em Mochi.
+
 **Estado:** Implementada e validada via USB/reboot; CP5 aguardando aprovação do nome e teste presencial do usuário. **Checkpoint:** CP5. **Índice:** [ASSISTENTE-DE-VOZ](../ASSISTENTE-DE-VOZ.md).
 
 **Resultado:** o assistente tem um personagem no estilo das personas da Segunda Mente e lembra das conversas anteriores, mesmo depois de reiniciar.

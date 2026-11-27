@@ -1,5 +1,7 @@
 # V6 — Ponte com o Lumen
 
+> **Atualização 27/11/2026:** o pareamento por código, a sincronização de tarefas pela rede local e a sala `/v1/bridge` do relay foram substituídos pelo MQTT ([roadmap MQTT](../MQTT.md), Q1/Q2). Continuam valendo a voz pela rede local (`/v1/voice`, agora com bearer derivado da chave da sala) e o painel de uso.
+
 **Estado:** Em andamento (V6.1–V6.6 implementadas neste repositório e validadas em loopback na `COM7` + `--self-test`; falta integração opcional no binário nativo do Lumen e teste acústico/presencial CP6). **Checkpoint:** CP6. **Índice:** [ASSISTENTE-DE-VOZ](../ASSISTENTE-DE-VOZ.md).
 
 **Resultado:** com o Lumen acessível (mesma rede ou pelo relay), a placa usa a ponte: o Lumen gera a voz e a resposta toca no alto-falante da placa, e as tarefas chegam ao Lumen (e dele ao celular). Sem o Lumen, tudo continua funcionando sozinho (D15, D16, D17, D25, D27).
