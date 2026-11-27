@@ -8,6 +8,7 @@ A placa já fala MQTT (fase Q1, firmware em `C:\Users\notefael\projetos\esp32-s3
 
 1. `C:\Users\notefael\projetos\esp32-s3-amoled-2-16\docs\roadmap\mqtt\PROTOCOLO.md`: o contrato. É a fonte da verdade.
 2. `C:\Users\notefael\projetos\esp32-s3-amoled-2-16\docs\roadmap\mqtt\Q2-LUMEN.md`: as subfases Q2.1 a Q2.7 e o aceite.
+   O mesmo trabalho está detalhado no próprio coucou em `docs/roadmap/l10-placa-mqtt.md` (L10.1 a L10.5; L10.6 e L10.7 ficam para depois). Marque as caixas da L10 conforme concluir, com a evidência.
 3. `AGENTS.md` do coucou: idioma (frases novas de interface só em pt-BR na Fase L), testes e regras de git.
 4. O código atual da ponte, em `windows/src-tauri/src/esp32_bridge/`:
    - `mod.rs` (861 linhas): runtime, pareamento, `run_relay_tick` e comandos Tauri.
