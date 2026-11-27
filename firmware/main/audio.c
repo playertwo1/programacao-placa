@@ -57,7 +57,18 @@ static int level_from_samples(const int16_t *x, int n)
 static void play(const int16_t *data, int samples)
 {
     s_state = AUDIO_PLAYING;
-    esp_codec_dev_write(s_spk, (void *)data, samples * sizeof(int16_t));
+    // Escreve em blocos de ~80 ms para nunca estourar o timeout interno do esp_codec_dev_write/I2S
+    const int step = CHUNK_SAMPLES * 4;
+    int off = 0;
+    while (off < samples) {
+        int n = samples - off;
+        if (n > step) n = step;
+        if (esp_codec_dev_write(s_spk, (void *)(data + off), n * sizeof(int16_t)) != ESP_CODEC_DEV_OK) {
+            ESP_LOGW(TAG, "falha esp_codec_dev_write em %d/%d", off, samples);
+            break;
+        }
+        off += n;
+    }
     // Envia 40 ms de zeros para drenar o DMA I2S sem clique/estalo no alto-falante
     esp_codec_dev_write(s_spk, (void *)s_silence_flush, sizeof(s_silence_flush));
     s_state = AUDIO_IDLE;

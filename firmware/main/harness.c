@@ -589,6 +589,24 @@ static void handle_line(const char *line)
     } else if (strncmp(line, "ask ", 4) == 0) {
         if (ai_ask_text(line + 4)) usj_printf("OK ask\n");
         else usj_printf("ERR busy_or_off\n");
+    } else if (sscanf(line, "play_pcm %d %d", &x1, &y1) == 2 && x1 > 0 && x1 <= 1200000 && y1 >= 8000 && y1 <= 48000) {
+        uint8_t *buf = heap_caps_malloc((size_t)x1, MALLOC_CAP_SPIRAM);
+        if (!buf) {
+            usj_printf("ERR oom\n");
+            return;
+        }
+        usj_printf("READY\n");
+        int got = 0;
+        int64_t deadline = esp_timer_get_time() + 15000000LL;
+        while (got < x1 && esp_timer_get_time() < deadline) {
+            int rem = x1 - got;
+            int n = usb_serial_jtag_read_bytes(buf + got, rem > 1024 ? 1024 : rem, pdMS_TO_TICKS(100));
+            if (n > 0) got += n;
+        }
+        bool ok = (got == x1) && audio_play_pcm16((const int16_t *)buf, got / 2, y1);
+        free(buf);
+        if (ok) usj_printf("OK play_pcm %d %d\n", got, y1);
+        else usj_printf("ERR play_pcm got=%d\n", got);
     } else if (strcmp(line, "mochi off") == 0) {
         bsp_display_lock(-1);
         mochi_showcase_close();
