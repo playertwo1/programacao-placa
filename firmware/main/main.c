@@ -326,10 +326,9 @@ static void on_idle_touch(lv_event_t *e)
         s_swipe_valid = false;
         int dx = pt.x - s_swipe_start.x;
         int dy = pt.y - s_swipe_start.y;
-        if (abs(dx) >= 90 && abs(dy) <= 80) {
+        if (dx <= -90 && abs(dy) <= 80) {
             s_swipe_consumed = true;
-            if (dx < 0) hub_usage_ui_open();
-            else        hub_pair_ui_open();
+            hub_usage_ui_open();
         } else if (dy >= 90 && abs(dx) <= 80) {
             s_swipe_consumed = true;
             settings_ui_open();

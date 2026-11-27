@@ -72,7 +72,7 @@ struct DomeAnim {
 
     // Coreografia autônoma no idle
     IdleMood idle_mood = IDLE_CENTER;
-    float idle_timer = 2.6f;
+    float idle_timer = 10.0f;
     float idle_elapsed = 0.0f;
     uint32_t rng = 0x5A17C3E1u;
 };
@@ -109,19 +109,16 @@ void pick_next_idle_mood(DomeAnim &a, bool force_advance)
     const float frac = static_cast<float>(next_rand(a.rng) & 0xFFu) / 255.0f;
     switch (next) {
     case IDLE_SLEEPY_NAP:
-        a.idle_timer = 5.2f + frac * 2.5f;  // Cochilo um pouco mais longo
+        a.idle_timer = 12.0f + frac * 8.0f;  // 12s .. 20s cochilo suave
         break;
     case IDLE_YAWN:
-        a.idle_timer = 2.2f;                // Bocejo curto e natural
+        a.idle_timer = 2.6f;                 // Bocejo curto natural
         break;
     case IDLE_WINK_LEFT:
-        a.idle_timer = 1.9f + frac * 0.7f;  // Piscadinha expressiva
-        break;
-    case IDLE_HAPPY_ARCS:
-        a.idle_timer = 2.6f + frac * 1.2f;
+        a.idle_timer = 3.0f + frac * 1.0f;   // Piscadinha natural
         break;
     default:
-        a.idle_timer = 2.4f + frac * 2.2f;  // 2.4s .. 4.6s por olhar
+        a.idle_timer = 10.0f + frac * 10.0f; // 10s .. 20s entre mudanças
         break;
     }
 }
