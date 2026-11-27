@@ -1,23 +1,79 @@
 #include "tasks_ui.h"
+#include <ctype.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include "cJSON.h"
 #include "esp_attr.h"
+#include "esp_log.h"
+#include "esp_timer.h"
 #include "fonts.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "lvgl.h"
+#include "nvs.h"
 
 #define MAX_TASKS 32
+#define NVS_NS    "tasks"
+#define NVS_KEY   "list"
 
 typedef struct {
+    uint32_t id;
     char title[96];
     bool done;
 } task_item_t;
 
+static const char *TAG = "tasks";
+
 static EXT_RAM_BSS_ATTR task_item_t s_tasks[MAX_TASKS];
 static int s_count = 0;
+static uint32_t s_next_id = 1;
+static SemaphoreHandle_t s_lock;
+static esp_timer_handle_t s_save_timer;
+static volatile bool s_ui_dirty = false;
 
 static lv_obj_t *s_panel = NULL;
 static lv_obj_t *s_sub = NULL;
 static lv_obj_t *s_list = NULL;
+
+static void on_save_timer(void *arg)
+{
+    (void)arg;
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return;
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    cJSON_AddNumberToObject(root, "next", (double)s_next_id);
+    cJSON *arr = cJSON_AddArrayToObject(root, "items");
+    for (int i = 0; i < s_count; i++) {
+        cJSON *it = cJSON_CreateObject();
+        cJSON_AddNumberToObject(it, "i", (double)s_tasks[i].id);
+        cJSON_AddNumberToObject(it, "d", s_tasks[i].done ? 1 : 0);
+        cJSON_AddStringToObject(it, "t", s_tasks[i].title);
+        cJSON_AddItemToArray(arr, it);
+    }
+    xSemaphoreGive(s_lock);
+
+    char *json = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!json) return;
+
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_str(h, NVS_KEY, json);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    free(json);
+}
+
+static void schedule_save(void)
+{
+    if (s_save_timer) {
+        (void)esp_timer_stop(s_save_timer);
+        esp_timer_start_once(s_save_timer, 80000);
+    }
+}
 
 static lv_obj_t *make_label(lv_obj_t *parent, const lv_font_t *font, uint32_t hex, const char *text)
 {
@@ -68,49 +124,258 @@ static void on_back(lv_event_t *e)
 static void on_row_click(lv_event_t *e)
 {
     int i = (int)(intptr_t)lv_event_get_user_data(e);
-    if (i < 0 || i >= s_count) return;
-
+    bool done_now = false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (i < 0 || i >= s_count) {
+        xSemaphoreGive(s_lock);
+        return;
+    }
     s_tasks[i].done = !s_tasks[i].done;
+    done_now = s_tasks[i].done;
+    xSemaphoreGive(s_lock);
+    schedule_save();
 
     lv_obj_t *row = lv_event_get_current_target(e);
     lv_obj_t *box = lv_obj_get_child(row, 0);
     lv_obj_t *check = lv_obj_get_child(box, 0);
     lv_obj_t *lbl = lv_obj_get_child(row, 1);
-    apply_row_state(box, check, lbl, s_tasks[i].done);
+    apply_row_state(box, check, lbl, done_now);
     update_subtitle();
 }
 
 void tasks_init(void)
 {
+    if (!s_lock) s_lock = xSemaphoreCreateMutex();
+    if (!s_save_timer) {
+        const esp_timer_create_args_t args = {
+            .callback = on_save_timer,
+            .arg = NULL,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "tasks_save",
+            .skip_unhandled_events = false,
+        };
+        esp_timer_create(&args, &s_save_timer);
+    }
+
     s_count = 0;
-    tasks_add("Comprar café e pão na padaria");
-    tasks_add("Revisar anotações da reunião");
-    tasks_add("Regar as plantas da varanda");
-    tasks_add("Pagar a conta de energia");
-    tasks_add("Confirmar consulta médica às 15h");
+    s_next_id = 1;
+
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) return;
+
+    size_t len = 0;
+    if (nvs_get_str(h, NVS_KEY, NULL, &len) == ESP_OK && len > 1 && len < 8192) {
+        char *json = malloc(len);
+        if (json && nvs_get_str(h, NVS_KEY, json, &len) == ESP_OK) {
+            cJSON *root = cJSON_Parse(json);
+            if (root) {
+                cJSON *nxt = cJSON_GetObjectItem(root, "next");
+                if (cJSON_IsNumber(nxt) && nxt->valuedouble >= 1) {
+                    s_next_id = (uint32_t)nxt->valuedouble;
+                }
+                cJSON *arr = cJSON_GetObjectItem(root, "items");
+                if (cJSON_IsArray(arr)) {
+                    int n = cJSON_GetArraySize(arr);
+                    for (int i = 0; i < n && s_count < MAX_TASKS; i++) {
+                        cJSON *it = cJSON_GetArrayItem(arr, i);
+                        const char *t = cJSON_GetStringValue(cJSON_GetObjectItem(it, "t"));
+                        cJSON *d = cJSON_GetObjectItem(it, "d");
+                        cJSON *id = cJSON_GetObjectItem(it, "i");
+                        if (t && t[0]) {
+                            uint32_t tid = (cJSON_IsNumber(id) && id->valuedouble >= 1)
+                                               ? (uint32_t)id->valuedouble
+                                               : s_next_id++;
+                            if (tid >= s_next_id) s_next_id = tid + 1;
+                            s_tasks[s_count].id = tid;
+                            s_tasks[s_count].done = cJSON_IsNumber(d) && d->valueint != 0;
+                            strlcpy(s_tasks[s_count].title, t, sizeof(s_tasks[s_count].title));
+                            s_count++;
+                        }
+                    }
+                }
+                cJSON_Delete(root);
+            }
+        }
+        free(json);
+    }
+    nvs_close(h);
+    ESP_LOGI(TAG, "tarefas carregadas da NVS: %d (pendentes %d)", s_count, tasks_pending_count());
 }
 
 int tasks_pending_count(void)
 {
+    if (!s_lock) return 0;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
     int pending = 0;
     for (int i = 0; i < s_count; i++) {
         if (!s_tasks[i].done) pending++;
     }
+    xSemaphoreGive(s_lock);
     return pending;
 }
 
 int tasks_total_count(void)
 {
-    return s_count;
+    if (!s_lock) return s_count;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    int tot = s_count;
+    xSemaphoreGive(s_lock);
+    return tot;
 }
 
 bool tasks_add(const char *title)
 {
-    if (s_count >= MAX_TASKS || !title || !title[0]) return false;
-    strlcpy(s_tasks[s_count].title, title, sizeof(s_tasks[s_count].title));
+    if (!title || !title[0] || !s_lock) return false;
+    while (*title == ' ') title++;
+    if (!*title) return false;
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_count >= MAX_TASKS) {
+        xSemaphoreGive(s_lock);
+        return false;
+    }
+    s_tasks[s_count].id = s_next_id++;
     s_tasks[s_count].done = false;
+    strlcpy(s_tasks[s_count].title, title, sizeof(s_tasks[s_count].title));
     s_count++;
+    s_ui_dirty = true;
+    xSemaphoreGive(s_lock);
+    schedule_save();
     return true;
+}
+
+static void normalize_pt(const char *in, char *out, size_t out_sz)
+{
+    size_t j = 0;
+    bool prev_sp = true;
+    for (size_t i = 0; in[i] && j + 1 < out_sz; i++) {
+        unsigned char c = (unsigned char)in[i];
+        char ch = 0;
+        if (c == 0xC3 && in[i + 1]) {
+            unsigned char n = (unsigned char)in[++i];
+            if ((n >= 0xA0 && n <= 0xA5) || (n >= 0x80 && n <= 0x85)) ch = 'a';
+            else if (n == 0xA7 || n == 0x87) ch = 'c';
+            else if ((n >= 0xA8 && n <= 0xAB) || (n >= 0x88 && n <= 0x8B)) ch = 'e';
+            else if ((n >= 0xAC && n <= 0xAF) || (n >= 0x8C && n <= 0x8F)) ch = 'i';
+            else if ((n >= 0xB2 && n <= 0xB6) || (n >= 0x92 && n <= 0x96)) ch = 'o';
+            else if ((n >= 0xB9 && n <= 0xBC) || (n >= 0x99 && n <= 0x9C)) ch = 'u';
+        } else if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            if (!prev_sp) {
+                out[j++] = ' ';
+                prev_sp = true;
+            }
+            continue;
+        } else {
+            ch = (char)tolower(c);
+        }
+        if (ch) {
+            out[j++] = ch;
+            prev_sp = false;
+        }
+    }
+    if (j > 0 && out[j - 1] == ' ') j--;
+    out[j] = '\0';
+}
+
+static bool is_digits_only(const char *s)
+{
+    if (!s || !*s) return false;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9') return false;
+    }
+    return true;
+}
+
+bool tasks_complete_match(const char *query, char *matched_title, size_t len)
+{
+    if (matched_title && len > 0) matched_title[0] = '\0';
+    if (!query || !query[0] || !s_lock) return false;
+
+    char qnorm[96];
+    normalize_pt(query, qnorm, sizeof(qnorm));
+    if (!qnorm[0]) return false;
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    int hit = -1;
+    if (is_digits_only(qnorm)) {
+        int idx = atoi(qnorm) - 1;
+        if (idx >= 0 && idx < s_count) hit = idx;
+    }
+    if (hit < 0) {
+        char tnorm[96];
+        for (int pass = 0; pass < 2 && hit < 0; pass++) {
+            for (int i = 0; i < s_count; i++) {
+                if (pass == 0 && s_tasks[i].done) continue;
+                normalize_pt(s_tasks[i].title, tnorm, sizeof(tnorm));
+                if (strstr(tnorm, qnorm) != NULL) {
+                    hit = i;
+                    break;
+                }
+            }
+        }
+    }
+    if (hit >= 0) {
+        s_tasks[hit].done = true;
+        if (matched_title && len > 0) strlcpy(matched_title, s_tasks[hit].title, len);
+        s_ui_dirty = true;
+    }
+    xSemaphoreGive(s_lock);
+    if (hit >= 0) schedule_save();
+    return hit >= 0;
+}
+
+void tasks_format_for_prompt(char *buf, size_t len)
+{
+    if (!buf || len == 0) return;
+    buf[0] = '\0';
+    if (!s_lock) return;
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_count == 0) {
+        strlcpy(buf, "Nenhuma tarefa cadastrada.", len);
+        xSemaphoreGive(s_lock);
+        return;
+    }
+    size_t pos = 0;
+    for (int i = 0; i < s_count && pos + 16 < len; i++) {
+        int n = snprintf(buf + pos, len - pos, "%s%d. [%c] %s",
+                         pos ? "\n" : "", i + 1,
+                         s_tasks[i].done ? 'x' : ' ', s_tasks[i].title);
+        if (n <= 0 || (size_t)n >= len - pos) break;
+        pos += (size_t)n;
+    }
+    xSemaphoreGive(s_lock);
+}
+
+int tasks_dump_lines(char *buf, size_t len)
+{
+    if (!buf || len == 0) return 0;
+    buf[0] = '\0';
+    if (!s_lock) return 0;
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    size_t pos = 0;
+    for (int i = 0; i < s_count && pos + 16 < len; i++) {
+        int n = snprintf(buf + pos, len - pos, "!TASK %lu %d %s\n",
+                         (unsigned long)s_tasks[i].id,
+                         s_tasks[i].done ? 1 : 0, s_tasks[i].title);
+        if (n <= 0 || (size_t)n >= len - pos) break;
+        pos += (size_t)n;
+    }
+    int tot = s_count;
+    xSemaphoreGive(s_lock);
+    return tot;
+}
+
+void tasks_clear_all(void)
+{
+    if (!s_lock) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_count = 0;
+    s_next_id = 1;
+    s_ui_dirty = true;
+    xSemaphoreGive(s_lock);
+    schedule_save();
 }
 
 void tasks_ui_open(void)
@@ -154,7 +419,10 @@ void tasks_ui_open(void)
     lv_obj_set_flex_flow(s_list, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(s_list, 0, 0);
 
-    if (s_count == 0) {
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    int n = s_count;
+    if (n == 0) {
+        xSemaphoreGive(s_lock);
         lv_obj_set_flex_align(s_list, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         lv_obj_t *e1 = make_label(s_list, &font_inter_24, 0xF3EEE6, "Nenhuma tarefa pendente");
         lv_obj_set_style_pad_bottom(e1, 8, 0);
@@ -162,7 +430,12 @@ void tasks_ui_open(void)
         return;
     }
 
-    for (int i = 0; i < s_count; i++) {
+    for (int i = 0; i < n; i++) {
+        char title_copy[96];
+        bool done_copy = s_tasks[i].done;
+        strlcpy(title_copy, s_tasks[i].title, sizeof(title_copy));
+        xSemaphoreGive(s_lock);
+
         lv_obj_t *row = lv_obj_create(s_list);
         lv_obj_remove_style_all(row);
         lv_obj_set_size(row, 432, LV_SIZE_CONTENT);
@@ -196,12 +469,14 @@ void tasks_ui_open(void)
         lv_obj_set_style_text_font(check, &font_inter_20, 0);
         lv_obj_set_style_text_color(check, lv_color_black(), 0);
 
-        lv_obj_t *lbl = make_label(row, &font_inter_24, 0xF3EEE6, s_tasks[i].title);
+        lv_obj_t *lbl = make_label(row, &font_inter_24, 0xF3EEE6, title_copy);
         lv_obj_set_width(lbl, 370);
         lv_label_set_long_mode(lbl, LV_LABEL_LONG_MODE_WRAP);
 
-        apply_row_state(box, check, lbl, s_tasks[i].done);
+        apply_row_state(box, check, lbl, done_copy);
+        xSemaphoreTake(s_lock, portMAX_DELAY);
     }
+    xSemaphoreGive(s_lock);
 }
 
 void tasks_ui_close(void)
@@ -215,4 +490,14 @@ void tasks_ui_close(void)
 bool tasks_ui_is_open(void)
 {
     return s_panel != NULL;
+}
+
+void tasks_ui_refresh_if_dirty(void)
+{
+    if (!s_ui_dirty) return;
+    s_ui_dirty = false;
+    if (s_panel) {
+        tasks_ui_close();
+        tasks_ui_open();
+    }
 }

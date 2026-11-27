@@ -12,7 +12,7 @@ import zlib
 import serial
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-PROTOCOL_PREFIXES = ("OK ", "ERR ", "!SNAP ", "!ENDSNAP", "!TIMING ")
+PROTOCOL_PREFIXES = ("OK ", "ERR ", "!SNAP ", "!ENDSNAP", "!TIMING ", "!TASK ", "!MEM ")
 
 
 def open_serial(port: str, timeout: float) -> serial.Serial:
@@ -325,6 +325,10 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("sd", help="Send !sd and check SD card status")
     subparsers.add_parser("state", help="Send !state and print audio/ai/gpio18/memory state")
     subparsers.add_parser("timings", help="Send !timings and print recorded conversation timings")
+    tasks_p = subparsers.add_parser("tasks", help="List or clear persistent tasks on the board")
+    tasks_p.add_argument("action", nargs="?", choices=("list", "clear"), default="list")
+    mem_p = subparsers.add_parser("memories", help="List, test prune, or clear persistent memories")
+    mem_p.add_argument("action", nargs="?", choices=("list", "clear", "test_prune"), default="list")
 
     ask_p = subparsers.add_parser("ask", help="Send !ask <prompt> and print response")
     ask_p.add_argument("prompt", type=str, help="Question text to send")
@@ -336,7 +340,7 @@ def build_parser() -> argparse.ArgumentParser:
     ui_p = subparsers.add_parser("ui", help="Send !ui <mode> to force or reset UI mode")
     ui_p.add_argument(
         "mode",
-        choices=("idle", "listening", "thinking", "speaking", "tasks", "err_wifi", "err_ai", "err_limit", "auto"),
+        choices=("idle", "listening", "thinking", "speaking", "tasks", "task_added", "err_wifi", "err_ai", "err_limit", "auto"),
         help="Target UI mode",
     )
 
@@ -406,6 +410,24 @@ def main(argv: list[str] | None = None) -> int:
                 line = read_protocol_line(ser, deadline)
                 print(line)
                 if line.startswith("OK timings "):
+                    break
+        elif args.command == "tasks":
+            cmd = "!tasks clear" if args.action == "clear" else "!tasks"
+            send_command(ser, cmd)
+            deadline = time.monotonic() + args.timeout
+            while True:
+                line = read_protocol_line(ser, deadline)
+                print(line)
+                if line.startswith("OK tasks"):
+                    break
+        elif args.command == "memories":
+            cmd = "!memories" if args.action == "list" else f"!memories {args.action}"
+            send_command(ser, cmd)
+            deadline = time.monotonic() + args.timeout
+            while True:
+                line = read_protocol_line(ser, deadline)
+                print(line)
+                if line.startswith("OK memories"):
                     break
         elif args.command == "ask":
             send_command(ser, f"!ask {prompt_clean}")

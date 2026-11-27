@@ -27,6 +27,12 @@ typedef struct {
 // Copia os últimos registros de tempos (até max_out) em ordem cronológica.
 int ai_timings_get(ai_timing_t *out, int max_out);
 
+// Se a última resposta anotou alguma tarefa, copia o título e retorna true.
+bool ai_last_added_task(char *out_title, size_t len);
+
+// Indica se a tarefa está gerando/gravando o resumo pós-conversa.
+bool ai_memory_busy(void);
+
 // Liga a tarefa do assistente. Devolve false se não houver token configurado.
 bool ai_start(void);
 

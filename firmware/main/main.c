@@ -18,6 +18,7 @@
 #include "battery.h"
 #include "fonts.h"
 #include "harness.h"
+#include "memory.h"
 #include "mochi_ui.h"
 #include "net.h"
 #include "tasks_ui.h"
@@ -55,6 +56,7 @@ typedef enum {
     VIEW_TRANSCRIBING,
     VIEW_THINKING,
     VIEW_SPEAKING,
+    VIEW_TASK_ADDED,
     VIEW_ERR_WIFI,
     VIEW_ERR_AI,
     VIEW_ERR_LIMIT,
@@ -80,9 +82,10 @@ static int64_t s_short_hold_us = 0;
 static bool s_short_hint_shown = false;
 
 static lv_obj_t *s_face;
-static lv_obj_t *s_idle_view, *s_active_view, *s_err_view;
+static lv_obj_t *s_idle_view, *s_active_view, *s_task_view, *s_err_view;
 static lv_obj_t *s_wifi, *s_batt, *s_clock, *s_date, *s_hint, *s_tasks_lbl;
 static lv_obj_t *s_act_badge, *s_act_title, *s_meter, *s_act_scroll, *s_act_body, *s_act_foot_btn, *s_act_foot_lbl, *s_act_talk_btn;
+static lv_obj_t *s_task_added_title, *s_task_added_sub;
 static lv_obj_t *s_err_icon, *s_err_title, *s_err_msg, *s_err_btn1, *s_err_btn1_lbl, *s_err_btn2;
 
 static EXT_RAM_BSS_ATTR char s_heard[512], s_answer[2048], s_last_body[2048];
@@ -305,6 +308,23 @@ static void on_err_btn2(lv_event_t *e)
     refresh_ui(NULL);
 }
 
+static void on_task_added_view(lv_event_t *e)
+{
+    (void)e;
+    s_dismissed = true;
+    s_preview = UI_PREVIEW_NONE;
+    refresh_ui(NULL);
+    tasks_ui_open();
+}
+
+static void on_task_added_close(lv_event_t *e)
+{
+    (void)e;
+    s_dismissed = true;
+    s_preview = UI_PREVIEW_NONE;
+    refresh_ui(NULL);
+}
+
 static void update_idle_widgets(bool preview_idle)
 {
     static const char *dias[] = {"dom", "seg", "ter", "qua", "qui", "sex", "sáb"};
@@ -411,9 +431,10 @@ static view_mode_t resolve_view_mode(audio_state_t ast, ai_state_t st)
     case UI_PREVIEW_LISTENING: return VIEW_LISTENING;
     case UI_PREVIEW_THINKING:  return VIEW_THINKING;
     case UI_PREVIEW_SPEAKING:  return VIEW_SPEAKING;
-    case UI_PREVIEW_ERR_WIFI:  return VIEW_ERR_WIFI;
-    case UI_PREVIEW_ERR_AI:    return VIEW_ERR_AI;
-    case UI_PREVIEW_ERR_LIMIT: return VIEW_ERR_LIMIT;
+    case UI_PREVIEW_ERR_WIFI:   return VIEW_ERR_WIFI;
+    case UI_PREVIEW_ERR_AI:     return VIEW_ERR_AI;
+    case UI_PREVIEW_ERR_LIMIT:  return VIEW_ERR_LIMIT;
+    case UI_PREVIEW_TASK_ADDED: return VIEW_TASK_ADDED;
     default: break;
     }
 
@@ -421,7 +442,12 @@ static view_mode_t resolve_view_mode(audio_state_t ast, ai_state_t st)
     if (ast == AUDIO_RECORDING) return VIEW_LISTENING;
     if (st == AI_TRANSCRIBING) return VIEW_TRANSCRIBING;
     if (st == AI_THINKING) return VIEW_THINKING;
-    if (st == AI_SPEAKING || (st == AI_DONE && !s_dismissed)) return VIEW_SPEAKING;
+    if (st == AI_SPEAKING) return VIEW_SPEAKING;
+    if (st == AI_DONE && !s_dismissed) {
+        char added[96];
+        if (ai_last_added_task(added, sizeof(added))) return VIEW_TASK_ADDED;
+        return VIEW_SPEAKING;
+    }
     if (st == AI_ERROR && !s_dismissed) {
         ai_texts(s_heard, sizeof(s_heard), s_answer, sizeof(s_answer));
         if (strstr(s_answer, "Limite") || strstr(s_answer, "limite")) {
@@ -437,6 +463,7 @@ static void refresh_ui(lv_timer_t *t)
     (void)t;
     if (!s_idle_view) return;
     if (t != NULL) poll_hold_inputs();
+    tasks_ui_refresh_if_dirty();
 
     audio_state_t ast = audio_state();
     ai_state_t st = ai_state();
@@ -476,12 +503,14 @@ static void refresh_ui(lv_timer_t *t)
 
     bool is_idle = (mode == VIEW_IDLE);
     bool is_err = (mode == VIEW_ERR_WIFI || mode == VIEW_ERR_AI || mode == VIEW_ERR_LIMIT);
-    bool is_act = (!is_idle && !is_err);
+    bool is_task = (mode == VIEW_TASK_ADDED);
+    bool is_act = (!is_idle && !is_err && !is_task);
 
     set_visible(s_idle_view, is_idle);
     set_visible(s_active_view, is_act);
+    set_visible(s_task_view, is_task);
     set_visible(s_err_view, is_err);
-    set_visible(s_face, !is_err);
+    set_visible(s_face, !is_err && !is_task);
 
     if (is_idle) {
         if (mode_changed) lv_obj_set_pos(s_face, 24, 108);
@@ -583,6 +612,20 @@ static void refresh_ui(lv_timer_t *t)
             set_active_body(ans, COL_IVORY, mode_changed, st == AI_SPEAKING);
             lv_label_set_text(s_act_foot_lbl, show_talk_again ? "Voltar"
                               : (st == AI_SPEAKING ? "Respondendo..." : "Voltar ao descanso"));
+        }
+        return;
+    }
+
+    if (is_task) {
+        if (s_preview == UI_PREVIEW_TASK_ADDED) {
+            lv_label_set_text(s_task_added_title, "Comprar leite");
+            lv_label_set_text(s_task_added_sub, "Adicionada à lista de tarefas");
+        } else {
+            char added[96];
+            ai_last_added_task(added, sizeof(added));
+            ai_texts(s_heard, sizeof(s_heard), s_answer, sizeof(s_answer));
+            lv_label_set_text(s_task_added_title, added[0] ? added : "Tarefa");
+            lv_label_set_text(s_task_added_sub, s_answer[0] ? s_answer : "Adicionada à lista de tarefas");
         }
         return;
     }
@@ -809,6 +852,81 @@ static void build_err_view(lv_obj_t *scr)
     lv_obj_center(btn2_lbl);
 }
 
+static void build_task_view(lv_obj_t *scr)
+{
+    s_task_view = make_view(scr);
+
+    lv_obj_t *badge = lv_obj_create(s_task_view);
+    lv_obj_remove_style_all(badge);
+    lv_obj_set_size(badge, 64, 64);
+    lv_obj_align(badge, LV_ALIGN_TOP_MID, 0, 56);
+    lv_obj_set_style_radius(badge, 32, 0);
+    lv_obj_set_style_bg_color(badge, lv_color_hex(COL_BG), 0);
+    lv_obj_set_style_bg_opa(badge, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(badge, 2, 0);
+    lv_obj_set_style_border_color(badge, lv_color_hex(COL_AMBER), 0);
+    lv_obj_t *check = make_label(badge, &font_inter_24, COL_AMBER);
+    lv_label_set_text(check, LV_SYMBOL_OK);
+    lv_obj_center(check);
+
+    lv_obj_t *title = make_label(s_task_view, &font_inter_36, COL_IVORY);
+    lv_label_set_text(title, "Anotado");
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 138);
+
+    s_task_added_title = make_label(s_task_view, &font_inter_24, COL_IVORY);
+    lv_obj_set_width(s_task_added_title, 420);
+    lv_label_set_long_mode(s_task_added_title, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_align(s_task_added_title, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(s_task_added_title, LV_ALIGN_TOP_MID, 0, 194);
+
+    s_task_added_sub = make_label(s_task_view, &font_inter_20, COL_MUTED);
+    lv_obj_set_width(s_task_added_sub, 420);
+    lv_label_set_long_mode(s_task_added_sub, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_align(s_task_added_sub, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(s_task_added_sub, LV_ALIGN_TOP_MID, 0, 262);
+
+    make_divider(s_task_view, 28, 398, 424);
+
+    lv_obj_t *b_ver = lv_button_create(s_task_view);
+    lv_obj_set_size(b_ver, 148, 58);
+    lv_obj_set_pos(b_ver, 28, 412);
+    lv_obj_set_style_radius(b_ver, 18, 0);
+    lv_obj_set_style_bg_color(b_ver, lv_color_hex(COL_SURFACE), 0);
+    lv_obj_set_style_bg_opa(b_ver, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(b_ver, 1, 0);
+    lv_obj_set_style_border_color(b_ver, lv_color_hex(COL_AMBER), 0);
+    lv_obj_set_style_shadow_width(b_ver, 0, 0);
+    lv_obj_add_event_cb(b_ver, on_task_added_view, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *l_ver = make_label(b_ver, &font_inter_20, COL_AMBER);
+    lv_label_set_text(l_ver, "Ver tarefas");
+    lv_obj_center(l_ver);
+
+    lv_obj_t *b_talk = lv_button_create(s_task_view);
+    lv_obj_set_size(b_talk, 164, 58);
+    lv_obj_set_pos(b_talk, 186, 412);
+    lv_obj_set_style_radius(b_talk, 18, 0);
+    lv_obj_set_style_bg_color(b_talk, lv_color_hex(COL_SURFACE), 0);
+    lv_obj_set_style_bg_opa(b_talk, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(b_talk, 1, 0);
+    lv_obj_set_style_border_color(b_talk, lv_color_hex(COL_DIVIDER), 0);
+    lv_obj_set_style_shadow_width(b_talk, 0, 0);
+    lv_obj_add_event_cb(b_talk, on_talk_press, LV_EVENT_PRESSED, NULL);
+    lv_obj_t *l_talk = make_label(b_talk, &font_inter_20, COL_IVORY);
+    lv_label_set_text(l_talk, "Segure p/ falar");
+    lv_obj_center(l_talk);
+
+    lv_obj_t *b_close = lv_button_create(s_task_view);
+    lv_obj_remove_style_all(b_close);
+    lv_obj_set_size(b_close, 92, 58);
+    lv_obj_set_pos(b_close, 360, 412);
+    lv_obj_set_style_bg_color(b_close, lv_color_hex(COL_BG), 0);
+    lv_obj_set_style_bg_opa(b_close, LV_OPA_COVER, 0);
+    lv_obj_add_event_cb(b_close, on_task_added_close, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *l_close = make_label(b_close, &font_inter_20, COL_MUTED);
+    lv_label_set_text(l_close, "Fechar");
+    lv_obj_center(l_close);
+}
+
 static void build_ui(void)
 {
     lv_obj_t *scr = lv_screen_active();
@@ -818,6 +936,7 @@ static void build_ui(void)
 
     build_idle_view(scr);
     build_active_view(scr);
+    build_task_view(scr);
     build_err_view(scr);
 
     s_face = mochi_face_create(scr, 160);
@@ -927,6 +1046,7 @@ void app_main(void)
 
     mochi_init();
     tasks_init();
+    memory_init();
 
     bsp_display_lock(-1);
     lv_async_call(build_ui_async, NULL);

@@ -9,6 +9,7 @@ typedef enum {
     UI_PREVIEW_ERR_WIFI,
     UI_PREVIEW_ERR_AI,
     UI_PREVIEW_ERR_LIMIT,
+    UI_PREVIEW_TASK_ADDED,
 } ui_preview_mode_t;
 
 void ui_set_preview(ui_preview_mode_t mode);

@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "main.c" "audio.c" "battery.c" "net.c" "ai.c" "wifi_ui.c" "tasks_ui.c" "harness.c"
+    SRCS "main.c" "audio.c" "battery.c" "net.c" "ai.c" "wifi_ui.c" "tasks_ui.c" "memory.c" "harness.c"
          "fonts/font_inter_20.c" "fonts/font_inter_24.c"
          "fonts/font_inter_36.c" "fonts/font_inter_80.c"
          "mochi/Animator.cpp" "mochi/Character.cpp" "mochi/Input.cpp"

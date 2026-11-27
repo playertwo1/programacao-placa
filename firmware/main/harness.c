@@ -19,6 +19,7 @@
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include "fonts.h"
+#include "memory.h"
 #include "mochi_ui.h"
 #include "tasks_ui.h"
 #include "ui_state.h"
@@ -258,11 +259,50 @@ static void handle_line(const char *line)
                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                    (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
     } else if (strcmp(line, "state") == 0) {
-        usj_printf("OK state audio=%d ai=%d rec_ms=%d gpio18=%d free_int=%u min_int=%u\n",
+        usj_printf("OK state audio=%d ai=%d rec_ms=%d gpio18=%d tasks_pend=%d tasks_tot=%d mem_cnt=%d mem_busy=%d free_int=%u min_int=%u\n",
                    (int)audio_state(), (int)ai_state(), audio_record_ms(),
                    gpio_get_level(GPIO_NUM_18),
+                   tasks_pending_count(), tasks_total_count(),
+                   memory_count(), ai_memory_busy() ? 1 : 0,
                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                    (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+    } else if (strcmp(line, "tasks clear") == 0) {
+        tasks_clear_all();
+        usj_printf("OK tasks cleared\n");
+    } else if (strcmp(line, "tasks") == 0) {
+        char *buf = heap_caps_malloc(3072, MALLOC_CAP_SPIRAM);
+        int tot = buf ? tasks_dump_lines(buf, 3072) : 0;
+        if (buf && buf[0]) usj_write_all(buf, strlen(buf));
+        free(buf);
+        usj_printf("OK tasks total=%d pending=%d\n", tot, tasks_pending_count());
+    } else if (strcmp(line, "memories clear") == 0) {
+        memory_clear_all();
+        usj_printf("OK memories cleared\n");
+    } else if (strcmp(line, "memories test_prune") == 0) {
+        memory_clear_all();
+        for (int i = 1; i <= 14; i++) {
+            char item[48];
+            snprintf(item, sizeof(item), "Resumo sintético #%d para teste de poda.", i);
+            memory_add(item);
+        }
+        char *buf = heap_caps_malloc(2048, MALLOC_CAP_SPIRAM);
+        int cnt = memory_count();
+        bool prune_ok = (cnt == MEMORY_MAX_ITEMS) && buf != NULL;
+        if (prune_ok) {
+            memory_dump_lines(buf, 2048);
+            if (strstr(buf, "#1 ") || strstr(buf, "#2 ") || !strstr(buf, "#3 ") || !strstr(buf, "#14 ")) {
+                prune_ok = false;
+            }
+        }
+        free(buf);
+        memory_clear_all();
+        usj_printf("OK memories prune_ok=%d count=%d\n", prune_ok ? 1 : 0, cnt);
+    } else if (strcmp(line, "memories") == 0) {
+        char *buf = heap_caps_malloc(2048, MALLOC_CAP_SPIRAM);
+        int cnt = buf ? memory_dump_lines(buf, 2048) : 0;
+        if (buf && buf[0]) usj_write_all(buf, strlen(buf));
+        free(buf);
+        usj_printf("OK memories count=%d\n", cnt);
     } else if (strcmp(line, "timings") == 0) {
         ai_timing_t arr[16];
         int count = ai_timings_get(arr, 16);
@@ -311,6 +351,7 @@ static void handle_line(const char *line)
             {"listening", UI_PREVIEW_LISTENING},
             {"thinking", UI_PREVIEW_THINKING},
             {"speaking", UI_PREVIEW_SPEAKING},
+            {"task_added", UI_PREVIEW_TASK_ADDED},
             {"err_wifi", UI_PREVIEW_ERR_WIFI},
             {"err_ai", UI_PREVIEW_ERR_AI},
             {"err_limit", UI_PREVIEW_ERR_LIMIT},

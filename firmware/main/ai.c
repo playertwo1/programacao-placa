@@ -13,9 +13,11 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "memory.h"
 #include "mochi_ui.h"
 #include "nvs.h"
 #include "sdkconfig.h"
+#include "tasks_ui.h"
 
 // Mesmo login que a Segunda Mente usa (cliente do Codex). Portas não oficiais (D14).
 #define CLIENT_ID      "app_EMoamEEZ73f0CkXaXp7hrann"
@@ -37,7 +39,9 @@ static TaskHandle_t s_task;
 static volatile ai_state_t s_state = AI_OFF;
 static volatile int64_t s_ask_t0_us;
 static volatile int s_speech_ms;
-static EXT_RAM_BSS_ATTR char s_heard[HEARD_MAX], s_answer[ANSWER_MAX];
+static volatile bool s_mem_busy = false;
+static volatile bool s_req_pending = false;
+static EXT_RAM_BSS_ATTR char s_heard[HEARD_MAX], s_answer[ANSWER_MAX], s_added_task[96];
 static EXT_RAM_BSS_ATTR ai_timing_t s_timings[16];
 static int s_timing_total = 0;
 
@@ -106,6 +110,17 @@ int ai_timings_get(ai_timing_t *out, int max_out)
     xSemaphoreGive(s_lock);
     return n;
 }
+
+bool ai_last_added_task(char *out_title, size_t len)
+{
+    if (!out_title || len == 0 || !s_lock) return false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    strlcpy(out_title, s_added_task, len);
+    xSemaphoreGive(s_lock);
+    return out_title[0] != '\0';
+}
+
+bool ai_memory_busy(void) { return s_mem_busy; }
 
 // ---------- tokens na NVS ----------
 // "seed" guarda o token que veio do menuconfig. Se mudar (login novo), recomeça dele;
@@ -314,7 +329,7 @@ static int transcribe(void)
 
 // ---------- texto -> resposta (SSE) ----------
 
-static char *build_request(const char *heard)
+static char *build_instructions(bool with_tools)
 {
     char when[96] = "";
     time_t now = time(NULL);
@@ -323,38 +338,183 @@ static char *build_request(const char *heard)
         localtime_r(&now, &tm);
         strftime(when, sizeof(when), " Agora são %H:%M de %d/%m/%Y (horário de Brasília).", &tm);
     }
-    char instr[640];
-    const char *persona = mochi_character_name(mochi_get_character());
-    snprintf(instr, sizeof(instr),
-             "Você é %s, assistente de voz na tela quadrada da mesa do usuário, inspirado nas personas da Segunda Mente. "
-             "Fale sempre em português do Brasil, com tom simpático, natural e direto, sem enrolação. "
-             "Responda como fala curta: 1 a 3 frases (no máximo 6 só quando o assunto realmente pedir), "
-             "sem markdown, listas, asteriscos ou emojis.%s",
-             persona, when);
+    char *tasks_ctx = heap_caps_malloc(640, MALLOC_CAP_SPIRAM);
+    char *mem_ctx = heap_caps_malloc(MEMORY_CTX_MAX, MALLOC_CAP_SPIRAM);
+    char *instr = heap_caps_malloc(2560, MALLOC_CAP_SPIRAM);
+    if (!tasks_ctx || !mem_ctx || !instr) {
+        free(tasks_ctx);
+        free(mem_ctx);
+        free(instr);
+        return NULL;
+    }
+    tasks_format_for_prompt(tasks_ctx, 640);
+    memory_format_for_prompt(mem_ctx, MEMORY_CTX_MAX);
+    const char *persona = persona_card_for(mochi_get_character());
+    snprintf(instr, 2560,
+             "%s Fale sempre em português do Brasil, em 1 a 3 frases curtas (no máximo 6 só quando "
+             "o assunto realmente pedir), sem markdown, listas, asteriscos ou emojis.%s%s"
+             "\n\nTarefas atuais na placa:\n%s\n\nMemórias de conversas anteriores:\n%s",
+             persona, when,
+             with_tools
+                 ? " Use sempre as ferramentas anotar_tarefa, listar_tarefas e concluir_tarefa quando "
+                   "o usuário pedir para anotar ou lembrar de fazer algo, consultar a lista ou "
+                   "concluir/marcar uma tarefa como feita."
+                 : "",
+             tasks_ctx, mem_ctx);
+    free(tasks_ctx);
+    free(mem_ctx);
+    return instr;
+}
+
+static void add_tool_schema(cJSON *tools, const char *name, const char *desc,
+                            const char *arg_name, const char *arg_desc)
+{
+    cJSON *t = cJSON_CreateObject();
+    cJSON_AddStringToObject(t, "type", "function");
+    cJSON_AddStringToObject(t, "name", name);
+    cJSON_AddStringToObject(t, "description", desc);
+    cJSON *params = cJSON_AddObjectToObject(t, "parameters");
+    cJSON_AddStringToObject(params, "type", "object");
+    cJSON *props = cJSON_AddObjectToObject(params, "properties");
+    cJSON *req = cJSON_AddArrayToObject(params, "required");
+    if (arg_name) {
+        cJSON *p = cJSON_AddObjectToObject(props, arg_name);
+        cJSON_AddStringToObject(p, "type", "string");
+        cJSON_AddStringToObject(p, "description", arg_desc);
+        cJSON_AddItemToArray(req, cJSON_CreateString(arg_name));
+    }
+    cJSON_AddBoolToObject(params, "additionalProperties", false);
+    cJSON_AddItemToArray(tools, t);
+}
+
+static char *build_request_json(cJSON *input_arr, bool with_tools, const char *override_instr)
+{
+    char *alloc_instr = override_instr ? NULL : build_instructions(with_tools);
+    const char *instr = override_instr ? override_instr : (alloc_instr ? alloc_instr : "");
 
     cJSON *req = cJSON_CreateObject();
     cJSON_AddStringToObject(req, "model", CONFIG_CHATGPT_MODEL);
     cJSON_AddStringToObject(req, "instructions", instr);
-    cJSON *input = cJSON_AddArrayToObject(req, "input");
-    cJSON *msg = cJSON_CreateObject();
-    cJSON_AddStringToObject(msg, "role", "user");
-    cJSON *content = cJSON_AddArrayToObject(msg, "content");
-    cJSON *part = cJSON_CreateObject();
-    cJSON_AddStringToObject(part, "type", "input_text");
-    cJSON_AddStringToObject(part, "text", heard);
-    cJSON_AddItemToArray(content, part);
-    cJSON_AddItemToArray(input, msg);
+    cJSON_AddItemToObject(req, "input", cJSON_Duplicate(input_arr, 1));
+    if (with_tools) {
+        cJSON *tools = cJSON_AddArrayToObject(req, "tools");
+        add_tool_schema(tools, "anotar_tarefa",
+                        "Anota uma nova tarefa pendente na lista da placa.",
+                        "titulo", "Texto curto da tarefa, ex.: Comprar leite");
+        add_tool_schema(tools, "listar_tarefas",
+                        "Lista as tarefas atuais guardadas na placa.", NULL, NULL);
+        add_tool_schema(tools, "concluir_tarefa",
+                        "Marca uma tarefa existente como concluída pelo nome ou número.",
+                        "termo", "Parte do título ou número da tarefa");
+    }
     cJSON_AddBoolToObject(req, "stream", true);
     cJSON_AddBoolToObject(req, "store", false);
     cJSON *reasoning = cJSON_AddObjectToObject(req, "reasoning");
     cJSON_AddStringToObject(reasoning, "effort", "low");
     char *body = cJSON_PrintUnformatted(req);
     cJSON_Delete(req);
+    free(alloc_instr);
     return body;
 }
 
+typedef struct {
+    int64_t *t_first;
+    cJSON *out_items;
+    cJSON *tool_outputs;
+    int tool_calls;
+    char fallback[256];
+} sse_ctx_t;
+
+static void append_fallback(sse_ctx_t *ctx, const char *txt)
+{
+    if (!txt || !txt[0]) return;
+    if (ctx->fallback[0]) strlcat(ctx->fallback, " ", sizeof(ctx->fallback));
+    strlcat(ctx->fallback, txt, sizeof(ctx->fallback));
+}
+
+static void exec_tool_call(sse_ctx_t *ctx, cJSON *item)
+{
+    const char *call_id = cJSON_GetStringValue(cJSON_GetObjectItem(item, "call_id"));
+    const char *name = cJSON_GetStringValue(cJSON_GetObjectItem(item, "name"));
+    const char *args_str = cJSON_GetStringValue(cJSON_GetObjectItem(item, "arguments"));
+    if (!call_id || !name) return;
+
+    cJSON *fc_copy = cJSON_CreateObject();
+    cJSON_AddStringToObject(fc_copy, "type", "function_call");
+    cJSON *id_item = cJSON_GetObjectItem(item, "id");
+    if (cJSON_IsString(id_item) && id_item->valuestring[0]) {
+        cJSON_AddStringToObject(fc_copy, "id", id_item->valuestring);
+    }
+    cJSON_AddStringToObject(fc_copy, "call_id", call_id);
+    cJSON_AddStringToObject(fc_copy, "name", name);
+    cJSON_AddStringToObject(fc_copy, "arguments", args_str ? args_str : "{}");
+    cJSON_AddItemToArray(ctx->out_items, fc_copy);
+
+    cJSON *args = cJSON_Parse(args_str ? args_str : "{}");
+    cJSON *res = cJSON_CreateObject();
+    char *list_buf = heap_caps_malloc(768, MALLOC_CAP_SPIRAM);
+
+    if (strcmp(name, "anotar_tarefa") == 0) {
+        const char *titulo = args ? cJSON_GetStringValue(cJSON_GetObjectItem(args, "titulo")) : NULL;
+        bool ok = titulo && tasks_add(titulo);
+        cJSON_AddBoolToObject(res, "ok", ok);
+        if (ok) {
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            strlcpy(s_added_task, titulo, sizeof(s_added_task));
+            xSemaphoreGive(s_lock);
+            cJSON_AddStringToObject(res, "anotada", titulo);
+            cJSON_AddNumberToObject(res, "pendentes", tasks_pending_count());
+            char msg[128];
+            snprintf(msg, sizeof(msg), "Anotado: %s.", titulo);
+            append_fallback(ctx, msg);
+            ESP_LOGI(TAG, "tool anotar_tarefa: ok (pendentes=%d)", tasks_pending_count());
+        } else {
+            append_fallback(ctx, "A lista de tarefas está cheia ou vazia.");
+        }
+    } else if (strcmp(name, "listar_tarefas") == 0) {
+        if (list_buf) tasks_format_for_prompt(list_buf, 768);
+        cJSON_AddBoolToObject(res, "ok", true);
+        cJSON_AddStringToObject(res, "tarefas", list_buf ? list_buf : "Nenhuma tarefa cadastrada.");
+        cJSON_AddNumberToObject(res, "pendentes", tasks_pending_count());
+        append_fallback(ctx, list_buf ? list_buf : "Nenhuma tarefa cadastrada.");
+        ESP_LOGI(TAG, "tool listar_tarefas: pendentes=%d", tasks_pending_count());
+    } else if (strcmp(name, "concluir_tarefa") == 0) {
+        const char *termo = args ? cJSON_GetStringValue(cJSON_GetObjectItem(args, "termo")) : NULL;
+        char matched[96] = "";
+        bool ok = termo && tasks_complete_match(termo, matched, sizeof(matched));
+        cJSON_AddBoolToObject(res, "ok", ok);
+        if (ok) {
+            cJSON_AddStringToObject(res, "concluida", matched);
+            cJSON_AddNumberToObject(res, "pendentes", tasks_pending_count());
+            char msg[128];
+            snprintf(msg, sizeof(msg), "Concluída: %s.", matched);
+            append_fallback(ctx, msg);
+            ESP_LOGI(TAG, "tool concluir_tarefa: ok (pendentes=%d)", tasks_pending_count());
+        } else {
+            append_fallback(ctx, "Não encontrei essa tarefa na lista.");
+            ESP_LOGI(TAG, "tool concluir_tarefa: nao encontrada");
+        }
+    } else {
+        cJSON_AddBoolToObject(res, "ok", false);
+        cJSON_AddStringToObject(res, "erro", "ferramenta desconhecida");
+    }
+
+    char *out_str = cJSON_PrintUnformatted(res);
+    cJSON *fco = cJSON_CreateObject();
+    cJSON_AddStringToObject(fco, "type", "function_call_output");
+    cJSON_AddStringToObject(fco, "call_id", call_id);
+    cJSON_AddStringToObject(fco, "output", out_str ? out_str : "{\"ok\":false}");
+    cJSON_AddItemToArray(ctx->tool_outputs, fco);
+    ctx->tool_calls++;
+
+    free(out_str);
+    free(list_buf);
+    cJSON_Delete(res);
+    cJSON_Delete(args);
+}
+
 // Uma linha "data: {...}" do fluxo. Devolve true quando a resposta terminou.
-static bool handle_event(const char *json, int64_t t0, int64_t *t_first)
+static bool handle_event(const char *json, sse_ctx_t *ctx)
 {
     cJSON *ev = cJSON_Parse(json);
     if (!ev) return false;
@@ -363,11 +523,19 @@ static bool handle_event(const char *json, int64_t t0, int64_t *t_first)
     if (type && strcmp(type, "response.output_text.delta") == 0) {
         const char *d = cJSON_GetStringValue(cJSON_GetObjectItem(ev, "delta"));
         if (d && d[0]) {
-            if (!*t_first) {
-                *t_first = esp_timer_get_time();
+            if (ctx->t_first && !*ctx->t_first) {
+                *ctx->t_first = esp_timer_get_time();
                 set_state(AI_SPEAKING);
             }
             append_answer(d);
+        }
+    } else if (type && ctx->out_items && strcmp(type, "response.output_item.done") == 0) {
+        cJSON *item = cJSON_GetObjectItem(ev, "item");
+        const char *itype = cJSON_GetStringValue(cJSON_GetObjectItem(item, "type"));
+        if (itype && strcmp(itype, "reasoning") == 0) {
+            cJSON_AddItemToArray(ctx->out_items, cJSON_Duplicate(item, 1));
+        } else if (itype && strcmp(itype, "function_call") == 0) {
+            exec_tool_call(ctx, item);
         }
     } else if (type && (strcmp(type, "response.completed") == 0 || strcmp(type, "response.done") == 0)) {
         done = true;
@@ -379,23 +547,19 @@ static bool handle_event(const char *json, int64_t t0, int64_t *t_first)
     return done;
 }
 
-static int respond(const char *heard, int64_t *t_first)
+static int stream_request(const char *body, int timeout_ms, sse_ctx_t *ctx, char *collect_buf, size_t collect_cap)
 {
-    char *body = build_request(heard);
-    esp_http_client_handle_t c = client_for(RESPONSES_URL, 30000);
+    esp_http_client_handle_t c = client_for(RESPONSES_URL, timeout_ms);
     add_chatgpt_headers(c);
     esp_http_client_set_header(c, "Content-Type", "application/json");
     esp_http_client_set_header(c, "Accept", "text/event-stream");
     int status = -1;
-    int64_t t0 = esp_timer_get_time();
-    *t_first = 0;
 
     if (esp_http_client_open(c, strlen(body)) == ESP_OK &&
         esp_http_client_write(c, body, strlen(body)) == (int)strlen(body) &&
         esp_http_client_fetch_headers(c) >= 0) {
         status = esp_http_client_get_status_code(c);
         if (status == 200) {
-            set_answer("");
             char *line = heap_caps_malloc(SSE_LINE_MAX, MALLOC_CAP_SPIRAM);
             char chunk[1024];
             int len = 0, n;
@@ -406,13 +570,30 @@ static int respond(const char *heard, int64_t *t_first)
                     if (ch == '\n') {
                         line[len] = '\0';
                         if (!skipping && len > 6 && strncmp(line, "data: ", 6) == 0) {
-                            done = handle_event(line + 6, t0, t_first);
+                            if (collect_buf) {
+                                cJSON *ev = cJSON_Parse(line + 6);
+                                if (ev) {
+                                    const char *tp = cJSON_GetStringValue(cJSON_GetObjectItem(ev, "type"));
+                                    if (tp && strcmp(tp, "response.output_text.delta") == 0) {
+                                        const char *d = cJSON_GetStringValue(cJSON_GetObjectItem(ev, "delta"));
+                                        if (d) strlcat(collect_buf, d, collect_cap);
+                                    } else if (tp && (strcmp(tp, "response.completed") == 0 ||
+                                                      strcmp(tp, "response.done") == 0 ||
+                                                      strcmp(tp, "response.failed") == 0 ||
+                                                      strcmp(tp, "error") == 0)) {
+                                        done = true;
+                                    }
+                                    cJSON_Delete(ev);
+                                }
+                            } else {
+                                done = handle_event(line + 6, ctx);
+                            }
                         }
                         len = 0;
                         skipping = false;
                     } else if (ch != '\r' && !skipping) {
                         if (len < SSE_LINE_MAX - 1) line[len++] = ch;
-                        else skipping = true;  // linha grande demais (ex.: response.completed): ignora
+                        else skipping = true;  // linha grande demais: ignora
                     }
                 }
             }
@@ -420,8 +601,121 @@ static int respond(const char *heard, int64_t *t_first)
         }
     }
     esp_http_client_cleanup(c);
-    free(body);
     return status;
+}
+
+static int respond(const char *heard, int64_t *t_first)
+{
+    cJSON *input = cJSON_CreateArray();
+    cJSON *msg = cJSON_CreateObject();
+    cJSON_AddStringToObject(msg, "role", "user");
+    cJSON *content = cJSON_AddArrayToObject(msg, "content");
+    cJSON *part = cJSON_CreateObject();
+    cJSON_AddStringToObject(part, "type", "input_text");
+    cJSON_AddStringToObject(part, "text", heard);
+    cJSON_AddItemToArray(content, part);
+    cJSON_AddItemToArray(input, msg);
+
+    *t_first = 0;
+    set_answer("");
+    int status = -1;
+    bool had_tool = false;
+    char saved_fallback[256] = "";
+
+    for (int pass = 0; pass < 2; pass++) {
+        sse_ctx_t ctx = {
+            .t_first = t_first,
+            .out_items = cJSON_CreateArray(),
+            .tool_outputs = cJSON_CreateArray(),
+            .tool_calls = 0,
+            .fallback = "",
+        };
+        char *body = build_request_json(input, true, NULL);
+        status = body ? stream_request(body, 30000, &ctx, NULL, 0) : -1;
+        free(body);
+
+        if (status == 200 && ctx.tool_calls > 0) {
+            had_tool = true;
+            if (ctx.fallback[0]) strlcpy(saved_fallback, ctx.fallback, sizeof(saved_fallback));
+            int no = cJSON_GetArraySize(ctx.out_items);
+            for (int i = 0; i < no; i++) {
+                cJSON_AddItemToArray(input, cJSON_Duplicate(cJSON_GetArrayItem(ctx.out_items, i), 1));
+            }
+            int nt = cJSON_GetArraySize(ctx.tool_outputs);
+            for (int i = 0; i < nt; i++) {
+                cJSON_AddItemToArray(input, cJSON_Duplicate(cJSON_GetArrayItem(ctx.tool_outputs, i), 1));
+            }
+            cJSON_Delete(ctx.out_items);
+            cJSON_Delete(ctx.tool_outputs);
+            continue;
+        }
+        cJSON_Delete(ctx.out_items);
+        cJSON_Delete(ctx.tool_outputs);
+        break;
+    }
+
+    if (had_tool) {
+        char cur[ANSWER_MAX], unused[4];
+        ai_texts(unused, sizeof(unused), cur, sizeof(cur));
+        if ((status != 200 || !cur[0]) && saved_fallback[0]) {
+            if (!*t_first) *t_first = esp_timer_get_time();
+            set_answer(saved_fallback);
+            status = 200;
+        }
+    }
+
+    cJSON_Delete(input);
+    return status;
+}
+
+static void summarize_conversation(const char *heard, const char *answer)
+{
+    if (!heard || !heard[0] || !answer || !answer[0]) return;
+
+    char *prompt = heap_caps_malloc(HEARD_MAX + ANSWER_MAX + 64, MALLOC_CAP_SPIRAM);
+    char *sum_buf = heap_caps_calloc(1, 256, MALLOC_CAP_SPIRAM);
+    if (!prompt || !sum_buf) {
+        free(prompt);
+        free(sum_buf);
+        return;
+    }
+    snprintf(prompt, HEARD_MAX + ANSWER_MAX + 64, "Usuário: %s\nAssistente: %s", heard, answer);
+
+    cJSON *input = cJSON_CreateArray();
+    cJSON *msg = cJSON_CreateObject();
+    cJSON_AddStringToObject(msg, "role", "user");
+    cJSON *content = cJSON_AddArrayToObject(msg, "content");
+    cJSON *part = cJSON_CreateObject();
+    cJSON_AddStringToObject(part, "type", "input_text");
+    cJSON_AddStringToObject(part, "text", prompt);
+    cJSON_AddItemToArray(content, part);
+    cJSON_AddItemToArray(input, msg);
+
+    static const char *sum_instr =
+        "Resuma esta conversa em UMA frase curta em português do Brasil (máximo 110 caracteres) "
+        "guardando fatos sobre o usuário, pedidos, preferências ou contexto útil para lembrar depois. "
+        "Se for apenas pergunta de horas ou cumprimento vazio, responda exatamente: NADA";
+    char *body = build_request_json(input, false, sum_instr);
+    cJSON_Delete(input);
+
+    int st = body ? stream_request(body, 8000, NULL, sum_buf, 256) : -1;
+    free(body);
+    free(prompt);
+
+    if (st == 200 && sum_buf[0]) {
+        if (strcasecmp(sum_buf, "NADA") != 0 && strncmp(sum_buf, "NADA.", 5) != 0) {
+            memory_add(sum_buf);
+            ESP_LOGI(TAG, "resumo da conversa salvo (total=%d)", memory_count());
+        } else {
+            ESP_LOGI(TAG, "conversa trivial: nenhum resumo salvo");
+        }
+    } else {
+        char fallback[MEMORY_ITEM_MAX];
+        snprintf(fallback, sizeof(fallback), "Conversa: %.55s -> %.55s", heard, answer);
+        memory_add(fallback);
+        ESP_LOGW(TAG, "resumo remoto falhou (HTTP %d); salvo resumo compacto local", st);
+    }
+    free(sum_buf);
 }
 
 // ---------- tarefa ----------
@@ -440,6 +734,7 @@ static void ai_task(void *arg)
 {
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        s_req_pending = false;
         int64_t t0 = s_ask_t0_us ? s_ask_t0_us : esp_timer_get_time();
         int speech_ms = s_speech_ms;
         bool text_only = (s_wav == NULL || s_wav_len == 0);
@@ -510,6 +805,17 @@ static void ai_task(void *arg)
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
         set_state(AI_DONE);
+
+        if (!s_req_pending) {
+            char *ans_copy = heap_caps_malloc(ANSWER_MAX, MALLOC_CAP_SPIRAM);
+            if (ans_copy) {
+                ai_texts(heard, sizeof(heard), ans_copy, ANSWER_MAX);
+                s_mem_busy = true;
+                summarize_conversation(heard, ans_copy);
+                s_mem_busy = false;
+                free(ans_copy);
+            }
+        }
     }
 }
 
@@ -542,6 +848,10 @@ bool ai_ask(const int16_t *pcm, int samples, int rate)
     memcpy(s_wav + 44, pcm, samples * 2);
     s_ask_t0_us = esp_timer_get_time();
     s_speech_ms = (rate > 0) ? (int)((int64_t)samples * 1000 / rate) : 0;
+    s_req_pending = true;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_added_task[0] = '\0';
+    xSemaphoreGive(s_lock);
     set_state(AI_TRANSCRIBING);
     xTaskNotifyGive(s_task);
     return true;
@@ -556,6 +866,10 @@ bool ai_ask_text(const char *prompt)
     s_wav_len = 0;
     s_ask_t0_us = esp_timer_get_time();
     s_speech_ms = 0;
+    s_req_pending = true;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_added_task[0] = '\0';
+    xSemaphoreGive(s_lock);
     set_heard(prompt);
     set_answer("");
     set_state(AI_THINKING);
