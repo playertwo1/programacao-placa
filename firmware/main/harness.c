@@ -7,22 +7,28 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "ai.h"
+#include "alarms.h"
 #include "audio.h"
 #include "bsp/esp-bsp.h"
 #include "driver/gpio.h"
 #include "driver/usb_serial_jtag.h"
 #include "driver/usb_serial_jtag_vfs.h"
 #include "esp_heap_caps.h"
+#include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include "fonts.h"
 #include "memory.h"
 #include "mochi_ui.h"
+#include "net.h"
+#include "portal.h"
 #include "tasks_ui.h"
 #include "ui_state.h"
+#include "weather.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
 #include "freertos/task.h"
@@ -259,13 +265,92 @@ static void handle_line(const char *line)
                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                    (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
     } else if (strcmp(line, "state") == 0) {
-        usj_printf("OK state audio=%d ai=%d rec_ms=%d gpio18=%d tasks_pend=%d tasks_tot=%d mem_cnt=%d mem_busy=%d free_int=%u min_int=%u\n",
+        usj_printf("OK state audio=%d ai=%d rec_ms=%d gpio18=%d tasks_pend=%d tasks_tot=%d mem_cnt=%d mem_busy=%d alert=%d free_int=%u min_int=%u\n",
                    (int)audio_state(), (int)ai_state(), audio_record_ms(),
                    gpio_get_level(GPIO_NUM_18),
                    tasks_pending_count(), tasks_total_count(),
                    memory_count(), ai_memory_busy() ? 1 : 0,
+                   ui_alert_active() ? 1 : 0,
                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                    (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+    } else if (strcmp(line, "alarms clear") == 0) {
+        alarms_clear_all();
+        usj_printf("OK alarms cleared\n");
+    } else if (strcmp(line, "alarms") == 0) {
+        char *buf = heap_caps_malloc(2048, MALLOC_CAP_SPIRAM);
+        int cnt = buf ? alarms_dump_lines(buf, 2048) : 0;
+        if (buf && buf[0]) usj_write_all(buf, strlen(buf));
+        free(buf);
+        usj_printf("OK alarms count=%d\n", cnt);
+    } else if (strcmp(line, "weather") == 0) {
+        char sum[128] = "";
+        weather_summary_idle(sum, sizeof(sum));
+        usj_printf("OK weather %s\n", sum);
+    } else if (strcmp(line, "portal test") == 0) {
+        bool started = portal_start(true);
+        int get_st = -1, post_st = -1;
+        bool has_form = false, char_changed = false;
+        if (started) {
+            esp_http_client_config_t gcfg = {.url = "http://127.0.0.1/", .timeout_ms = 4000};
+            esp_http_client_handle_t c = esp_http_client_init(&gcfg);
+            if (c && esp_http_client_open(c, 0) == ESP_OK && esp_http_client_fetch_headers(c) >= 0) {
+                get_st = esp_http_client_get_status_code(c);
+                char *buf = heap_caps_malloc(2048, MALLOC_CAP_SPIRAM);
+                if (buf) {
+                    int n = esp_http_client_read(c, buf, 2047);
+                    if (n > 0) {
+                        buf[n] = '\0';
+                        has_form = strstr(buf, "Segunda Mente") != NULL;
+                    }
+                    free(buf);
+                }
+            }
+            if (c) esp_http_client_cleanup(c);
+
+            int prev_char = mochi_get_character();
+            const char *pbody = "ssid=&pass=&city=Curitiba&char_idx=1";
+            esp_http_client_config_t pcfg = {.url = "http://127.0.0.1/save", .method = HTTP_METHOD_POST, .timeout_ms = 4000};
+            c = esp_http_client_init(&pcfg);
+            if (c) {
+                esp_http_client_set_header(c, "Content-Type", "application/x-www-form-urlencoded");
+                if (esp_http_client_open(c, strlen(pbody)) == ESP_OK &&
+                    esp_http_client_write(c, pbody, strlen(pbody)) == (int)strlen(pbody) &&
+                    esp_http_client_fetch_headers(c) >= 0) {
+                    post_st = esp_http_client_get_status_code(c);
+                    char_changed = (mochi_get_character() == 1);
+                }
+                esp_http_client_cleanup(c);
+            }
+            // Restaura personagem e cidade para São Fidélis via POST /save.
+            char rbody[96];
+            snprintf(rbody, sizeof(rbody), "city=S%%C3%%A3o+Fid%%C3%%A9lis&char_idx=%d", prev_char);
+            c = esp_http_client_init(&pcfg);
+            if (c) {
+                esp_http_client_set_header(c, "Content-Type", "application/x-www-form-urlencoded");
+                if (esp_http_client_open(c, strlen(rbody)) == ESP_OK) {
+                    esp_http_client_write(c, rbody, strlen(rbody));
+                    esp_http_client_fetch_headers(c);
+                }
+                esp_http_client_cleanup(c);
+            }
+            portal_stop();
+        }
+        usj_printf("OK portal test started=%d get=%d form=%d post=%d char_ok=%d min_int=%u\n",
+                   started ? 1 : 0, get_st, has_form ? 1 : 0, post_st, char_changed ? 1 : 0,
+                   (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+    } else if (strcmp(line, "portal on") == 0) {
+        bool ok = portal_start(true);
+        char ip[16] = "";
+        net_ip(ip, sizeof(ip));
+        usj_printf("OK portal on=%d ap=%d ip=%s\n", ok ? 1 : 0, net_ap_active() ? 1 : 0, ip[0] ? ip : "none");
+    } else if (strcmp(line, "portal off") == 0) {
+        portal_stop();
+        usj_printf("OK portal off\n");
+    } else if (strncmp(line, "remind_past ", 12) == 0) {
+        time_t now = time(NULL);
+        bool ok = (now > 1700000000) && tasks_add_timed(line + 12, (int64_t)now - 300);
+        if (ok) usj_printf("OK remind_past\n");
+        else usj_printf("ERR no_time_or_full\n");
     } else if (strcmp(line, "tasks clear") == 0) {
         tasks_clear_all();
         usj_printf("OK tasks cleared\n");
@@ -337,9 +422,19 @@ static void handle_line(const char *line)
         if (strcmp(m, "tasks") == 0) {
             bsp_display_lock(-1);
             mochi_showcase_close();
+            alarms_ui_close();
             tasks_ui_open();
             bsp_display_unlock();
             usj_printf("OK ui tasks\n");
+            return;
+        }
+        if (strcmp(m, "alarms") == 0) {
+            bsp_display_lock(-1);
+            mochi_showcase_close();
+            tasks_ui_close();
+            alarms_ui_open();
+            bsp_display_unlock();
+            usj_printf("OK ui alarms\n");
             return;
         }
         static const struct {
@@ -352,6 +447,7 @@ static void handle_line(const char *line)
             {"thinking", UI_PREVIEW_THINKING},
             {"speaking", UI_PREVIEW_SPEAKING},
             {"task_added", UI_PREVIEW_TASK_ADDED},
+            {"reminder", UI_PREVIEW_REMINDER},
             {"err_wifi", UI_PREVIEW_ERR_WIFI},
             {"err_ai", UI_PREVIEW_ERR_AI},
             {"err_limit", UI_PREVIEW_ERR_LIMIT},
@@ -361,6 +457,7 @@ static void handle_line(const char *line)
                 bsp_display_lock(-1);
                 mochi_showcase_close();
                 tasks_ui_close();
+                alarms_ui_close();
                 ui_set_preview(modes[i].mode);
                 bsp_display_unlock();
                 usj_printf("OK ui %s\n", modes[i].name);

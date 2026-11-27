@@ -15,6 +15,9 @@ bool audio_start(void);
 // Toca um bipe curto no alto-falante.
 void audio_beep(void);
 
+// Toca uma sequência curta de 3 tons para lembrete/alarme.
+void audio_chime(void);
+
 // Grava enquanto segurar (até audio_record_max_ms()). Se cb != NULL, entrega o áudio
 // ao callback (chamado na tarefa de áudio; o buffer só vale durante a chamada).
 // Se cb == NULL, toca a gravação de volta no alto-falante. Retorna false se ocupado.

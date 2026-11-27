@@ -1,8 +1,10 @@
 #include "ai.h"
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "alarms.h"
 #include "cJSON.h"
 #include "esp_attr.h"
 #include "esp_crt_bundle.h"
@@ -18,6 +20,7 @@
 #include "nvs.h"
 #include "sdkconfig.h"
 #include "tasks_ui.h"
+#include "weather.h"
 
 // Mesmo login que a Segunda Mente usa (cliente do Codex). Portas não oficiais (D14).
 #define CLIENT_ID      "app_EMoamEEZ73f0CkXaXp7hrann"
@@ -339,35 +342,50 @@ static char *build_instructions(bool with_tools)
         strftime(when, sizeof(when), " Agora são %H:%M de %d/%m/%Y (horário de Brasília).", &tm);
     }
     char *tasks_ctx = heap_caps_malloc(640, MALLOC_CAP_SPIRAM);
+    char *alarms_ctx = heap_caps_malloc(512, MALLOC_CAP_SPIRAM);
+    char *weather_ctx = heap_caps_malloc(256, MALLOC_CAP_SPIRAM);
     char *mem_ctx = heap_caps_malloc(MEMORY_CTX_MAX, MALLOC_CAP_SPIRAM);
-    char *instr = heap_caps_malloc(2560, MALLOC_CAP_SPIRAM);
-    if (!tasks_ctx || !mem_ctx || !instr) {
+    char *instr = heap_caps_malloc(3200, MALLOC_CAP_SPIRAM);
+    if (!tasks_ctx || !alarms_ctx || !weather_ctx || !mem_ctx || !instr) {
         free(tasks_ctx);
+        free(alarms_ctx);
+        free(weather_ctx);
         free(mem_ctx);
         free(instr);
         return NULL;
     }
     tasks_format_for_prompt(tasks_ctx, 640);
+    alarms_format_for_prompt(alarms_ctx, 512);
+    weather_format_for_prompt(weather_ctx, 256);
     memory_format_for_prompt(mem_ctx, MEMORY_CTX_MAX);
     const char *persona = persona_card_for(mochi_get_character());
-    snprintf(instr, 2560,
+    snprintf(instr, 3200,
              "%s Fale sempre em português do Brasil, em 1 a 3 frases curtas (no máximo 6 só quando "
              "o assunto realmente pedir), sem markdown, listas, asteriscos ou emojis.%s%s"
-             "\n\nTarefas atuais na placa:\n%s\n\nMemórias de conversas anteriores:\n%s",
+             "\n\nClima:\n%s\n\nTarefas atuais na placa:\n%s\n\nAlarmes:\n%s\n\nMemórias de conversas anteriores:\n%s",
              persona, when,
              with_tools
-                 ? " Use sempre as ferramentas anotar_tarefa, listar_tarefas e concluir_tarefa quando "
-                   "o usuário pedir para anotar ou lembrar de fazer algo, consultar a lista ou "
-                   "concluir/marcar uma tarefa como feita."
+                 ? " Use sempre as ferramentas anotar_tarefa, listar_tarefas, concluir_tarefa, "
+                   "agendar_lembrete, configurar_alarme e clima_cidade quando o usuário pedir para "
+                   "anotar, marcar horário de lembrete, consultar/concluir tarefas, criar/listar/remover "
+                   "alarmes ou consultar/trocar a cidade do clima."
                  : "",
-             tasks_ctx, mem_ctx);
+             weather_ctx, tasks_ctx, alarms_ctx, mem_ctx);
     free(tasks_ctx);
+    free(alarms_ctx);
+    free(weather_ctx);
     free(mem_ctx);
     return instr;
 }
 
-static void add_tool_schema(cJSON *tools, const char *name, const char *desc,
-                            const char *arg_name, const char *arg_desc)
+typedef struct {
+    const char *name;
+    const char *desc;
+    bool req;
+} tool_arg_t;
+
+static void add_tool_schema_ex(cJSON *tools, const char *name, const char *desc,
+                               const tool_arg_t *args, int nargs)
 {
     cJSON *t = cJSON_CreateObject();
     cJSON_AddStringToObject(t, "type", "function");
@@ -377,11 +395,11 @@ static void add_tool_schema(cJSON *tools, const char *name, const char *desc,
     cJSON_AddStringToObject(params, "type", "object");
     cJSON *props = cJSON_AddObjectToObject(params, "properties");
     cJSON *req = cJSON_AddArrayToObject(params, "required");
-    if (arg_name) {
-        cJSON *p = cJSON_AddObjectToObject(props, arg_name);
+    for (int i = 0; i < nargs; i++) {
+        cJSON *p = cJSON_AddObjectToObject(props, args[i].name);
         cJSON_AddStringToObject(p, "type", "string");
-        cJSON_AddStringToObject(p, "description", arg_desc);
-        cJSON_AddItemToArray(req, cJSON_CreateString(arg_name));
+        cJSON_AddStringToObject(p, "description", args[i].desc);
+        if (args[i].req) cJSON_AddItemToArray(req, cJSON_CreateString(args[i].name));
     }
     cJSON_AddBoolToObject(params, "additionalProperties", false);
     cJSON_AddItemToArray(tools, t);
@@ -398,14 +416,27 @@ static char *build_request_json(cJSON *input_arr, bool with_tools, const char *o
     cJSON_AddItemToObject(req, "input", cJSON_Duplicate(input_arr, 1));
     if (with_tools) {
         cJSON *tools = cJSON_AddArrayToObject(req, "tools");
-        add_tool_schema(tools, "anotar_tarefa",
-                        "Anota uma nova tarefa pendente na lista da placa.",
-                        "titulo", "Texto curto da tarefa, ex.: Comprar leite");
-        add_tool_schema(tools, "listar_tarefas",
-                        "Lista as tarefas atuais guardadas na placa.", NULL, NULL);
-        add_tool_schema(tools, "concluir_tarefa",
-                        "Marca uma tarefa existente como concluída pelo nome ou número.",
-                        "termo", "Parte do título ou número da tarefa");
+        static const tool_arg_t a_add[] = {{"titulo", "Texto curto da tarefa, ex.: Comprar leite", true}};
+        static const tool_arg_t a_done[] = {{"termo", "Parte do título ou número da tarefa", true}};
+        static const tool_arg_t a_rem[] = {
+            {"titulo", "O que lembrar, ex.: Ligar para João", true},
+            {"quando", "Quando avisar: 'in:<minutos>' (ex.: 'in:2'), 'HH:MM' ou 'YYYY-MM-DD HH:MM'", true},
+        };
+        static const tool_arg_t a_alm[] = {
+            {"acao", "'criar', 'listar' ou 'remover'", true},
+            {"hora_hhmm", "Horário HH:MM ao criar, ou parte do nome/hora ao remover; vazio para listar", true},
+            {"dias", "'todos', 'uteis', 'fim_de_semana', 'uma_vez' ou 'dom,seg...'; vazio se não aplicar", true},
+            {"rotulo", "Nome curto do alarme, ex.: Acordar; vazio se padrão", true},
+        };
+        static const tool_arg_t a_cli[] = {
+            {"cidade", "Nome da cidade para previsão/salvar, ou 'atual' para a configurada", true},
+        };
+        add_tool_schema_ex(tools, "anotar_tarefa", "Anota uma nova tarefa pendente na lista da placa.", a_add, 1);
+        add_tool_schema_ex(tools, "listar_tarefas", "Lista as tarefas atuais guardadas na placa.", NULL, 0);
+        add_tool_schema_ex(tools, "concluir_tarefa", "Marca uma tarefa existente como concluída pelo nome ou número.", a_done, 1);
+        add_tool_schema_ex(tools, "agendar_lembrete", "Cria uma tarefa com lembrete com hora marcada e aviso sonoro.", a_rem, 2);
+        add_tool_schema_ex(tools, "configurar_alarme", "Cria, lista ou remove alarmes recorrentes na placa.", a_alm, 4);
+        add_tool_schema_ex(tools, "clima_cidade", "Consulta o clima de agora/amanhã ou altera a cidade salva na placa.", a_cli, 1);
     }
     cJSON_AddBoolToObject(req, "stream", true);
     cJSON_AddBoolToObject(req, "store", false);
@@ -415,6 +446,71 @@ static char *build_request_json(cJSON *input_arr, bool with_tools, const char *o
     cJSON_Delete(req);
     free(alloc_instr);
     return body;
+}
+
+static bool parse_quando(const char *quando, int64_t *out_ts, char *out_hhmm, size_t hhmm_len)
+{
+    time_t now = time(NULL);
+    if (!quando || !quando[0] || now <= 1700000000) return false;
+    time_t target = 0;
+    int y = 0, mon = 0, d = 0, h = 0, m = 0;
+
+    if (strncmp(quando, "in:", 3) == 0) {
+        int mins = atoi(quando + 3);
+        if (mins < 1) mins = 1;
+        target = now + (time_t)mins * 60;
+    } else if (sscanf(quando, "%d-%d-%d %d:%d", &y, &mon, &d, &h, &m) == 5) {
+        struct tm tm;
+        localtime_r(&now, &tm);
+        tm.tm_year = y - 1900;
+        tm.tm_mon = mon - 1;
+        tm.tm_mday = d;
+        tm.tm_hour = h;
+        tm.tm_min = m;
+        tm.tm_sec = 0;
+        target = mktime(&tm);
+    } else if (sscanf(quando, "%d:%d", &h, &m) == 2 && h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+        struct tm tm;
+        localtime_r(&now, &tm);
+        tm.tm_hour = h;
+        tm.tm_min = m;
+        tm.tm_sec = 0;
+        target = mktime(&tm);
+        if (target <= now) target += 86400;
+    } else {
+        return false;
+    }
+    if (target <= 1700000000) return false;
+    *out_ts = (int64_t)target;
+    struct tm out_tm;
+    localtime_r(&target, &out_tm);
+    snprintf(out_hhmm, hhmm_len, "%02d:%02d", out_tm.tm_hour, out_tm.tm_min);
+    return true;
+}
+
+static uint8_t parse_days_mask(const char *dias)
+{
+    if (!dias || !dias[0]) return 0;
+    char low[64];
+    size_t i = 0;
+    for (; dias[i] && i + 1 < sizeof(low); i++) low[i] = (char)tolower((unsigned char)dias[i]);
+    low[i] = '\0';
+
+    if (strstr(low, "todos") || strstr(low, "diar") || strstr(low, "0x7f")) return 0x7F;
+    if (strstr(low, "uteis") || strstr(low, "úteis") || strstr(low, "seg a sex") ||
+        (strstr(low, "semana") && !strstr(low, "fim"))) return 0x3E;
+    if (strstr(low, "fim")) return 0x41;
+    if (strstr(low, "uma")) return 0;
+
+    uint8_t mask = 0;
+    if (strstr(low, "dom")) mask |= (1u << 0);
+    if (strstr(low, "seg")) mask |= (1u << 1);
+    if (strstr(low, "ter")) mask |= (1u << 2);
+    if (strstr(low, "qua")) mask |= (1u << 3);
+    if (strstr(low, "qui")) mask |= (1u << 4);
+    if (strstr(low, "sex")) mask |= (1u << 5);
+    if (strstr(low, "sab") || strstr(low, "sáb")) mask |= (1u << 6);
+    return mask;
 }
 
 typedef struct {
@@ -494,6 +590,70 @@ static void exec_tool_call(sse_ctx_t *ctx, cJSON *item)
             append_fallback(ctx, "Não encontrei essa tarefa na lista.");
             ESP_LOGI(TAG, "tool concluir_tarefa: nao encontrada");
         }
+    } else if (strcmp(name, "agendar_lembrete") == 0) {
+        const char *titulo = args ? cJSON_GetStringValue(cJSON_GetObjectItem(args, "titulo")) : NULL;
+        const char *quando = args ? cJSON_GetStringValue(cJSON_GetObjectItem(args, "quando")) : NULL;
+        int64_t due_ts = 0;
+        char hm[8] = "";
+        bool ok = titulo && parse_quando(quando, &due_ts, hm, sizeof(hm)) &&
+                  tasks_add_timed(titulo, due_ts);
+        cJSON_AddBoolToObject(res, "ok", ok);
+        if (ok) {
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            snprintf(s_added_task, sizeof(s_added_task), "%s · %s", hm, titulo);
+            xSemaphoreGive(s_lock);
+            cJSON_AddStringToObject(res, "horario", hm);
+            cJSON_AddStringToObject(res, "titulo", titulo);
+            char msg[128];
+            snprintf(msg, sizeof(msg), "Lembrete marcado para %s: %s.", hm, titulo);
+            append_fallback(ctx, msg);
+            ESP_LOGI(TAG, "tool agendar_lembrete: %s", hm);
+        } else {
+            append_fallback(ctx, "Não consegui marcar o horário do lembrete.");
+        }
+    } else if (strcmp(name, "configurar_alarme") == 0) {
+        const char *acao = args ? cJSON_GetStringValue(cJSON_GetObjectItem(args, "acao")) : NULL;
+        const char *hora = args ? cJSON_GetStringValue(cJSON_GetObjectItem(args, "hora_hhmm")) : NULL;
+        const char *dias = args ? cJSON_GetStringValue(cJSON_GetObjectItem(args, "dias")) : NULL;
+        const char *rot = args ? cJSON_GetStringValue(cJSON_GetObjectItem(args, "rotulo")) : NULL;
+        if (acao && strcmp(acao, "listar") == 0) {
+            char *abuf = heap_caps_malloc(512, MALLOC_CAP_SPIRAM);
+            if (abuf) alarms_format_for_prompt(abuf, 512);
+            cJSON_AddBoolToObject(res, "ok", true);
+            cJSON_AddStringToObject(res, "alarmes", abuf ? abuf : "Nenhum alarme cadastrado.");
+            append_fallback(ctx, abuf ? abuf : "Nenhum alarme cadastrado.");
+            free(abuf);
+        } else if (acao && strcmp(acao, "remover") == 0) {
+            bool ok = hora && alarms_remove_match(hora);
+            cJSON_AddBoolToObject(res, "ok", ok);
+            append_fallback(ctx, ok ? "Alarme removido." : "Não encontrei esse alarme.");
+        } else {
+            int hh = -1, mm = -1;
+            bool ok = hora && sscanf(hora, "%d:%d", &hh, &mm) == 2 &&
+                      alarms_add(hh, mm, parse_days_mask(dias), rot);
+            cJSON_AddBoolToObject(res, "ok", ok);
+            if (ok) {
+                char msg[96];
+                snprintf(msg, sizeof(msg), "Alarme definido para %02d:%02d.", hh, mm);
+                append_fallback(ctx, msg);
+                ESP_LOGI(TAG, "tool configurar_alarme: %02d:%02d", hh, mm);
+            } else {
+                append_fallback(ctx, "Não consegui criar o alarme.");
+            }
+        }
+    } else if (strcmp(name, "clima_cidade") == 0) {
+        const char *cidade = args ? cJSON_GetStringValue(cJSON_GetObjectItem(args, "cidade")) : NULL;
+        char wsum[160] = "";
+        bool ok = false;
+        if (cidade && cidade[0] && strcasecmp(cidade, "atual") != 0) {
+            ok = weather_set_city_sync(cidade, wsum, sizeof(wsum));
+        } else {
+            weather_format_for_prompt(wsum, sizeof(wsum));
+            ok = wsum[0] != '\0';
+        }
+        cJSON_AddBoolToObject(res, "ok", ok);
+        cJSON_AddStringToObject(res, "clima", wsum);
+        append_fallback(ctx, ok ? wsum : "Não consegui consultar o clima dessa cidade.");
     } else {
         cJSON_AddBoolToObject(res, "ok", false);
         cJSON_AddStringToObject(res, "erro", "ferramenta desconhecida");

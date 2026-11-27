@@ -6,6 +6,7 @@
 #include "fonts.h"
 #include "lvgl.h"
 #include "net.h"
+#include "portal.h"
 
 #define MAX_APS 20
 
@@ -16,6 +17,7 @@ static char s_chosen[33];
 
 static void close_panel(void)
 {
+    if (portal_active()) portal_stop();
     if (s_poll) lv_timer_delete(s_poll);
     s_poll = NULL;
     if (s_panel) lv_obj_delete(s_panel);
@@ -133,6 +135,49 @@ static void on_poll(lv_timer_t *t)
 static void on_refresh(lv_event_t *e) { build_list_view(); }
 static void on_back(lv_event_t *e) { close_panel(); }
 
+static void on_portal_back(lv_event_t *e)
+{
+    (void)e;
+    portal_stop();
+    build_list_view();
+}
+
+static void on_portal_open(lv_event_t *e)
+{
+    (void)e;
+    if (s_poll) lv_timer_delete(s_poll);
+    s_poll = NULL;
+    lv_obj_clean(s_panel);
+    s_list = s_status = NULL;
+
+    bool ok = portal_start(true);
+
+    lv_obj_t *t = text(s_panel, "Configurar pelo celular", lv_color_hex(0xF3EEE6));
+    lv_obj_set_style_text_font(t, &font_inter_24, 0);
+    lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 28);
+
+    char msg[220];
+    char sta_ip[16] = "";
+    net_ip(sta_ip, sizeof(sta_ip));
+    if (ok) {
+        snprintf(msg, sizeof(msg),
+                 "1. Conecte o celular na rede:\nSegundaMente-Placa\n\n"
+                 "2. Abra no navegador:\nhttp://192.168.4.1%s%s",
+                 sta_ip[0] ? "\n\nou na mesma rede:\nhttp://" : "",
+                 sta_ip[0] ? sta_ip : "");
+    } else {
+        snprintf(msg, sizeof(msg), "Não foi possível abrir o portal agora.");
+    }
+    lv_obj_t *info = text(s_panel, msg, lv_color_hex(0xAAA6A0));
+    lv_obj_set_width(info, 420);
+    lv_label_set_long_mode(info, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_align(info, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(info, LV_ALIGN_CENTER, 0, -12);
+
+    lv_obj_t *b = button(s_panel, LV_SYMBOL_LEFT " Voltar", on_portal_back, lv_color_hex(0xE99A3D));
+    lv_obj_align(b, LV_ALIGN_BOTTOM_MID, 0, -24);
+}
+
 static void build_list_view(void)
 {
     lv_obj_clean(s_panel);
@@ -152,12 +197,17 @@ static void build_list_view(void)
 
     lv_obj_t *row = lv_obj_create(s_panel);
     lv_obj_remove_style_all(row);
-    lv_obj_set_size(row, 400, 60);
+    lv_obj_set_size(row, 444, 60);
     lv_obj_align(row, LV_ALIGN_BOTTOM_MID, 0, -14);
     lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    button(row, LV_SYMBOL_REFRESH " Procurar", on_refresh, lv_color_hex(0xE99A3D));
-    button(row, LV_SYMBOL_LEFT " Voltar", on_back, lv_color_hex(0xAAA6A0));
+
+    lv_obj_t *b1 = button(row, LV_SYMBOL_REFRESH " Buscar", on_refresh, lv_color_hex(0xE99A3D));
+    lv_obj_set_size(b1, 134, 54);
+    lv_obj_t *b2 = button(row, "Celular", on_portal_open, lv_color_hex(0xF3EEE6));
+    lv_obj_set_size(b2, 146, 54);
+    lv_obj_t *b3 = button(row, LV_SYMBOL_LEFT " Voltar", on_back, lv_color_hex(0xAAA6A0));
+    lv_obj_set_size(b3, 134, 54);
 
     net_scan();
     s_poll = lv_timer_create(on_poll, 300, NULL);

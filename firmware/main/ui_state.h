@@ -1,4 +1,5 @@
 #pragma once
+#include <stdbool.h>
 
 typedef enum {
     UI_PREVIEW_NONE = 0,
@@ -10,6 +11,8 @@ typedef enum {
     UI_PREVIEW_ERR_AI,
     UI_PREVIEW_ERR_LIMIT,
     UI_PREVIEW_TASK_ADDED,
+    UI_PREVIEW_REMINDER,
 } ui_preview_mode_t;
 
 void ui_set_preview(ui_preview_mode_t mode);
+bool ui_alert_active(void);

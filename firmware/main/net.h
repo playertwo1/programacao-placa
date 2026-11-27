@@ -31,3 +31,8 @@ void net_connect_new(const char *ssid, const char *password);
 
 typedef enum { NET_NEW_NONE, NET_NEW_TRYING, NET_NEW_OK, NET_NEW_FAILED } net_new_state_t;
 net_new_state_t net_new_state(void);
+
+// Liga/desliga rede própria (SoftAP) em paralelo ao STA para o portal de configuração.
+bool net_ap_start(const char *ap_ssid);
+void net_ap_stop(void);
+bool net_ap_active(void);

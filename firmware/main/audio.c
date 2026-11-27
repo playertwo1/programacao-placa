@@ -18,7 +18,7 @@
 #define SPK_VOLUME      70             // 0-100
 #define MIC_GAIN_DB     30.0f
 
-typedef enum { CMD_BEEP, CMD_RECORD, CMD_RECORD_CB } cmd_t;
+typedef enum { CMD_BEEP, CMD_CHIME, CMD_RECORD, CMD_RECORD_CB } cmd_t;
 static audio_recorded_cb s_rec_cb;
 
 static const char *TAG = "audio";
@@ -69,6 +69,23 @@ static void do_beep(void)
     free(buf);
 }
 
+static void do_chime(void)
+{
+    static const float freqs[3] = {660.0f, 880.0f, 1100.0f};
+    const int note = SAMPLE_RATE * 14 / 100;  // 140 ms por nota
+    const int total = note * 3;
+    int16_t *buf = heap_caps_malloc(total * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    if (!buf) return;
+    for (int k = 0; k < 3; k++) {
+        for (int i = 0; i < note; i++) {
+            float env = fminf(1.0f, fminf(i, note - i) / 300.0f);
+            buf[k * note + i] = (int16_t)(13500 * env * sinf(2.0f * (float)M_PI * freqs[k] * i / SAMPLE_RATE));
+        }
+    }
+    play(buf, total);
+    free(buf);
+}
+
 static void record_hold(void)
 {
     s_state = AUDIO_RECORDING;
@@ -114,6 +131,7 @@ static void audio_task(void *arg)
         cmd_t cmd;
         if (xQueueReceive(s_cmds, &cmd, 0) == pdTRUE) {
             if (cmd == CMD_BEEP) do_beep();
+            else if (cmd == CMD_CHIME) do_chime();
             else if (cmd == CMD_RECORD_CB) do_record_cb();
             else do_record_and_play();
             continue;
@@ -173,6 +191,7 @@ static void send(cmd_t c)
 }
 
 void audio_beep(void) { send(CMD_BEEP); }
+void audio_chime(void) { send(CMD_CHIME); }
 
 bool audio_record_start(audio_recorded_cb cb)
 {

@@ -4,6 +4,7 @@
 #include <string.h>
 #include <time.h>
 #include "ai.h"
+#include "alarms.h"
 #include "bsp/esp-bsp.h"
 #include "driver/gpio.h"
 #include "esp_attr.h"
@@ -21,8 +22,10 @@
 #include "memory.h"
 #include "mochi_ui.h"
 #include "net.h"
+#include "portal.h"
 #include "tasks_ui.h"
 #include "ui_state.h"
+#include "weather.h"
 #include "wifi_ui.h"
 
 #define COL_BG      0x000000
@@ -57,6 +60,7 @@ typedef enum {
     VIEW_THINKING,
     VIEW_SPEAKING,
     VIEW_TASK_ADDED,
+    VIEW_REMINDER,
     VIEW_ERR_WIFI,
     VIEW_ERR_AI,
     VIEW_ERR_LIMIT,
@@ -82,11 +86,22 @@ static int64_t s_short_hold_us = 0;
 static bool s_short_hint_shown = false;
 
 static lv_obj_t *s_face;
-static lv_obj_t *s_idle_view, *s_active_view, *s_task_view, *s_err_view;
-static lv_obj_t *s_wifi, *s_batt, *s_clock, *s_date, *s_hint, *s_tasks_lbl;
+static lv_obj_t *s_idle_view, *s_active_view, *s_task_view, *s_rem_view, *s_err_view;
+static lv_obj_t *s_wifi, *s_sd_lbl, *s_batt, *s_clock, *s_date, *s_weather_lbl, *s_hint, *s_tasks_lbl;
 static lv_obj_t *s_act_badge, *s_act_title, *s_meter, *s_act_scroll, *s_act_body, *s_act_foot_btn, *s_act_foot_lbl, *s_act_talk_btn;
 static lv_obj_t *s_task_added_title, *s_task_added_sub;
+static lv_obj_t *s_rem_badge, *s_rem_time, *s_rem_title, *s_rem_sub;
 static lv_obj_t *s_err_icon, *s_err_title, *s_err_msg, *s_err_btn1, *s_err_btn1_lbl, *s_err_btn2;
+
+typedef enum { ALERT_NONE = 0, ALERT_TASK, ALERT_ALARM } alert_kind_t;
+static alert_kind_t s_alert_kind = ALERT_NONE;
+static uint32_t s_alert_id = 0;
+static char s_alert_hhmm[8] = "";
+static char s_alert_title[96] = "";
+static char s_alert_sub[64] = "";
+static int64_t s_alert_chime_us = 0;
+static int s_alert_chimes = 0;
+static time_t s_last_poll_s = 0;
 
 static EXT_RAM_BSS_ATTR char s_heard[512], s_answer[2048], s_last_body[2048];
 
@@ -325,6 +340,108 @@ static void on_task_added_close(lv_event_t *e)
     refresh_ui(NULL);
 }
 
+static void on_clock_click(lv_event_t *e)
+{
+    (void)e;
+    alarms_ui_open();
+}
+
+static void on_rem_snooze(lv_event_t *e)
+{
+    (void)e;
+    if (s_preview == UI_PREVIEW_REMINDER) {
+        s_preview = UI_PREVIEW_NONE;
+    } else if (s_alert_kind == ALERT_TASK) {
+        tasks_snooze(s_alert_id, 600);
+    } else if (s_alert_kind == ALERT_ALARM) {
+        tasks_add_timed(s_alert_title, (int64_t)time(NULL) + 600);
+        alarms_complete_id(s_alert_id);
+    }
+    s_alert_kind = ALERT_NONE;
+    refresh_ui(NULL);
+}
+
+static void on_rem_done(lv_event_t *e)
+{
+    (void)e;
+    if (s_preview == UI_PREVIEW_REMINDER) {
+        s_preview = UI_PREVIEW_NONE;
+    } else if (s_alert_kind == ALERT_TASK) {
+        tasks_complete_id(s_alert_id);
+    } else if (s_alert_kind == ALERT_ALARM) {
+        alarms_complete_id(s_alert_id);
+    }
+    s_alert_kind = ALERT_NONE;
+    refresh_ui(NULL);
+}
+
+static void poll_alerts_1s(int64_t now_us)
+{
+    if (s_alert_kind != ALERT_NONE) {
+        if (s_alert_chimes < 3 && (now_us - s_alert_chime_us) >= 10000000LL) {
+            s_alert_chimes++;
+            s_alert_chime_us = now_us;
+            audio_chime();
+        }
+        return;
+    }
+    time_t now_s = time(NULL);
+    if (now_s == s_last_poll_s) return;
+    s_last_poll_s = now_s;
+
+    if (now_s <= 1700000000 || s_preview != UI_PREVIEW_NONE ||
+        audio_state() != AUDIO_IDLE || wifi_ui_is_open()) {
+        return;
+    }
+
+    uint32_t tid = 0;
+    int64_t tdue = 0;
+    bool missed = false;
+    char ttitle[96] = "";
+    if (tasks_poll_due((int64_t)now_s, &tid, ttitle, sizeof(ttitle), &tdue, &missed)) {
+        time_t dts = (time_t)tdue;
+        struct tm tm;
+        localtime_r(&dts, &tm);
+        snprintf(s_alert_hhmm, sizeof(s_alert_hhmm), "%02d:%02d", tm.tm_hour, tm.tm_min);
+        strlcpy(s_alert_title, ttitle, sizeof(s_alert_title));
+        if (missed) {
+            snprintf(s_alert_sub, sizeof(s_alert_sub), "Perdido às %s", s_alert_hhmm);
+        } else {
+            strlcpy(s_alert_sub, "Agora", sizeof(s_alert_sub));
+        }
+        s_alert_kind = ALERT_TASK;
+        s_alert_id = tid;
+        s_alert_chimes = 1;
+        s_alert_chime_us = now_us;
+        s_dismissed = false;
+        if (tasks_ui_is_open()) tasks_ui_close();
+        if (alarms_ui_is_open()) alarms_ui_close();
+        if (mochi_showcase_is_open()) mochi_showcase_close();
+        audio_chime();
+        return;
+    }
+
+    uint32_t aid = 0;
+    char alabel[96] = "";
+    char arep[64] = "";
+    if (alarms_poll_due(now_s, &aid, alabel, sizeof(alabel), arep, sizeof(arep))) {
+        struct tm tm;
+        localtime_r(&now_s, &tm);
+        snprintf(s_alert_hhmm, sizeof(s_alert_hhmm), "%02d:%02d", tm.tm_hour, tm.tm_min);
+        strlcpy(s_alert_title, alabel, sizeof(s_alert_title));
+        strlcpy(s_alert_sub, arep, sizeof(s_alert_sub));
+        s_alert_kind = ALERT_ALARM;
+        s_alert_id = aid;
+        s_alert_chimes = 1;
+        s_alert_chime_us = now_us;
+        s_dismissed = false;
+        if (tasks_ui_is_open()) tasks_ui_close();
+        if (alarms_ui_is_open()) alarms_ui_close();
+        if (mochi_showcase_is_open()) mochi_showcase_close();
+        audio_chime();
+    }
+}
+
 static void update_idle_widgets(bool preview_idle)
 {
     static const char *dias[] = {"dom", "seg", "ter", "qua", "qui", "sex", "sáb"};
@@ -334,7 +451,9 @@ static void update_idle_widgets(bool preview_idle)
     if (preview_idle) {
         lv_label_set_text(s_clock, "17:20");
         lv_label_set_text(s_date, "qui, 26 de nov");
+        lv_label_set_text(s_weather_lbl, "São Paulo · 22° Limpo · Amanhã 27° Nublado");
         lv_label_set_text(s_wifi, LV_SYMBOL_WIFI " Wi-Fi conectado");
+        lv_label_set_text(s_sd_lbl, "SD");
         lv_obj_set_style_text_color(s_hint, lv_color_hex(COL_MUTED), 0);
         lv_label_set_text(s_hint, "Segure o botão ou a tela · toque no rosto");
         s_short_hint_shown = false;
@@ -351,6 +470,10 @@ static void update_idle_widgets(bool preview_idle)
             lv_label_set_text(s_date, "aguardando hora");
         }
 
+        char wsum[96];
+        weather_summary_idle(wsum, sizeof(wsum));
+        lv_label_set_text(s_weather_lbl, wsum);
+
         char ip[16], ssid[33];
         net_ip(ip, sizeof(ip));
         net_ssid(ssid, sizeof(ssid));
@@ -365,6 +488,7 @@ static void update_idle_widgets(bool preview_idle)
         } else {
             lv_label_set_text(s_wifi, LV_SYMBOL_WIFI " Procurando...");
         }
+        lv_label_set_text(s_sd_lbl, s_has_sd ? "SD" : "Sem SD");
 
         bool short_hint = (s_short_hold_us > 0 && (esp_timer_get_time() - s_short_hold_us) < 4000000LL);
         s_short_hint_shown = short_hint;
@@ -375,8 +499,6 @@ static void update_idle_widgets(bool preview_idle)
             lv_label_set_text(s_hint, LV_SYMBOL_WARNING " Áudio indisponível");
         } else if (audio_state() == AUDIO_PLAYING) {
             lv_label_set_text(s_hint, LV_SYMBOL_PLAY " Tocando gravação...");
-        } else if (!s_has_sd) {
-            lv_label_set_text(s_hint, "Cartão SD ausente · toque no rosto");
         } else if (!s_has_ai) {
             lv_label_set_text(s_hint, "Modo teste de áudio · toque no rosto");
         } else {
@@ -404,6 +526,7 @@ static void update_idle_widgets(bool preview_idle)
     } else {
         lv_label_set_text(s_batt, LV_SYMBOL_WARNING " --%");
     }
+    lv_obj_align_to(s_sd_lbl, s_batt, LV_ALIGN_OUT_LEFT_MID, -12, 0);
 }
 
 static void set_active_body(const char *txt, uint32_t color_hex, bool mode_changed, bool follow_end)
@@ -435,11 +558,13 @@ static view_mode_t resolve_view_mode(audio_state_t ast, ai_state_t st)
     case UI_PREVIEW_ERR_AI:     return VIEW_ERR_AI;
     case UI_PREVIEW_ERR_LIMIT:  return VIEW_ERR_LIMIT;
     case UI_PREVIEW_TASK_ADDED: return VIEW_TASK_ADDED;
+    case UI_PREVIEW_REMINDER:   return VIEW_REMINDER;
     default: break;
     }
 
     if (s_err_wifi) return VIEW_ERR_WIFI;
     if (ast == AUDIO_RECORDING) return VIEW_LISTENING;
+    if (s_alert_kind != ALERT_NONE) return VIEW_REMINDER;
     if (st == AI_TRANSCRIBING) return VIEW_TRANSCRIBING;
     if (st == AI_THINKING) return VIEW_THINKING;
     if (st == AI_SPEAKING) return VIEW_SPEAKING;
@@ -462,12 +587,15 @@ static void refresh_ui(lv_timer_t *t)
 {
     (void)t;
     if (!s_idle_view) return;
-    if (t != NULL) poll_hold_inputs();
+    int64_t now_us = esp_timer_get_time();
+    if (t != NULL) {
+        poll_hold_inputs();
+        poll_alerts_1s(now_us);
+    }
     tasks_ui_refresh_if_dirty();
 
     audio_state_t ast = audio_state();
     ai_state_t st = ai_state();
-    int64_t now_us = esp_timer_get_time();
 
     if ((ast == AUDIO_RECORDING && s_last_audio != AUDIO_RECORDING) ||
         ((st == AI_TRANSCRIBING || st == AI_THINKING || st == AI_SPEAKING) && st != s_last_ai)) {
@@ -504,13 +632,15 @@ static void refresh_ui(lv_timer_t *t)
     bool is_idle = (mode == VIEW_IDLE);
     bool is_err = (mode == VIEW_ERR_WIFI || mode == VIEW_ERR_AI || mode == VIEW_ERR_LIMIT);
     bool is_task = (mode == VIEW_TASK_ADDED);
-    bool is_act = (!is_idle && !is_err && !is_task);
+    bool is_rem = (mode == VIEW_REMINDER);
+    bool is_act = (!is_idle && !is_err && !is_task && !is_rem);
 
     set_visible(s_idle_view, is_idle);
     set_visible(s_active_view, is_act);
     set_visible(s_task_view, is_task);
+    set_visible(s_rem_view, is_rem);
     set_visible(s_err_view, is_err);
-    set_visible(s_face, !is_err && !is_task);
+    set_visible(s_face, !is_err && !is_task && !is_rem);
 
     if (is_idle) {
         if (mode_changed) lv_obj_set_pos(s_face, 24, 108);
@@ -630,6 +760,22 @@ static void refresh_ui(lv_timer_t *t)
         return;
     }
 
+    if (is_rem) {
+        if (s_preview == UI_PREVIEW_REMINDER) {
+            lv_label_set_text(s_rem_badge, LV_SYMBOL_BELL " Lembrete");
+            lv_label_set_text(s_rem_time, "15:00");
+            lv_label_set_text(s_rem_title, "Tomar remédio");
+            lv_label_set_text(s_rem_sub, "Todos os dias");
+        } else {
+            lv_label_set_text(s_rem_badge, s_alert_kind == ALERT_ALARM ? LV_SYMBOL_BELL " Alarme"
+                                                                       : LV_SYMBOL_BELL " Lembrete");
+            lv_label_set_text(s_rem_time, s_alert_hhmm);
+            lv_label_set_text(s_rem_title, s_alert_title);
+            lv_label_set_text(s_rem_sub, s_alert_sub);
+        }
+        return;
+    }
+
     if (mode == VIEW_ERR_WIFI) {
         s_err_kind = ERR_WIFI;
         lv_label_set_text(s_err_icon, LV_SYMBOL_WIFI);
@@ -673,6 +819,8 @@ void ui_set_preview(ui_preview_mode_t mode)
     refresh_ui(NULL);
 }
 
+bool ui_alert_active(void) { return s_alert_kind != ALERT_NONE; }
+
 static void build_idle_view(lv_obj_t *scr)
 {
     s_idle_view = make_view(scr);
@@ -684,29 +832,40 @@ static void build_idle_view(lv_obj_t *scr)
 
     lv_obj_t *wifi_btn = lv_button_create(top);
     lv_obj_remove_style_all(wifi_btn);
-    lv_obj_set_size(wifi_btn, 230, 52);
+    lv_obj_set_size(wifi_btn, 210, 52);
     lv_obj_align(wifi_btn, LV_ALIGN_LEFT_MID, 0, 0);
     lv_obj_set_style_bg_opa(wifi_btn, LV_OPA_TRANSP, 0);
     lv_obj_add_event_cb(wifi_btn, on_wifi, LV_EVENT_CLICKED, NULL);
 
     s_wifi = make_label(wifi_btn, &font_inter_20, COL_MUTED);
-    lv_obj_set_width(s_wifi, 230);
+    lv_obj_set_width(s_wifi, 210);
     lv_label_set_long_mode(s_wifi, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_align(s_wifi, LV_ALIGN_LEFT_MID, 0, 0);
 
     s_batt = make_label(top, &font_inter_20, COL_MUTED);
     lv_obj_align(s_batt, LV_ALIGN_RIGHT_MID, 0, 0);
 
+    s_sd_lbl = make_label(top, &font_inter_20, COL_MUTED);
+    lv_obj_align_to(s_sd_lbl, s_batt, LV_ALIGN_OUT_LEFT_MID, -12, 0);
+
     lv_obj_t *clock_box = lv_obj_create(s_idle_view);
     lv_obj_remove_style_all(clock_box);
-    lv_obj_set_size(clock_box, 260, 170);
-    lv_obj_set_pos(clock_box, 196, 104);
+    lv_obj_set_size(clock_box, 260, 168);
+    lv_obj_set_pos(clock_box, 196, 96);
     lv_obj_set_flex_flow(clock_box, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(clock_box, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
-    lv_obj_set_style_pad_row(clock_box, 6, 0);
+    lv_obj_set_style_pad_row(clock_box, 4, 0);
+    lv_obj_add_flag(clock_box, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(clock_box, on_clock_click, LV_EVENT_CLICKED, NULL);
 
     s_clock = make_label(clock_box, &font_inter_80, COL_IVORY);
     s_date = make_label(clock_box, &font_inter_20, COL_MUTED);
+
+    s_weather_lbl = make_label(s_idle_view, &font_inter_20, COL_MUTED);
+    lv_obj_set_size(s_weather_lbl, 432, 26);
+    lv_label_set_long_mode(s_weather_lbl, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_text_align(s_weather_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(s_weather_lbl, 24, 286);
 
     s_hint = make_label(s_idle_view, &font_inter_20, COL_MUTED);
     lv_obj_set_width(s_hint, 424);
@@ -927,6 +1086,57 @@ static void build_task_view(lv_obj_t *scr)
     lv_obj_center(l_close);
 }
 
+static void build_rem_view(lv_obj_t *scr)
+{
+    s_rem_view = make_view(scr);
+
+    s_rem_badge = make_label(s_rem_view, &font_inter_20, COL_AMBER);
+    lv_obj_align(s_rem_badge, LV_ALIGN_TOP_MID, 0, 42);
+
+    s_rem_time = make_label(s_rem_view, &font_inter_80, COL_IVORY);
+    lv_obj_align(s_rem_time, LV_ALIGN_TOP_MID, 0, 92);
+
+    s_rem_title = make_label(s_rem_view, &font_inter_36, COL_IVORY);
+    lv_obj_set_width(s_rem_title, 424);
+    lv_label_set_long_mode(s_rem_title, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_align(s_rem_title, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(s_rem_title, LV_ALIGN_TOP_MID, 0, 206);
+
+    s_rem_sub = make_label(s_rem_view, &font_inter_20, COL_MUTED);
+    lv_obj_align(s_rem_sub, LV_ALIGN_TOP_MID, 0, 296);
+
+    make_divider(s_rem_view, 28, 384, 424);
+
+    lv_obj_t *vdiv = lv_obj_create(s_rem_view);
+    lv_obj_remove_style_all(vdiv);
+    lv_obj_set_size(vdiv, 1, 76);
+    lv_obj_set_pos(vdiv, 240, 392);
+    lv_obj_set_style_bg_color(vdiv, lv_color_hex(COL_DIVIDER), 0);
+    lv_obj_set_style_bg_opa(vdiv, LV_OPA_COVER, 0);
+
+    lv_obj_t *b_snooze = lv_button_create(s_rem_view);
+    lv_obj_remove_style_all(b_snooze);
+    lv_obj_set_size(b_snooze, 206, 72);
+    lv_obj_set_pos(b_snooze, 28, 394);
+    lv_obj_set_style_bg_color(b_snooze, lv_color_hex(COL_BG), 0);
+    lv_obj_set_style_bg_opa(b_snooze, LV_OPA_COVER, 0);
+    lv_obj_add_event_cb(b_snooze, on_rem_snooze, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *l_snz = make_label(b_snooze, &font_inter_20, COL_MUTED);
+    lv_label_set_text(l_snz, "Adiar 10 min");
+    lv_obj_center(l_snz);
+
+    lv_obj_t *b_done = lv_button_create(s_rem_view);
+    lv_obj_remove_style_all(b_done);
+    lv_obj_set_size(b_done, 206, 72);
+    lv_obj_set_pos(b_done, 246, 394);
+    lv_obj_set_style_bg_color(b_done, lv_color_hex(COL_BG), 0);
+    lv_obj_set_style_bg_opa(b_done, LV_OPA_COVER, 0);
+    lv_obj_add_event_cb(b_done, on_rem_done, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *l_done = make_label(b_done, &font_inter_24, COL_AMBER);
+    lv_label_set_text(l_done, "Concluir");
+    lv_obj_center(l_done);
+}
+
 static void build_ui(void)
 {
     lv_obj_t *scr = lv_screen_active();
@@ -937,6 +1147,7 @@ static void build_ui(void)
     build_idle_view(scr);
     build_active_view(scr);
     build_task_view(scr);
+    build_rem_view(scr);
     build_err_view(scr);
 
     s_face = mochi_face_create(scr, 160);
@@ -1047,6 +1258,8 @@ void app_main(void)
     mochi_init();
     tasks_init();
     memory_init();
+    alarms_init();
+    weather_start();
 
     bsp_display_lock(-1);
     lv_async_call(build_ui_async, NULL);

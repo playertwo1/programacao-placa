@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "cJSON.h"
 #include "esp_attr.h"
 #include "esp_log.h"
@@ -21,6 +22,8 @@ typedef struct {
     uint32_t id;
     char title[96];
     bool done;
+    int64_t due_ts;
+    bool notified;
 } task_item_t;
 
 static const char *TAG = "tasks";
@@ -49,6 +52,8 @@ static void on_save_timer(void *arg)
         cJSON *it = cJSON_CreateObject();
         cJSON_AddNumberToObject(it, "i", (double)s_tasks[i].id);
         cJSON_AddNumberToObject(it, "d", s_tasks[i].done ? 1 : 0);
+        if (s_tasks[i].due_ts > 0) cJSON_AddNumberToObject(it, "due", (double)s_tasks[i].due_ts);
+        if (s_tasks[i].notified) cJSON_AddNumberToObject(it, "not", 1);
         cJSON_AddStringToObject(it, "t", s_tasks[i].title);
         cJSON_AddItemToArray(arr, it);
     }
@@ -181,6 +186,8 @@ void tasks_init(void)
                         const char *t = cJSON_GetStringValue(cJSON_GetObjectItem(it, "t"));
                         cJSON *d = cJSON_GetObjectItem(it, "d");
                         cJSON *id = cJSON_GetObjectItem(it, "i");
+                        cJSON *due = cJSON_GetObjectItem(it, "due");
+                        cJSON *ntf = cJSON_GetObjectItem(it, "not");
                         if (t && t[0]) {
                             uint32_t tid = (cJSON_IsNumber(id) && id->valuedouble >= 1)
                                                ? (uint32_t)id->valuedouble
@@ -188,6 +195,9 @@ void tasks_init(void)
                             if (tid >= s_next_id) s_next_id = tid + 1;
                             s_tasks[s_count].id = tid;
                             s_tasks[s_count].done = cJSON_IsNumber(d) && d->valueint != 0;
+                            s_tasks[s_count].due_ts = (cJSON_IsNumber(due) && due->valuedouble > 0)
+                                                          ? (int64_t)due->valuedouble : 0;
+                            s_tasks[s_count].notified = cJSON_IsNumber(ntf) && ntf->valueint != 0;
                             strlcpy(s_tasks[s_count].title, t, sizeof(s_tasks[s_count].title));
                             s_count++;
                         }
@@ -223,7 +233,7 @@ int tasks_total_count(void)
     return tot;
 }
 
-bool tasks_add(const char *title)
+bool tasks_add_timed(const char *title, int64_t due_ts)
 {
     if (!title || !title[0] || !s_lock) return false;
     while (*title == ' ') title++;
@@ -236,12 +246,19 @@ bool tasks_add(const char *title)
     }
     s_tasks[s_count].id = s_next_id++;
     s_tasks[s_count].done = false;
+    s_tasks[s_count].due_ts = due_ts > 0 ? due_ts : 0;
+    s_tasks[s_count].notified = false;
     strlcpy(s_tasks[s_count].title, title, sizeof(s_tasks[s_count].title));
     s_count++;
     s_ui_dirty = true;
     xSemaphoreGive(s_lock);
     schedule_save();
     return true;
+}
+
+bool tasks_add(const char *title)
+{
+    return tasks_add_timed(title, 0);
 }
 
 static void normalize_pt(const char *in, char *out, size_t out_sz)
@@ -324,6 +341,77 @@ bool tasks_complete_match(const char *query, char *matched_title, size_t len)
     return hit >= 0;
 }
 
+static void format_hhmm(int64_t ts, char *out, size_t len)
+{
+    time_t t = (time_t)ts;
+    struct tm tm;
+    localtime_r(&t, &tm);
+    snprintf(out, len, "%02d:%02d", tm.tm_hour, tm.tm_min);
+}
+
+bool tasks_poll_due(int64_t now_ts, uint32_t *out_id, char *out_title, size_t len,
+                    int64_t *out_due_ts, bool *out_missed)
+{
+    if (now_ts <= 1700000000 || !s_lock) return false;
+    bool hit = false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (int i = 0; i < s_count; i++) {
+        if (!s_tasks[i].done && s_tasks[i].due_ts > 0 && !s_tasks[i].notified &&
+            s_tasks[i].due_ts <= now_ts) {
+            s_tasks[i].notified = true;
+            if (out_id) *out_id = s_tasks[i].id;
+            if (out_title && len > 0) strlcpy(out_title, s_tasks[i].title, len);
+            if (out_due_ts) *out_due_ts = s_tasks[i].due_ts;
+            if (out_missed) *out_missed = (now_ts - s_tasks[i].due_ts) > 90;
+            hit = true;
+            break;
+        }
+    }
+    xSemaphoreGive(s_lock);
+    if (hit) schedule_save();
+    return hit;
+}
+
+bool tasks_snooze(uint32_t id, int snooze_sec)
+{
+    if (!s_lock || snooze_sec <= 0) return false;
+    bool hit = false;
+    int64_t next_ts = (int64_t)time(NULL) + snooze_sec;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (int i = 0; i < s_count; i++) {
+        if (s_tasks[i].id == id) {
+            s_tasks[i].due_ts = next_ts;
+            s_tasks[i].notified = false;
+            s_tasks[i].done = false;
+            s_ui_dirty = true;
+            hit = true;
+            break;
+        }
+    }
+    xSemaphoreGive(s_lock);
+    if (hit) schedule_save();
+    return hit;
+}
+
+bool tasks_complete_id(uint32_t id)
+{
+    if (!s_lock) return false;
+    bool hit = false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (int i = 0; i < s_count; i++) {
+        if (s_tasks[i].id == id) {
+            s_tasks[i].done = true;
+            s_tasks[i].notified = true;
+            s_ui_dirty = true;
+            hit = true;
+            break;
+        }
+    }
+    xSemaphoreGive(s_lock);
+    if (hit) schedule_save();
+    return hit;
+}
+
 void tasks_format_for_prompt(char *buf, size_t len)
 {
     if (!buf || len == 0) return;
@@ -338,9 +426,15 @@ void tasks_format_for_prompt(char *buf, size_t len)
     }
     size_t pos = 0;
     for (int i = 0; i < s_count && pos + 16 < len; i++) {
-        int n = snprintf(buf + pos, len - pos, "%s%d. [%c] %s",
+        char hm[12] = "";
+        if (s_tasks[i].due_ts > 0) {
+            char tstr[8];
+            format_hhmm(s_tasks[i].due_ts, tstr, sizeof(tstr));
+            snprintf(hm, sizeof(hm), "%s · ", tstr);
+        }
+        int n = snprintf(buf + pos, len - pos, "%s%d. [%c] %s%s",
                          pos ? "\n" : "", i + 1,
-                         s_tasks[i].done ? 'x' : ' ', s_tasks[i].title);
+                         s_tasks[i].done ? 'x' : ' ', hm, s_tasks[i].title);
         if (n <= 0 || (size_t)n >= len - pos) break;
         pos += (size_t)n;
     }
@@ -356,9 +450,15 @@ int tasks_dump_lines(char *buf, size_t len)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     size_t pos = 0;
     for (int i = 0; i < s_count && pos + 16 < len; i++) {
-        int n = snprintf(buf + pos, len - pos, "!TASK %lu %d %s\n",
+        char hm[16] = "";
+        if (s_tasks[i].due_ts > 0) {
+            char tstr[8];
+            format_hhmm(s_tasks[i].due_ts, tstr, sizeof(tstr));
+            snprintf(hm, sizeof(hm), "%s · ", tstr);
+        }
+        int n = snprintf(buf + pos, len - pos, "!TASK %lu %d %s%s\n",
                          (unsigned long)s_tasks[i].id,
-                         s_tasks[i].done ? 1 : 0, s_tasks[i].title);
+                         s_tasks[i].done ? 1 : 0, hm, s_tasks[i].title);
         if (n <= 0 || (size_t)n >= len - pos) break;
         pos += (size_t)n;
     }
@@ -431,9 +531,15 @@ void tasks_ui_open(void)
     }
 
     for (int i = 0; i < n; i++) {
-        char title_copy[96];
+        char title_copy[120];
         bool done_copy = s_tasks[i].done;
-        strlcpy(title_copy, s_tasks[i].title, sizeof(title_copy));
+        if (s_tasks[i].due_ts > 0) {
+            char hm[8];
+            format_hhmm(s_tasks[i].due_ts, hm, sizeof(hm));
+            snprintf(title_copy, sizeof(title_copy), "%s · %s", hm, s_tasks[i].title);
+        } else {
+            strlcpy(title_copy, s_tasks[i].title, sizeof(title_copy));
+        }
         xSemaphoreGive(s_lock);
 
         lv_obj_t *row = lv_obj_create(s_list);

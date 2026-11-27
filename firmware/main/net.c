@@ -26,14 +26,14 @@ typedef struct {
 } known_t;
 
 static const char *TAG = "net";
-static esp_netif_t *s_netif;
+static esp_netif_t *s_netif, *s_ap_netif;
 static SemaphoreHandle_t s_lock;
 static esp_timer_handle_t s_rescan;
 
 static known_t s_known[MAX_KNOWN];
 static int s_known_n;
 
-static volatile bool s_connected, s_started;
+static volatile bool s_connected, s_started, s_ap_active;
 static char s_cur_ssid[33];
 static int s_tries;
 
@@ -231,6 +231,7 @@ void net_start(void)
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     s_netif = esp_netif_create_default_wifi_sta();
+    s_ap_netif = esp_netif_create_default_wifi_ap();
 
     wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&init));
@@ -298,3 +299,38 @@ void net_connect_new(const char *ssid, const char *password)
 }
 
 net_new_state_t net_new_state(void) { return s_new_state; }
+
+bool net_ap_start(const char *ap_ssid)
+{
+    if (!s_started || !s_ap_netif) return false;
+    if (s_ap_active) return true;
+    wifi_config_t ap = {0};
+    const char *name = (ap_ssid && ap_ssid[0]) ? ap_ssid : "SegundaMente-Placa";
+    strlcpy((char *)ap.ap.ssid, name, sizeof(ap.ap.ssid));
+    ap.ap.ssid_len = strlen((const char *)ap.ap.ssid);
+    wifi_ap_record_t sta_info;
+    ap.ap.channel = (s_connected && esp_wifi_sta_get_ap_info(&sta_info) == ESP_OK &&
+                     sta_info.primary >= 1 && sta_info.primary <= 13)
+                        ? sta_info.primary
+                        : 1;
+    ap.ap.max_connection = 1;
+    ap.ap.authmode = WIFI_AUTH_OPEN;
+    if (esp_wifi_set_mode(WIFI_MODE_APSTA) != ESP_OK) return false;
+    if (esp_wifi_set_config(WIFI_IF_AP, &ap) != ESP_OK) {
+        esp_wifi_set_mode(WIFI_MODE_STA);
+        return false;
+    }
+    s_ap_active = true;
+    ESP_LOGI(TAG, "rede própria ligada: \"%s\" canal %d (192.168.4.1)", name, ap.ap.channel);
+    return true;
+}
+
+void net_ap_stop(void)
+{
+    if (!s_ap_active) return;
+    s_ap_active = false;
+    esp_wifi_set_mode(WIFI_MODE_STA);
+    ESP_LOGI(TAG, "rede própria desligada");
+}
+
+bool net_ap_active(void) { return s_ap_active; }

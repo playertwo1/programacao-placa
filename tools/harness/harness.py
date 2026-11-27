@@ -12,7 +12,7 @@ import zlib
 import serial
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-PROTOCOL_PREFIXES = ("OK ", "ERR ", "!SNAP ", "!ENDSNAP", "!TIMING ", "!TASK ", "!MEM ")
+PROTOCOL_PREFIXES = ("OK ", "ERR ", "!SNAP ", "!ENDSNAP", "!TIMING ", "!TASK ", "!MEM ", "!ALARM ")
 
 
 def open_serial(port: str, timeout: float) -> serial.Serial:
@@ -329,6 +329,13 @@ def build_parser() -> argparse.ArgumentParser:
     tasks_p.add_argument("action", nargs="?", choices=("list", "clear"), default="list")
     mem_p = subparsers.add_parser("memories", help="List, test prune, or clear persistent memories")
     mem_p.add_argument("action", nargs="?", choices=("list", "clear", "test_prune"), default="list")
+    alm_p = subparsers.add_parser("alarms", help="List or clear alarms")
+    alm_p.add_argument("action", nargs="?", choices=("list", "clear"), default="list")
+    subparsers.add_parser("weather", help="Print current weather state")
+    prt_p = subparsers.add_parser("portal", help="Start, stop, or self-test configuration HTTP portal")
+    prt_p.add_argument("action", choices=("on", "off", "test"))
+    rp_p = subparsers.add_parser("remind_past", help="Inject past-due reminder to test missed alert")
+    rp_p.add_argument("title", type=str)
 
     ask_p = subparsers.add_parser("ask", help="Send !ask <prompt> and print response")
     ask_p.add_argument("prompt", type=str, help="Question text to send")
@@ -340,7 +347,7 @@ def build_parser() -> argparse.ArgumentParser:
     ui_p = subparsers.add_parser("ui", help="Send !ui <mode> to force or reset UI mode")
     ui_p.add_argument(
         "mode",
-        choices=("idle", "listening", "thinking", "speaking", "tasks", "task_added", "err_wifi", "err_ai", "err_limit", "auto"),
+        choices=("idle", "listening", "thinking", "speaking", "tasks", "task_added", "reminder", "alarms", "err_wifi", "err_ai", "err_limit", "auto"),
         help="Target UI mode",
     )
 
@@ -429,6 +436,24 @@ def main(argv: list[str] | None = None) -> int:
                 print(line)
                 if line.startswith("OK memories"):
                     break
+        elif args.command == "alarms":
+            cmd = "!alarms clear" if args.action == "clear" else "!alarms"
+            send_command(ser, cmd)
+            deadline = time.monotonic() + args.timeout
+            while True:
+                line = read_protocol_line(ser, deadline)
+                print(line)
+                if line.startswith("OK alarms"):
+                    break
+        elif args.command == "weather":
+            send_command(ser, "!weather")
+            print(expect_ok(ser, "OK weather", args.timeout))
+        elif args.command == "portal":
+            send_command(ser, f"!portal {args.action}")
+            print(expect_ok(ser, "OK portal", args.timeout))
+        elif args.command == "remind_past":
+            send_command(ser, f"!remind_past {args.title}")
+            print(expect_ok(ser, "OK remind_past", args.timeout))
         elif args.command == "ask":
             send_command(ser, f"!ask {prompt_clean}")
             print(expect_ok(ser, "OK ask", args.timeout))
