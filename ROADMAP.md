@@ -3,7 +3,7 @@
 | Etapa | Estado | Índice |
 |---|---|---|
 | Assistente de voz | V0, V1 (relay bloqueado para ChatGPT; ativo para hub/ponte/agenda) e V2 concluídas; V3–V12 implementadas neste repositório e validadas pela USB/autotestes na `COM7`, aguardando testes presenciais, decisões abertas e integrações em apps externos (27/11/2026) | [docs/roadmap/ASSISTENTE-DE-VOZ.md](docs/roadmap/ASSISTENTE-DE-VOZ.md) |
-| Painel de uso (Claude e Codex, 5 h e semana) | U1 e U2 implementadas (`tokenserver.py`, tela `Uso` na placa e rota `/v1/usage` no Worker) e validadas por autoteste + USB na `COM7`, aguardando decisão de agendamento no PC, `wrangler deploy` e teste presencial no hotspot (27/11/2026) | [docs/roadmap/PAINEL-DE-USO.md](docs/roadmap/PAINEL-DE-USO.md) |
+| Painel de uso (Claude e Codex, 5 h e semana) | U1 e U2 implementadas (`tokenserver.py`, tela `Uso` na placa e rota `/v1/usage` no Worker publicada em produção em 27/11/2026) e validadas por autoteste + USB na `COM7`, aguardando decisão de agendamento no PC e teste presencial no hotspot (27/11/2026) | [docs/roadmap/PAINEL-DE-USO.md](docs/roadmap/PAINEL-DE-USO.md) |
 
 ## Pendências presenciais para quando você voltar
 
@@ -16,7 +16,7 @@
 
 ### 2. Celular e Rede Externa (Cartão microSD / V11 já validado!)
 - **Portal no celular (V9.2):** abrir `Wi-Fi` -> `Celular` na placa, conectar o telefone na rede `SegundaMente-Placa` (`http://192.168.4.1`) e salvar cidade/URLs sem recompilar.
-- **Hotspot / Fora de casa (CPU2 e CP9):** publicar o Worker atualizado (`cd relay && npx wrangler deploy`), iniciar `python tools/tokenserver/tokenserver.py --publish-relay` no PC e ligar a placa no roteador do celular para validar números de uso e agenda fora da rede de casa.
+- **Hotspot / Fora de casa (CPU2 e CP9):** Worker já publicado e validado em produção em 27/11/2026 (`npx wrangler deploy` OK); iniciar `python tools/tokenserver/tokenserver.py --publish-relay` no PC e ligar a placa no roteador do celular para validar números de uso e agenda fora da rede de casa.
 - **Cartão microSD (`V11` / `CP11` concluído em 27/11/2026):** backup salvo em `C:\Users\notefael\Downloads\backup-microsd-EZSD1` (`48` arquivos, `292.068.352` bytes) e cartão `EZSD1` formatado em `FAT32` (`58968 MB` livres, `mounted=1 rw=1` após reinício).
 
 ### 3. Decisões abertas e repositórios externos

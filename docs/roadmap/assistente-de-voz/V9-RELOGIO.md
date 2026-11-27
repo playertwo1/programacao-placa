@@ -1,6 +1,6 @@
 # V9 — Relógio
 
-**Estado:** Em andamento (V9.1, V9.2, V9.4 e V9.5 implementadas e validadas localmente e na `COM7`; falta confirmação V9.3 sobre Google Agenda, `wrangler deploy` e teste presencial CP9). **Checkpoint:** CP9. **Índice:** [ASSISTENTE-DE-VOZ](../ASSISTENTE-DE-VOZ.md).
+**Estado:** Em andamento (V9.1, V9.2, V9.4 e V9.5 implementadas e Worker publicado em produção; falta confirmar Google Agenda / `GCAL_ICS_URL` e validar no celular para CP9). **Checkpoint:** CP9. **Índice:** [ASSISTENTE-DE-VOZ](../ASSISTENTE-DE-VOZ.md).
 
 **Resultado:** a tela de descanso mostra o clima de agora e de amanhã e a agenda do dia do Google Agenda, e o usuário configura Wi-Fi, cidade e o resto por uma página no celular (D31, D32).
 
@@ -15,4 +15,4 @@
 
 ## Aceite (CP9)
 - Verificado na `COM7`: clima bate com Open-Meteo para São Fidélis e o portal HTTP aceita e aplica configurações em loopback.
-- Pendente — `wrangler deploy`, cadastro de `GCAL_ICS_URL` e validação presencial pelo navegador do celular conectado em `SegundaMente-Placa`.
+- Pendente — cadastro de `GCAL_ICS_URL` (`npx wrangler secret put GCAL_ICS_URL`) e validação presencial pelo navegador do celular conectado em `SegundaMente-Placa`. (`/v1/agenda` e `/v1/bridge` já publicados no Worker `09190e5f-a3df-4201-8d95-3e4e68860d31` em 27/11/2026.)
