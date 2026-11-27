@@ -276,8 +276,13 @@ static bool parse_usage_json(const char *json_str, bool via_relay)
     s_usage.codex_5h_min = json_opt_int(j, "codexSessionResetMin");
     s_usage.codex_wk_pct = json_opt_int(j, "codexWeekPct");
     s_usage.codex_wk_min = json_opt_int(j, "codexWeekResetMin");
+    s_usage.ag_5h_pct = json_opt_int(j, "antigravitySessionPct");
+    s_usage.ag_5h_min = json_opt_int(j, "antigravitySessionResetMin");
+    s_usage.ag_wk_pct = json_opt_int(j, "antigravityWeekPct");
+    s_usage.ag_wk_min = json_opt_int(j, "antigravityWeekResetMin");
     s_usage.claude_stale = cJSON_IsTrue(cJSON_GetObjectItem(j, "claudeStale"));
     s_usage.codex_stale = cJSON_IsTrue(cJSON_GetObjectItem(j, "codexStale"));
+    s_usage.ag_stale = (s_usage.ag_5h_pct < 0) || cJSON_IsTrue(cJSON_GetObjectItem(j, "antigravityStale"));
     s_usage.has_data = true;
     s_usage.online = true;
     s_usage.via_relay = via_relay;
@@ -302,12 +307,16 @@ static void derive_url_from_usage(const char *usage_url, const char *suffix, cha
 
 static void poll_usage(void)
 {
-    char u_url[128], r_url[128], r_key[128];
+    char u_url[160], b_url[128], r_url[128], r_key[128];
     xSemaphoreTake(s_lock, portMAX_DELAY);
     strlcpy(u_url, s_usage_url, sizeof(u_url));
+    strlcpy(b_url, s_bridge_url, sizeof(b_url));
     strlcpy(r_url, s_relay_url, sizeof(r_url));
     strlcpy(r_key, s_relay_key, sizeof(r_key));
     xSemaphoreGive(s_lock);
+    if (!u_url[0] && b_url[0]) {
+        snprintf(u_url, sizeof(u_url), "%s/api/tokens", b_url);
+    }
 
     bool ok = false;
     if (u_url[0]) {
@@ -333,10 +342,14 @@ static void poll_usage(void)
 
 static void poll_agents(void)
 {
-    char u_url[128];
+    char u_url[160], b_url[128];
     xSemaphoreTake(s_lock, portMAX_DELAY);
     strlcpy(u_url, s_usage_url, sizeof(u_url));
+    strlcpy(b_url, s_bridge_url, sizeof(b_url));
     xSemaphoreGive(s_lock);
+    if (!u_url[0] && b_url[0]) {
+        snprintf(u_url, sizeof(u_url), "%s/api/tokens", b_url);
+    }
     if (!u_url[0]) return;
 
     char url[160];
@@ -406,10 +419,14 @@ static void poll_agents(void)
 
 static void send_agent_decision_now(const char *decision)
 {
-    char u_url[128], aid[64];
+    char u_url[160], b_url[128], aid[64];
     xSemaphoreTake(s_lock, portMAX_DELAY);
     strlcpy(u_url, s_usage_url, sizeof(u_url));
+    strlcpy(b_url, s_bridge_url, sizeof(b_url));
     strlcpy(aid, s_agent.app_id, sizeof(aid));
+    if (!u_url[0] && b_url[0]) {
+        snprintf(u_url, sizeof(u_url), "%s/api/tokens", b_url);
+    }
     int64_t age = esp_timer_get_time() - s_agent.app_seen_us;
     if (!aid[0] || age > APPROVAL_TTL_US) {
         s_agent.has_approval = false;
@@ -562,7 +579,13 @@ static void sync_tasks_lan(const char *b_url, const char *b_key)
         char *resp = NULL;
         int st = http_req_psram(url, HTTP_METHOD_POST, b_key, "application/json",
                                 body, (int)strlen(body), 2200, &resp, HTTP_SMALL_MAX);
-        if (st == 200 && resp) {
+        if (st == 401) {
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            s_bridge_key[0] = '\0';
+            s_bridge_mode = HUB_BRIDGE_ALONE;
+            xSemaphoreGive(s_lock);
+            schedule_save();
+        } else if (st == 200 && resp) {
             cJSON *sent = cJSON_Parse(arr);
             int sn = cJSON_GetArraySize(sent);
             for (int i = 0; i < sn; i++) {
@@ -590,6 +613,30 @@ static void poll_bridge(void)
     xSemaphoreGive(s_lock);
 
     if (!b_key[0]) {
+        if (b_url[0] && s_pair_code[0]) {
+            char url[160], pbody[96], *resp = NULL;
+            snprintf(url, sizeof(url), "%s/v1/pair", b_url);
+            snprintf(pbody, sizeof(pbody), "{\"code\":\"%s\",\"device_id\":\"esp32-s3\"}", s_pair_code);
+            int st = http_req_psram(url, HTTP_METHOD_POST, NULL, "application/json",
+                                    pbody, (int)strlen(pbody), 1800, &resp, 512);
+            if (st == 200 && resp) {
+                cJSON *j = cJSON_Parse(resp);
+                const char *k = j ? cJSON_GetStringValue(cJSON_GetObjectItem(j, "key")) : NULL;
+                if (j && cJSON_IsTrue(cJSON_GetObjectItem(j, "ok")) && k && k[0]) {
+                    xSemaphoreTake(s_lock, portMAX_DELAY);
+                    strlcpy(s_bridge_key, k, sizeof(s_bridge_key));
+                    s_bridge_mode = HUB_BRIDGE_LAN;
+                    xSemaphoreGive(s_lock);
+                    schedule_save();
+                    ESP_LOGI(TAG, "pareamento com Lumen concluido");
+                    cJSON_Delete(j);
+                    free(resp);
+                    return;
+                }
+                cJSON_Delete(j);
+            }
+            free(resp);
+        }
         s_bridge_mode = HUB_BRIDGE_ALONE;
         return;
     }
@@ -906,6 +953,11 @@ bool hub_usage_snapshot(hub_usage_t *out)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     *out = s_usage;
     xSemaphoreGive(s_lock);
+    if (!out->has_data) {
+        out->claude_5h_pct = out->claude_5h_min = out->claude_wk_pct = out->claude_wk_min = -1;
+        out->codex_5h_pct = out->codex_5h_min = out->codex_wk_pct = out->codex_wk_min = -1;
+        out->ag_5h_pct = out->ag_5h_min = out->ag_wk_pct = out->ag_wk_min = -1;
+    }
     return out->has_data;
 }
 
@@ -940,13 +992,13 @@ static lv_obj_t *make_lbl(lv_obj_t *parent, const lv_font_t *font, uint32_t hex,
 static void add_back_btn(lv_obj_t *parent, lv_event_cb_t cb)
 {
     lv_obj_t *b = lv_button_create(parent);
-    lv_obj_set_size(b, 112, 48);
-    lv_obj_align(b, LV_ALIGN_TOP_RIGHT, -20, 18);
+    lv_obj_set_size(b, 108, 42);
+    lv_obj_align(b, LV_ALIGN_TOP_RIGHT, -22, 12);
     lv_obj_set_style_bg_color(b, lv_color_hex(0x1C1B19), 0);
     lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(b, 1, 0);
     lv_obj_set_style_border_color(b, lv_color_hex(0x33312E), 0);
-    lv_obj_set_style_radius(b, 24, 0);
+    lv_obj_set_style_radius(b, 21, 0);
     lv_obj_set_style_shadow_width(b, 0, 0);
     lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, NULL);
     lv_obj_t *l = make_lbl(b, &font_inter_20, 0xE99A3D, "Voltar");
@@ -956,8 +1008,28 @@ static void add_back_btn(lv_obj_t *parent, lv_event_cb_t cb)
 static void fmt_reset(int mins, char *out, size_t len)
 {
     if (mins < 0) strlcpy(out, "zera em —", len);
-    else if (mins >= 60) snprintf(out, len, "zera em %dh %dmin", mins / 60, mins % 60);
+    else if (mins >= 1440) snprintf(out, len, "zera em %dd %dh", mins / 1440, (mins % 1440) / 60);
+    else if (mins >= 60) snprintf(out, len, "zera em %dh %02dmin", mins / 60, mins % 60);
     else snprintf(out, len, "zera em %dmin", mins);
+}
+
+static void add_segmented_bar(lv_obj_t *card, int pct, int y)
+{
+    enum { K_SEGS = 40, K_W = 7, K_GAP = 3 };
+    int clamped = pct < 0 ? 0 : (pct > 100 ? 100 : pct);
+    int filled = (clamped * K_SEGS + 50) / 100;
+    for (int i = 0; i < K_SEGS; i++) {
+        lv_obj_t *seg = lv_obj_create(card);
+        lv_obj_remove_style_all(seg);
+        lv_obj_set_size(seg, K_W, 8);
+        lv_obj_set_pos(seg, 16 + i * (K_W + K_GAP), y);
+        lv_obj_set_style_radius(seg, 2, 0);
+        lv_obj_set_style_bg_opa(seg, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(
+            seg,
+            lv_color_hex(i < filled ? 0xE99A3D : 0x050505),
+            0);
+    }
 }
 
 static void add_quota_row(lv_obj_t *card, const char *lbl, int pct, int reset_min, int y)
@@ -971,24 +1043,39 @@ static void add_quota_row(lv_obj_t *card, const char *lbl, int pct, int reset_mi
     lv_obj_set_pos(l, 16, y);
 
     lv_obj_t *r = make_lbl(card, &font_inter_20, 0xAAA6A0, rstr);
-    lv_obj_set_pos(r, 94, y);
+    lv_obj_set_pos(r, 88, y);
 
     lv_obj_t *pv = make_lbl(card, &font_inter_20, pct >= 0 ? 0xE99A3D : 0xAAA6A0, pstr);
     lv_obj_align(pv, LV_ALIGN_TOP_RIGHT, -16, y);
 
-    lv_obj_t *bar = lv_bar_create(card);
-    lv_obj_set_size(bar, 392, 10);
-    lv_obj_set_pos(bar, 16, y + 28);
-    lv_bar_set_range(bar, 0, 100);
-    lv_bar_set_value(bar, pct > 0 ? (pct > 100 ? 100 : pct) : 0, LV_ANIM_OFF);
-    lv_obj_set_style_radius(bar, LV_RADIUS_CIRCLE, LV_PART_MAIN);
-    lv_obj_set_style_radius(bar, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
-    lv_obj_set_style_bg_color(bar, lv_color_hex(0x000000), LV_PART_MAIN);
-    lv_obj_set_style_bg_color(bar, lv_color_hex(pct >= 0 ? 0xE99A3D : 0x33312E), LV_PART_INDICATOR);
+    add_segmented_bar(card, pct, y + 25);
 }
 
 static void on_usage_back(lv_event_t *e) { (void)e; hub_usage_ui_close(); }
 static void on_open_pair(lv_event_t *e) { (void)e; hub_usage_ui_close(); hub_pair_ui_open(); }
+
+static void add_provider_card(lv_obj_t *parent, const char *name, bool stale,
+                              int p5h, int m5h, int pwk, int mwk, int y)
+{
+    lv_obj_t *card = lv_obj_create(parent);
+    lv_obj_remove_style_all(card);
+    lv_obj_set_size(card, 432, 114);
+    lv_obj_set_pos(card, 24, y);
+    lv_obj_set_style_radius(card, 14, 0);
+    lv_obj_set_style_bg_color(card, lv_color_hex(0x161412), 0);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(card, 1, 0);
+    lv_obj_set_style_border_color(card, lv_color_hex(0x33312E), 0);
+
+    lv_obj_t *hdr = make_lbl(card, &font_inter_24, 0xF3EEE6, name);
+    lv_obj_set_pos(hdr, 16, 6);
+    const char *badge = (p5h < 0 && pwk < 0) ? "SEM DADO" : (stale ? "CACHED" : "AO VIVO");
+    lv_obj_t *sh = make_lbl(card, &font_inter_20, 0x85817B, badge);
+    lv_obj_align(sh, LV_ALIGN_TOP_RIGHT, -16, 8);
+
+    add_quota_row(card, "5 h", p5h, m5h, 35);
+    add_quota_row(card, "Sem.", pwk, mwk, 73);
+}
 
 void hub_usage_ui_open(void)
 {
@@ -1005,46 +1092,27 @@ void hub_usage_ui_open(void)
     lv_obj_remove_flag(s_usage_panel, LV_OBJ_FLAG_SCROLLABLE);
 
     lv_obj_t *t = make_lbl(s_usage_panel, &font_inter_36, 0xF3EEE6, "Uso");
-    lv_obj_set_pos(t, 24, 18);
+    lv_obj_set_pos(t, 24, 8);
 
     const char *st_txt = !u.has_data ? "Sem dados do PC"
                          : !u.online ? "Offline · Cache"
                          : u.via_relay ? "Via relay"
                                        : "PC na rede";
     lv_obj_t *sub = make_lbl(s_usage_panel, &font_inter_20, u.online ? 0xE99A3D : 0xAAA6A0, st_txt);
-    lv_obj_set_pos(sub, 24, 62);
+    lv_obj_set_pos(sub, 24, 52);
     add_back_btn(s_usage_panel, on_usage_back);
 
-    for (int k = 0; k < 2; k++) {
-        lv_obj_t *card = lv_obj_create(s_usage_panel);
-        lv_obj_remove_style_all(card);
-        lv_obj_set_size(card, 432, 156);
-        lv_obj_set_pos(card, 24, 96 + k * 168);
-        lv_obj_set_style_radius(card, 18, 0);
-        lv_obj_set_style_bg_color(card, lv_color_hex(0x1C1B19), 0);
-        lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(card, 1, 0);
-        lv_obj_set_style_border_color(card, lv_color_hex(0x33312E), 0);
-
-        bool stale = (k == 0) ? u.claude_stale : u.codex_stale;
-        lv_obj_t *hdr = make_lbl(card, &font_inter_24, 0xF3EEE6, k == 0 ? "Claude" : "Codex");
-        lv_obj_set_pos(hdr, 16, 12);
-        lv_obj_t *sh = make_lbl(card, &font_inter_20, 0xAAA6A0, stale ? "CACHED" : "AO VIVO");
-        lv_obj_align(sh, LV_ALIGN_TOP_RIGHT, -16, 14);
-
-        if (k == 0) {
-            add_quota_row(card, "5 h", u.claude_5h_pct, u.claude_5h_min, 50);
-            add_quota_row(card, "Sem.", u.claude_wk_pct, u.claude_wk_min, 102);
-        } else {
-            add_quota_row(card, "5 h", u.codex_5h_pct, u.codex_5h_min, 50);
-            add_quota_row(card, "Sem.", u.codex_wk_pct, u.codex_wk_min, 102);
-        }
-    }
+    add_provider_card(s_usage_panel, "Claude", u.claude_stale,
+                      u.claude_5h_pct, u.claude_5h_min, u.claude_wk_pct, u.claude_wk_min, 84);
+    add_provider_card(s_usage_panel, "Codex", u.codex_stale,
+                      u.codex_5h_pct, u.codex_5h_min, u.codex_wk_pct, u.codex_wk_min, 206);
+    add_provider_card(s_usage_panel, "Antigravity", u.ag_stale,
+                      u.ag_5h_pct, u.ag_5h_min, u.ag_wk_pct, u.ag_wk_min, 328);
 
     lv_obj_t *pbtn = lv_button_create(s_usage_panel);
     lv_obj_remove_style_all(pbtn);
-    lv_obj_set_size(pbtn, 220, 36);
-    lv_obj_align(pbtn, LV_ALIGN_BOTTOM_LEFT, 24, -8);
+    lv_obj_set_size(pbtn, 300, 32);
+    lv_obj_align(pbtn, LV_ALIGN_BOTTOM_LEFT, 24, -6);
     lv_obj_add_event_cb(pbtn, on_open_pair, LV_EVENT_CLICKED, NULL);
     char bbuf[64];
     snprintf(bbuf, sizeof(bbuf), "Ponte: %s · Parear", hub_bridge_mode_label());

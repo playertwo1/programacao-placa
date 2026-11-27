@@ -22,8 +22,13 @@ typedef struct {
     int codex_5h_min;
     int codex_wk_pct;
     int codex_wk_min;
+    int ag_5h_pct;
+    int ag_5h_min;
+    int ag_wk_pct;
+    int ag_wk_min;
     bool claude_stale;
     bool codex_stale;
+    bool ag_stale;
     bool has_data;
     bool online;
     bool via_relay;
