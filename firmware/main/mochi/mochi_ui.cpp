@@ -4,165 +4,516 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 
-#include "Mochi.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
-#include "nvs.h"
 
 namespace {
 
 constexpr const char *TAG = "mochi_ui";
-constexpr int kFaceSize = 240;
-constexpr float kFaceScale = kFaceSize / 400.0f;
-constexpr uint16_t kPureBlackRgb565 = 0x0000;
+
+constexpr int kFullW = 480;
+constexpr int kFullH = 300;
+constexpr int kCompactW = 220;
+constexpr int kCompactH = 88;
+constexpr int kShowW = 480;
+constexpr int kShowH = 264;
 
 struct StateInfo {
-    mochi::State mochi_state;
     const char *title;
     const char *button;
 };
 
 constexpr StateInfo kStates[5] = {
-    {mochi::State::Sleeping, "Dormindo", "Dormir"},
-    {mochi::State::Listening, "Ouvindo", "Ouvir"},
-    {mochi::State::Thinking, "Pensando", "Pensar"},
-    {mochi::State::Speaking, "Falando", "Falar"},
-    {mochi::State::Idle, "Calmo", "Calmo"},
+    {"Dormindo", "Dormir"},
+    {"Ouvindo", "Ouvir"},
+    {"Pensando", "Pensar"},
+    {"Falando", "Falar"},
+    {"Calmo", "Calmo"},
 };
 
-lv_obj_t *s_panel = nullptr;
-lv_obj_t *s_img = nullptr;
-lv_obj_t *s_lbl_title = nullptr;
-lv_obj_t *s_lbl_state = nullptr;
-lv_obj_t *s_state_btns[4] = {};
-lv_obj_t *s_state_lbls[4] = {};
-lv_timer_t *s_timer = nullptr;
+struct DomeAnim {
+    float t = 0.0f;
+    float blink_timer = 3.6f;
+    float blink_phase = 0.0f;  // 0 = open, >0 animating blink
+    float eye_open = 1.0f;
+    float gaze_x = 0.0f;
+    float gaze_y = 0.0f;
+    float mouth_open = 0.0f;
+    float speech_lvl = 0.0f;
+    mochi_face_state_t state = MOCHI_FACE_CALM;
+};
 
-uint16_t *s_fb = nullptr;
-lv_image_dsc_t s_dsc = {};
+inline uint16_t pack_rgb565(uint8_t r, uint8_t g, uint8_t b)
+{
+    return static_cast<uint16_t>(((r & 0xF8u) << 8) | ((g & 0xFCu) << 3) | (b >> 3));
+}
 
-mochi::Mascot s_mascot;
-int s_saved_char = 0;
-int s_char_idx = 0;
-mochi_face_state_t s_state = MOCHI_FACE_LISTENING;
-int64_t s_last_us = 0;
-int64_t s_speak_start_us = 0;
-esp_timer_handle_t s_save_timer = nullptr;
+inline void blend_pixel(uint16_t *fb, int w, int h, int x, int y,
+                        uint8_t sr, uint8_t sg, uint8_t sb, float alpha)
+{
+    if (x < 0 || x >= w || y < 0 || y >= h || alpha <= 0.004f) return;
+    uint16_t *dst = &fb[y * w + x];
+    if (alpha >= 0.996f) {
+        *dst = pack_rgb565(sr, sg, sb);
+        return;
+    }
+    const uint16_t p = *dst;
+    const uint8_t dr = static_cast<uint8_t>(((p >> 11) & 0x1Fu) * 255u / 31u);
+    const uint8_t dg = static_cast<uint8_t>(((p >> 5) & 0x3Fu) * 255u / 63u);
+    const uint8_t db = static_cast<uint8_t>((p & 0x1Fu) * 255u / 31u);
+    const float inv = 1.0f - alpha;
+    const uint8_t nr = static_cast<uint8_t>(std::clamp(sr * alpha + dr * inv, 0.0f, 255.0f));
+    const uint8_t ng = static_cast<uint8_t>(std::clamp(sg * alpha + dg * inv, 0.0f, 255.0f));
+    const uint8_t nb = static_cast<uint8_t>(std::clamp(sb * alpha + db * inv, 0.0f, 255.0f));
+    *dst = pack_rgb565(nr, ng, nb);
+}
 
+void bake_dome_backdrop(uint16_t *buf, int w, int h,
+                        float cx, float cy, float rx, float ry)
+{
+    const float inv_rx = 1.0f / rx;
+    const float inv_ry = 1.0f / ry;
+
+    for (int y = 0; y < h; ++y) {
+        const float dy = (static_cast<float>(y) - cy) * inv_ry;
+        const float dy2 = dy * dy;
+        uint16_t *row = &buf[y * w];
+        for (int x = 0; x < w; ++x) {
+            const float dx = (static_cast<float>(x) - cx) * inv_rx;
+            const float d = std::sqrt(dx * dx + dy2);
+
+            if (d >= 1.055f) {
+                row[x] = 0x0000;
+                continue;
+            }
+
+            float r = 255.0f;
+            float g = 246.0f;
+            float b = 236.0f;
+
+            if (d > 0.66f) {
+                const float t = std::clamp((d - 0.66f) / 0.31f, 0.0f, 1.0f);
+                const float s = t * t * (3.0f - 2.0f * t);
+                // Slightly deeper warm shading along the upper dome crest
+                const float top_bias = std::clamp(-dy * 0.55f + 0.55f, 0.45f, 1.0f);
+                const float shade = s * (0.62f + 0.38f * top_bias);
+                r = 255.0f + (108.0f - 255.0f) * shade;
+                g = 246.0f + (89.0f - 246.0f) * shade;
+                b = 236.0f + (79.0f - 236.0f) * shade;
+            }
+
+            // Curved glossy specular highlight arc near top of dome
+            if (dy < 0.0f && d > 0.855f && d < 0.935f) {
+                const float ang = std::atan2(dx, -dy);
+                const float max_ang = 0.62f;
+                const float abs_ang = std::fabs(ang);
+                if (abs_ang < max_ang) {
+                    const float end_taper = 1.0f - (abs_ang / max_ang) * (abs_ang / max_ang);
+                    const float half_w = 0.0115f * (0.25f + 0.75f * end_taper);
+                    const float dist = std::fabs(d - 0.896f);
+                    if (dist < half_w + 0.008f) {
+                        const float band = std::clamp(1.0f - (dist - half_w * 0.4f) / (half_w + 0.007f), 0.0f, 1.0f);
+                        const float a = band * end_taper * 0.62f;
+                        r = r + (255.0f - r) * a;
+                        g = g + (244.0f - g) * a;
+                        b = b + (235.0f - b) * a;
+                    }
+                }
+            }
+
+            // Soft feathered rim into AMOLED pure black
+            if (d > 0.965f) {
+                const float edge = std::clamp((1.055f - d) / 0.090f, 0.0f, 1.0f);
+                const float fade = edge * edge;
+                r *= fade;
+                g *= fade;
+                b *= fade;
+            }
+
+            row[x] = pack_rgb565(
+                static_cast<uint8_t>(std::clamp(r, 0.0f, 255.0f)),
+                static_cast<uint8_t>(std::clamp(g, 0.0f, 255.0f)),
+                static_cast<uint8_t>(std::clamp(b, 0.0f, 255.0f)));
+        }
+    }
+}
+
+void fill_ellipse_aa(uint16_t *fb, int w, int h,
+                     float cx, float cy, float rx, float ry, float angle_rad,
+                     uint8_t r, uint8_t g, uint8_t b, float max_alpha = 1.0f)
+{
+    if (rx <= 0.4f || ry <= 0.4f) return;
+    const float ca = std::cos(angle_rad);
+    const float sa = std::sin(angle_rad);
+    const float bound = std::max(rx, ry) + 2.0f;
+    const int x0 = std::max(0, static_cast<int>(std::floor(cx - bound)));
+    const int x1 = std::min(w - 1, static_cast<int>(std::ceil(cx + bound)));
+    const int y0 = std::max(0, static_cast<int>(std::floor(cy - bound)));
+    const int y1 = std::min(h - 1, static_cast<int>(std::ceil(cy + bound)));
+    const float inv_rx = 1.0f / rx;
+    const float inv_ry = 1.0f / ry;
+    const float aa_scale = std::min(rx, ry);
+
+    for (int y = y0; y <= y1; ++y) {
+        const float py = static_cast<float>(y) - cy;
+        for (int x = x0; x <= x1; ++x) {
+            const float px = static_cast<float>(x) - cx;
+            const float lx = (px * ca + py * sa) * inv_rx;
+            const float ly = (-px * sa + py * ca) * inv_ry;
+            const float d = std::sqrt(lx * lx + ly * ly);
+            const float edge_px = (1.0f - d) * aa_scale;
+            if (edge_px <= -0.5f) continue;
+            const float a = std::clamp(edge_px + 0.5f, 0.0f, 1.0f) * max_alpha;
+            blend_pixel(fb, w, h, x, y, r, g, b, a);
+        }
+    }
+}
+
+void fill_tongue_in_mouth(uint16_t *fb, int w, int h,
+                          float mcx, float mcy, float mrx, float mry,
+                          uint8_t tr, uint8_t tg, uint8_t tb)
+{
+    if (mrx <= 2.0f || mry <= 2.0f) return;
+    const float tcx = mcx;
+    const float tcy = mcy + mry * 0.52f;
+    const float trx = mrx * 0.64f;
+    const float try_ = mry * 0.62f;
+
+    const int x0 = std::max(0, static_cast<int>(std::floor(mcx - mrx - 1.0f)));
+    const int x1 = std::min(w - 1, static_cast<int>(std::ceil(mcx + mrx + 1.0f)));
+    const int y0 = std::max(0, static_cast<int>(std::floor(mcy - mry - 1.0f)));
+    const int y1 = std::min(h - 1, static_cast<int>(std::ceil(mcy + mry + 1.0f)));
+
+    for (int y = y0; y <= y1; ++y) {
+        const float my = (static_cast<float>(y) - mcy) / (mry * 0.86f);
+        const float ty = (static_cast<float>(y) - tcy) / try_;
+        for (int x = x0; x <= x1; ++x) {
+            const float mx = (static_cast<float>(x) - mcx) / (mrx * 0.86f);
+            const float dm = std::sqrt(mx * mx + my * my);
+            if (dm >= 1.05f) continue;
+            const float tx = (static_cast<float>(x) - tcx) / trx;
+            const float dt = std::sqrt(tx * tx + ty * ty);
+            const float a_mouth = std::clamp((1.0f - dm) * std::min(mrx, mry) + 0.5f, 0.0f, 1.0f);
+            const float a_tongue = std::clamp((1.0f - dt) * std::min(trx, try_) + 0.5f, 0.0f, 1.0f);
+            const float a = a_mouth * a_tongue;
+            if (a > 0.01f) blend_pixel(fb, w, h, x, y, tr, tg, tb, a);
+        }
+    }
+}
+
+void stroke_quad_bezier_aa(uint16_t *fb, int w, int h,
+                           float x0, float y0, float x1, float y1, float x2, float y2,
+                           float half_w, uint8_t r, uint8_t g, uint8_t b)
+{
+    constexpr int kSteps = 22;
+    float pts_x[kSteps + 1];
+    float pts_y[kSteps + 1];
+    float min_x = x0, max_x = x0, min_y = y0, max_y = y0;
+
+    for (int i = 0; i <= kSteps; ++i) {
+        const float t = static_cast<float>(i) / static_cast<float>(kSteps);
+        const float u = 1.0f - t;
+        const float px = u * u * x0 + 2.0f * u * t * x1 + t * t * x2;
+        const float py = u * u * y0 + 2.0f * u * t * y1 + t * t * y2;
+        pts_x[i] = px;
+        pts_y[i] = py;
+        min_x = std::min(min_x, px);
+        max_x = std::max(max_x, px);
+        min_y = std::min(min_y, py);
+        max_y = std::max(max_y, py);
+    }
+
+    const float pad = half_w + 2.0f;
+    const int bx0 = std::max(0, static_cast<int>(std::floor(min_x - pad)));
+    const int bx1 = std::min(w - 1, static_cast<int>(std::ceil(max_x + pad)));
+    const int by0 = std::max(0, static_cast<int>(std::floor(min_y - pad)));
+    const int by1 = std::min(h - 1, static_cast<int>(std::ceil(max_y + pad)));
+
+    for (int y = by0; y <= by1; ++y) {
+        const float py = static_cast<float>(y);
+        for (int x = bx0; x <= bx1; ++x) {
+            const float px = static_cast<float>(x);
+            float best_d2 = 1e9f;
+            for (int i = 0; i < kSteps; ++i) {
+                const float ax = pts_x[i], ay = pts_y[i];
+                const float vx = pts_x[i + 1] - ax;
+                const float vy = pts_y[i + 1] - ay;
+                const float len2 = vx * vx + vy * vy + 1e-6f;
+                const float proj = std::clamp(((px - ax) * vx + (py - ay) * vy) / len2, 0.0f, 1.0f);
+                const float dx = px - (ax + vx * proj);
+                const float dy = py - (ay + vy * proj);
+                const float d2 = dx * dx + dy * dy;
+                if (d2 < best_d2) best_d2 = d2;
+            }
+            const float dist = std::sqrt(best_d2);
+            const float a = std::clamp(half_w + 0.6f - dist, 0.0f, 1.0f);
+            if (a > 0.01f) blend_pixel(fb, w, h, x, y, r, g, b, a);
+        }
+    }
+}
+
+void update_anim(DomeAnim &a, float dt)
+{
+    dt = std::clamp(dt, 0.001f, 0.08f);
+    a.t += dt;
+
+    // Natural blink timer (disabled while sleeping)
+    float blink_open = 1.0f;
+    if (a.state == MOCHI_FACE_SLEEPING) {
+        a.blink_phase = 0.0f;
+        blink_open = 0.0f;
+    } else {
+        if (a.blink_phase > 0.0f) {
+            a.blink_phase += dt / 0.16f;
+            if (a.blink_phase >= 1.0f) {
+                a.blink_phase = 0.0f;
+                // Deterministic pseudo-random interval 3.2..5.4s
+                const float frac = std::fmod(a.t * 1.73f, 1.0f);
+                a.blink_timer = 3.2f + frac * 2.2f;
+            } else {
+                // Smooth close & open
+                blink_open = std::fabs(1.0f - 2.0f * a.blink_phase);
+            }
+        } else {
+            a.blink_timer -= dt;
+            if (a.blink_timer <= 0.0f) {
+                a.blink_phase = 0.001f;
+            }
+        }
+    }
+
+    float target_gx = 0.0f;
+    float target_gy = 0.0f;
+    float target_mouth = 0.0f;
+
+    switch (a.state) {
+    case MOCHI_FACE_SLEEPING:
+        target_gx = 0.0f;
+        target_gy = 4.0f;
+        target_mouth = 0.0f;
+        break;
+    case MOCHI_FACE_LISTENING:
+        target_gx = std::sin(a.t * 1.1f) * 3.0f;
+        target_gy = -4.5f;
+        target_mouth = 0.18f + 0.25f * a.speech_lvl;
+        break;
+    case MOCHI_FACE_THINKING:
+        target_gx = 9.5f + std::sin(a.t * 1.6f) * 4.5f;
+        target_gy = -7.5f;
+        target_mouth = 0.15f;
+        break;
+    case MOCHI_FACE_SPEAKING:
+        target_gx = std::sin(a.t * 1.4f) * 2.5f;
+        target_gy = -4.5f;
+        target_mouth = std::clamp(a.speech_lvl, 0.15f, 1.0f);
+        break;
+    case MOCHI_FACE_CALM:
+    default:
+        target_gx = std::sin(a.t * 0.55f) * 3.0f;
+        target_gy = std::sin(a.t * 0.35f) * 1.5f;
+        target_mouth = 0.0f;
+        break;
+    }
+
+    const float k = 1.0f - std::exp(-dt * 12.0f);
+    a.eye_open += (blink_open - a.eye_open) * std::min(1.0f, dt * 26.0f);
+    a.gaze_x += (target_gx - a.gaze_x) * k;
+    a.gaze_y += (target_gy - a.gaze_y) * k;
+    a.mouth_open += (target_mouth - a.mouth_open) * std::min(1.0f, dt * 18.0f);
+}
+
+void draw_mochi_features(uint16_t *fb, int w, int h,
+                         float cx, float eye_y, float scale,
+                         const DomeAnim &a)
+{
+    const float bob_speed = (a.state == MOCHI_FACE_SPEAKING) ? 3.4f
+                          : (a.state == MOCHI_FACE_SLEEPING) ? 1.1f : 1.7f;
+    const float bob_amp = (a.state == MOCHI_FACE_SPEAKING) ? 3.5f : 2.5f;
+    const float bob = std::sin(a.t * bob_speed) * bob_amp * scale;
+
+    const float gx = a.gaze_x * scale;
+    const float gy = a.gaze_y * scale;
+    const float ey = eye_y + bob;
+
+    // Cheeks (#F29F91)
+    const float cheek_dx = 175.0f * scale;
+    const float cheek_y = ey + 58.0f * scale + gy * 0.25f;
+    const float cheek_rx = 39.0f * scale;
+    const float cheek_ry = 17.5f * scale;
+    fill_ellipse_aa(fb, w, h, cx - cheek_dx + gx * 0.2f, cheek_y, cheek_rx, cheek_ry, 0.0f,
+                    242, 159, 145, 0.92f);
+    fill_ellipse_aa(fb, w, h, cx + cheek_dx + gx * 0.2f, cheek_y, cheek_rx, cheek_ry, 0.0f,
+                    242, 159, 145, 0.92f);
+
+    // Eyes (#241410)
+    const float eye_dx = 109.0f * scale;
+    const float listen_boost = (a.state == MOCHI_FACE_LISTENING) ? 1.05f : 1.0f;
+    const float eye_r = 40.5f * scale * listen_boost;
+
+    for (int side = -1; side <= 1; side += 2) {
+        const float ex = cx + side * eye_dx + gx;
+        const float ecy = ey + gy;
+
+        if (a.eye_open < 0.22f) {
+            // Closed happy/sleeping curved eyelid
+            const float w_lid = eye_r * 0.88f;
+            const float dip = (a.state == MOCHI_FACE_SLEEPING) ? (12.0f * scale) : (7.0f * scale);
+            stroke_quad_bezier_aa(fb, w, h,
+                                  ex - w_lid, ecy + 2.0f * scale,
+                                  ex, ecy + dip,
+                                  ex + w_lid, ecy + 2.0f * scale,
+                                  3.6f * scale, 36, 20, 16);
+        } else {
+            const float ry = eye_r * (0.25f + 0.75f * a.eye_open);
+            fill_ellipse_aa(fb, w, h, ex, ecy, eye_r, ry, 0.0f, 36, 20, 16, 1.0f);
+
+            // Only draw sparkles when eye is sufficiently open
+            if (a.eye_open > 0.55f) {
+                const float sa = std::clamp((a.eye_open - 0.55f) / 0.35f, 0.0f, 1.0f);
+                // Top-left large crisp white highlight
+                fill_ellipse_aa(fb, w, h,
+                                ex - 10.5f * scale, ecy - 17.5f * scale,
+                                13.5f * scale, 9.8f * scale, -0.42f,
+                                255, 255, 255, sa);
+                // Lower-right warm amber sparkle
+                fill_ellipse_aa(fb, w, h,
+                                ex + 17.5f * scale, ecy + 5.5f * scale,
+                                8.8f * scale, 6.2f * scale, -0.58f,
+                                245, 186, 107, sa);
+                // Smaller lower-right amber dot
+                fill_ellipse_aa(fb, w, h,
+                                ex + 9.2f * scale, ecy + 17.5f * scale,
+                                3.9f * scale, 3.8f * scale, 0.0f,
+                                245, 186, 107, sa);
+            }
+        }
+    }
+
+    // Mouth (#241410 + optional #EB8E82 pink tongue when speaking)
+    const float mx = cx + gx * 0.45f;
+    const float my = ey + 52.0f * scale + gy * 0.35f;
+
+    if (a.state == MOCHI_FACE_SPEAKING && a.mouth_open > 0.12f) {
+        const float mrx = (16.0f + 7.5f * a.mouth_open) * scale;
+        const float mry = (7.5f + 9.5f * a.mouth_open) * scale;
+        fill_ellipse_aa(fb, w, h, mx, my + 2.0f * scale, mrx, mry, 0.0f, 36, 20, 16, 1.0f);
+        if (mry > 7.0f * scale) {
+            fill_tongue_in_mouth(fb, w, h, mx, my + 2.0f * scale, mrx, mry, 235, 142, 130);
+        }
+    } else if (a.state == MOCHI_FACE_THINKING) {
+        const float mrx = 11.5f * scale;
+        const float mry = 6.5f * scale;
+        fill_ellipse_aa(fb, w, h, mx + 4.0f * scale, my + 4.0f * scale, mrx, mry, 0.0f,
+                        36, 20, 16, 1.0f);
+    } else if (a.state == MOCHI_FACE_LISTENING && a.mouth_open > 0.24f) {
+        const float mrx = 12.5f * scale;
+        const float mry = (6.0f + 5.5f * a.mouth_open) * scale;
+        fill_ellipse_aa(fb, w, h, mx, my + 3.0f * scale, mrx, mry, 0.0f, 36, 20, 16, 1.0f);
+    } else {
+        // Classic warm U-smile from reference
+        const float mw = 28.5f * scale;
+        const float mh = (a.state == MOCHI_FACE_SLEEPING ? 14.0f : 23.0f) * scale;
+        stroke_quad_bezier_aa(fb, w, h,
+                              mx - mw, my - 5.0f * scale,
+                              mx, my + mh,
+                              mx + mw, my - 5.0f * scale,
+                              3.8f * scale, 36, 20, 16);
+    }
+}
+
+// --- Main face state (used on Idle & Active screens) ---
 lv_obj_t *s_face_img = nullptr;
 lv_timer_t *s_face_timer = nullptr;
 uint16_t *s_face_fb = nullptr;
+uint16_t *s_face_bg_full = nullptr;
+uint16_t *s_face_bg_compact = nullptr;
 lv_image_dsc_t s_face_dsc = {};
-int s_face_size = 0;
-mochi::Mascot s_face_mascot;
-mochi_face_state_t s_face_state = MOCHI_FACE_LISTENING;
+bool s_face_compact = false;
+DomeAnim s_face_anim;
 int s_face_audio_level = 0;
 int64_t s_face_last_us = 0;
 int64_t s_face_speak_start_us = 0;
 
-void on_save_timer(void * /*arg*/)
-{
-    nvs_handle_t h = 0;
-    if (nvs_open("mochi", NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_i32(h, "char", static_cast<int32_t>(s_saved_char));
-        nvs_commit(h);
-        nvs_close(h);
-    }
-}
+// --- Showcase modal state ---
+lv_obj_t *s_panel = nullptr;
+lv_obj_t *s_img = nullptr;
+lv_obj_t *s_lbl_title = nullptr;
+lv_obj_t *s_lbl_state = nullptr;
+lv_obj_t *s_state_btns[5] = {};
+lv_obj_t *s_state_lbls[5] = {};
+lv_timer_t *s_timer = nullptr;
+uint16_t *s_fb = nullptr;
+uint16_t *s_bg_show = nullptr;
+lv_image_dsc_t s_dsc = {};
+DomeAnim s_show_anim;
+int64_t s_last_us = 0;
+int64_t s_speak_start_us = 0;
 
-void apply_sine_speech(mochi::Mascot &mascot, int64_t now_us, int64_t start_us)
+float calc_sine_speech(int64_t now_us, int64_t start_us)
 {
     const float t_sec = static_cast<float>(now_us - start_us) * 1e-6f;
     const float env = 0.65f + 0.35f * std::sin(t_sec * 3.7f);
-    const float mod = 0.5f + 0.5f * std::sin(t_sec * 9.5f) * env;
-    const float mouth = 0.1f + 0.9f * std::clamp(mod, 0.0f, 1.0f);
-    mascot.setSpeechLevel(mouth);
+    const float mod = 0.5f + 0.5f * std::sin(t_sec * 10.5f) * env;
+    return 0.18f + 0.82f * std::clamp(mod, 0.0f, 1.0f);
 }
 
-void update_speech_level(int64_t now_us)
+void update_face_speech(int64_t now_us)
 {
-    if (s_state != MOCHI_FACE_SPEAKING) {
-        s_mascot.clearSpeechLevel();
-        return;
-    }
-    apply_sine_speech(s_mascot, now_us, s_speak_start_us);
-}
-
-void update_face_speech_level(int64_t now_us)
-{
-    if (s_face_state != MOCHI_FACE_SPEAKING) {
-        s_face_mascot.clearSpeechLevel();
-        return;
-    }
-    if (s_face_audio_level > 5) {
-        const float lvl = 0.15f + 0.85f * std::clamp(s_face_audio_level / 100.0f, 0.0f, 1.0f);
-        s_face_mascot.setSpeechLevel(lvl);
+    if (s_face_anim.state == MOCHI_FACE_SPEAKING) {
+        if (s_face_audio_level > 5) {
+            s_face_anim.speech_lvl = 0.2f + 0.8f * std::clamp(s_face_audio_level / 100.0f, 0.0f, 1.0f);
+        } else {
+            s_face_anim.speech_lvl = calc_sine_speech(now_us, s_face_speak_start_us);
+        }
+    } else if (s_face_anim.state == MOCHI_FACE_LISTENING) {
+        s_face_anim.speech_lvl = std::clamp(s_face_audio_level / 100.0f, 0.0f, 1.0f);
     } else {
-        apply_sine_speech(s_face_mascot, now_us, s_face_speak_start_us);
+        s_face_anim.speech_lvl = 0.0f;
     }
 }
 
-void render_to(mochi::Mascot &mascot, uint16_t *fb, int size_px, float scale, lv_obj_t *img)
+void render_face_now()
 {
-    if (!fb || !img || size_px <= 0) return;
-    const mochi::Surface surf{fb, static_cast<size_t>(size_px) * size_px, size_px, size_px, 0};
-    mochi::Renderer(surf).clear(kPureBlackRgb565);
-    mascot.draw(surf, size_px * 0.5f, size_px * 0.52f, scale);
-    lv_obj_invalidate(img);
-}
-
-void render_frame()
-{
-    render_to(s_mascot, s_fb, kFaceSize, kFaceScale, s_img);
-}
-
-void sync_ui()
-{
-    if (!s_panel) return;
-    char title[48];
-    std::snprintf(title, sizeof(title), "%d/%d \xC2\xB7 %s",
-                  s_char_idx + 1, mochi::kCharacterCount, mochi_character_name(s_char_idx));
-    lv_label_set_text(s_lbl_title, title);
-
-    const int st_idx = static_cast<int>(s_state);
-    lv_label_set_text(s_lbl_state, kStates[st_idx].title);
-
-    for (int i = 0; i < 4; ++i) {
-        const bool active = (i == st_idx);
-        lv_obj_set_style_bg_color(s_state_btns[i], active ? lv_color_hex(0xE99A3D) : lv_color_hex(0x1C1B19), 0);
-        lv_obj_set_style_border_color(s_state_btns[i], active ? lv_color_hex(0xE99A3D) : lv_color_hex(0x33312E), 0);
-        lv_obj_set_style_text_color(s_state_lbls[i], active ? lv_color_black() : lv_color_hex(0xAAA6A0), 0);
+    if (!s_face_img || !s_face_fb) return;
+    if (s_face_compact) {
+        if (!s_face_bg_compact) return;
+        std::memcpy(s_face_fb, s_face_bg_compact, static_cast<size_t>(kCompactW) * kCompactH * sizeof(uint16_t));
+        draw_mochi_features(s_face_fb, kCompactW, kCompactH,
+                            kCompactW * 0.5f, 58.0f, 0.42f, s_face_anim);
+    } else {
+        if (!s_face_bg_full) return;
+        std::memcpy(s_face_fb, s_face_bg_full, static_cast<size_t>(kFullW) * kFullH * sizeof(uint16_t));
+        draw_mochi_features(s_face_fb, kFullW, kFullH,
+                            kFullW * 0.5f, 174.0f, 1.0f, s_face_anim);
     }
+    lv_obj_invalidate(s_face_img);
 }
 
-void on_frame(lv_timer_t * /*t*/)
+void render_showcase_now()
 {
-    const int64_t now_us = esp_timer_get_time();
-    const float dt = s_last_us > 0 ? static_cast<float>(now_us - s_last_us) * 1e-6f : (1.0f / 30.0f);
-    s_last_us = now_us;
-
-    update_speech_level(now_us);
-    s_mascot.update(dt);
-    render_frame();
+    if (!s_img || !s_fb || !s_bg_show) return;
+    std::memcpy(s_fb, s_bg_show, static_cast<size_t>(kShowW) * kShowH * sizeof(uint16_t));
+    draw_mochi_features(s_fb, kShowW, kShowH,
+                        kShowW * 0.5f, 152.0f, 0.90f, s_show_anim);
+    lv_obj_invalidate(s_img);
 }
 
 void on_face_frame(lv_timer_t * /*t*/)
 {
-    if (s_panel != nullptr || !s_face_img || !s_face_fb ||
-        lv_obj_is_hidden(s_face_img)) {
+    if (s_panel != nullptr || !s_face_img || !s_face_fb || lv_obj_is_hidden(s_face_img)) {
         s_face_last_us = 0;
         return;
     }
-
     const int64_t now_us = esp_timer_get_time();
     const float dt = s_face_last_us > 0 ? static_cast<float>(now_us - s_face_last_us) * 1e-6f : (1.0f / 30.0f);
     s_face_last_us = now_us;
 
-    update_face_speech_level(now_us);
-    s_face_mascot.update(dt);
-    render_to(s_face_mascot, s_face_fb, s_face_size, s_face_size / 400.0f, s_face_img);
+    update_face_speech(now_us);
+    update_anim(s_face_anim, dt);
+    render_face_now();
 }
 
 void on_face_delete(lv_event_t * /*e*/)
@@ -173,38 +524,51 @@ void on_face_delete(lv_event_t * /*e*/)
     }
     s_face_img = nullptr;
     s_face_dsc = {};
-    if (s_face_fb) {
-        heap_caps_free(s_face_fb);
-        s_face_fb = nullptr;
-    }
-    s_face_size = 0;
+    if (s_face_fb) { heap_caps_free(s_face_fb); s_face_fb = nullptr; }
+    if (s_face_bg_full) { heap_caps_free(s_face_bg_full); s_face_bg_full = nullptr; }
+    if (s_face_bg_compact) { heap_caps_free(s_face_bg_compact); s_face_bg_compact = nullptr; }
     s_face_last_us = 0;
+}
+
+void sync_showcase_ui()
+{
+    if (!s_panel) return;
+    const int st_idx = std::clamp(static_cast<int>(s_show_anim.state), 0, 4);
+    lv_label_set_text(s_lbl_state, kStates[st_idx].title);
+    for (int i = 0; i < 5; ++i) {
+        const bool active = (i == st_idx);
+        lv_obj_set_style_bg_color(s_state_btns[i], active ? lv_color_hex(0xE99A3D) : lv_color_hex(0x1C1B19), 0);
+        lv_obj_set_style_border_color(s_state_btns[i], active ? lv_color_hex(0xE99A3D) : lv_color_hex(0x33312E), 0);
+        lv_obj_set_style_text_color(s_state_lbls[i], active ? lv_color_black() : lv_color_hex(0xAAA6A0), 0);
+    }
+}
+
+void on_show_frame(lv_timer_t * /*t*/)
+{
+    const int64_t now_us = esp_timer_get_time();
+    const float dt = s_last_us > 0 ? static_cast<float>(now_us - s_last_us) * 1e-6f : (1.0f / 30.0f);
+    s_last_us = now_us;
+
+    if (s_show_anim.state == MOCHI_FACE_SPEAKING) {
+        s_show_anim.speech_lvl = calc_sine_speech(now_us, s_speak_start_us);
+    } else if (s_show_anim.state == MOCHI_FACE_LISTENING) {
+        s_show_anim.speech_lvl = 0.55f;
+    } else {
+        s_show_anim.speech_lvl = 0.0f;
+    }
+    update_anim(s_show_anim, dt);
+    render_showcase_now();
 }
 
 void on_close(lv_event_t * /*e*/)
 {
-    mochi_set_character(s_char_idx);
     mochi_showcase_close();
 }
 
 void on_state_btn(lv_event_t *e)
 {
     const int idx = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
-    mochi_showcase_set(s_char_idx, static_cast<mochi_face_state_t>(idx));
-}
-
-void on_prev_char(lv_event_t * /*e*/)
-{
-    const int next = (s_char_idx + mochi::kCharacterCount - 1) % mochi::kCharacterCount;
-    mochi_showcase_set(next, s_state);
-    mochi_set_character(s_char_idx);
-}
-
-void on_next_char(lv_event_t * /*e*/)
-{
-    const int next = (s_char_idx + 1) % mochi::kCharacterCount;
-    mochi_showcase_set(next, s_state);
-    mochi_set_character(s_char_idx);
+    mochi_showcase_set(0, static_cast<mochi_face_state_t>(idx));
 }
 
 lv_obj_t *make_button(lv_obj_t *parent, int w, int h, int radius,
@@ -238,89 +602,74 @@ extern "C" {
 
 void mochi_init(void)
 {
-    nvs_handle_t h = 0;
-    int32_t saved = 0;
-    if (nvs_open("mochi", NVS_READONLY, &h) == ESP_OK) {
-        nvs_get_i32(h, "char", &saved);
-        nvs_close(h);
-    }
-    s_saved_char = std::clamp(static_cast<int>(saved), 0, mochi::kCharacterCount - 1);
-    s_char_idx = s_saved_char;
-    s_face_mascot.setCharacter(static_cast<mochi::Character>(s_saved_char));
-    s_mascot.setCharacter(static_cast<mochi::Character>(s_saved_char));
-
-    if (!s_save_timer) {
-        const esp_timer_create_args_t args = {
-            .callback = on_save_timer,
-            .arg = nullptr,
-            .dispatch_method = ESP_TIMER_TASK,
-            .name = "mochi_save",
-            .skip_unhandled_events = false,
-        };
-        esp_timer_create(&args, &s_save_timer);
-    }
+    // Personagem único Mochi (novo dome animado nativo)
+    s_face_anim = DomeAnim{};
+    s_show_anim = DomeAnim{};
 }
 
 int mochi_character_count(void)
 {
-    return mochi::kCharacterCount;
+    return 1;
 }
 
 const char *mochi_character_name(int idx)
 {
-    if (idx < 0 || idx >= mochi::kCharacterCount) return "Unknown";
-    return mochi::character_name(static_cast<mochi::Character>(idx));
+    (void)idx;
+    return "Mochi";
 }
 
 int mochi_get_character(void)
 {
-    return s_saved_char;
+    return 0;
 }
 
 void mochi_set_character(int idx)
 {
-    const int clamped = std::clamp(idx, 0, mochi::kCharacterCount - 1);
-    s_saved_char = clamped;
-    s_char_idx = clamped;
-    s_face_mascot.setCharacter(static_cast<mochi::Character>(clamped));
-    if (s_panel) {
-        s_mascot.setCharacter(static_cast<mochi::Character>(clamped));
-        sync_ui();
-    }
-    if (s_save_timer) {
-        // Defer NVS flash write to esp_timer task (caller stack may live in PSRAM).
-        (void)esp_timer_stop(s_save_timer);
-        esp_timer_start_once(s_save_timer, 50000);
-    }
+    (void)idx;
 }
 
 lv_obj_t *mochi_face_create(lv_obj_t *parent, int size_px)
 {
-    if (!parent || size_px <= 0) return nullptr;
+    (void)size_px;
+    if (!parent) return nullptr;
     if (s_face_img) {
         lv_obj_delete(s_face_img);
     }
 
     s_face_fb = static_cast<uint16_t *>(
-        heap_caps_calloc(static_cast<size_t>(size_px) * size_px, sizeof(uint16_t), MALLOC_CAP_SPIRAM));
-    if (!s_face_fb) {
-        ESP_LOGE(TAG, "Falha ao alocar framebuffer mochi_face na PSRAM");
+        heap_caps_calloc(static_cast<size_t>(kFullW) * kFullH, sizeof(uint16_t), MALLOC_CAP_SPIRAM));
+    s_face_bg_full = static_cast<uint16_t *>(
+        heap_caps_calloc(static_cast<size_t>(kFullW) * kFullH, sizeof(uint16_t), MALLOC_CAP_SPIRAM));
+    s_face_bg_compact = static_cast<uint16_t *>(
+        heap_caps_calloc(static_cast<size_t>(kCompactW) * kCompactH, sizeof(uint16_t), MALLOC_CAP_SPIRAM));
+
+    if (!s_face_fb || !s_face_bg_full || !s_face_bg_compact) {
+        ESP_LOGE(TAG, "Falha ao alocar framebuffers Mochi dome na PSRAM");
+        if (s_face_fb) { heap_caps_free(s_face_fb); s_face_fb = nullptr; }
+        if (s_face_bg_full) { heap_caps_free(s_face_bg_full); s_face_bg_full = nullptr; }
+        if (s_face_bg_compact) { heap_caps_free(s_face_bg_compact); s_face_bg_compact = nullptr; }
         return nullptr;
     }
 
-    s_face_size = size_px;
+    // Bake glossy dome backdrops once into PSRAM
+    bake_dome_backdrop(s_face_bg_full, kFullW, kFullH,
+                       kFullW * 0.5f, 304.0f, 316.0f, 290.0f);
+    bake_dome_backdrop(s_face_bg_compact, kCompactW, kCompactH,
+                       kCompactW * 0.5f, 114.0f, 112.0f, 108.0f);
+
+    s_face_compact = false;
     s_face_dsc = {};
     s_face_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
     s_face_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
     s_face_dsc.header.flags = 0;
-    s_face_dsc.header.w = static_cast<uint32_t>(size_px);
-    s_face_dsc.header.h = static_cast<uint32_t>(size_px);
-    s_face_dsc.header.stride = static_cast<uint32_t>(size_px) * sizeof(uint16_t);
-    s_face_dsc.data_size = static_cast<uint32_t>(size_px) * size_px * sizeof(uint16_t);
+    s_face_dsc.header.w = kFullW;
+    s_face_dsc.header.h = kFullH;
+    s_face_dsc.header.stride = kFullW * sizeof(uint16_t);
+    s_face_dsc.data_size = static_cast<uint32_t>(kFullW) * kFullH * sizeof(uint16_t);
     s_face_dsc.data = reinterpret_cast<const uint8_t *>(s_face_fb);
 
     s_face_img = lv_image_create(parent);
-    lv_obj_set_size(s_face_img, size_px, size_px);
+    lv_obj_set_size(s_face_img, kFullW, kFullH);
     lv_image_set_src(s_face_img, &s_face_dsc);
     lv_obj_set_style_bg_color(s_face_img, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(s_face_img, LV_OPA_COVER, 0);
@@ -331,26 +680,39 @@ lv_obj_t *mochi_face_create(lv_obj_t *parent, int size_px)
 
     s_face_last_us = esp_timer_get_time();
     s_face_speak_start_us = s_face_last_us;
-    s_face_mascot.setCharacter(static_cast<mochi::Character>(s_saved_char));
-    s_face_mascot.setState(kStates[static_cast<int>(s_face_state)].mochi_state);
-    update_face_speech_level(s_face_last_us);
+    s_face_anim.state = MOCHI_FACE_CALM;
+    render_face_now();
 
     s_face_timer = lv_timer_create(on_face_frame, 33, nullptr);
     return s_face_img;
 }
 
+void mochi_face_set_compact(bool compact)
+{
+    if (!s_face_img || !s_face_fb || compact == s_face_compact) return;
+    s_face_compact = compact;
+    const uint32_t w = compact ? kCompactW : kFullW;
+    const uint32_t h = compact ? kCompactH : kFullH;
+    s_face_dsc.header.w = w;
+    s_face_dsc.header.h = h;
+    s_face_dsc.header.stride = w * sizeof(uint16_t);
+    s_face_dsc.data_size = w * h * sizeof(uint16_t);
+    lv_obj_set_size(s_face_img, static_cast<int32_t>(w), static_cast<int32_t>(h));
+    lv_image_set_src(s_face_img, &s_face_dsc);
+    render_face_now();
+}
+
 void mochi_face_set_state(mochi_face_state_t st, int audio_level_0_100)
 {
     if (st < MOCHI_FACE_SLEEPING || st > MOCHI_FACE_CALM) return;
-    if (st != s_face_state) {
-        s_face_state = st;
-        s_face_mascot.setState(kStates[static_cast<int>(st)].mochi_state);
+    if (st != s_face_anim.state) {
+        s_face_anim.state = st;
         if (st == MOCHI_FACE_SPEAKING) {
             s_face_speak_start_us = esp_timer_get_time();
         }
     }
     s_face_audio_level = audio_level_0_100;
-    update_face_speech_level(esp_timer_get_time());
+    update_face_speech(esp_timer_get_time());
 }
 
 void mochi_showcase_open(const lv_font_t *font_title, const lv_font_t *font_small)
@@ -361,20 +723,27 @@ void mochi_showcase_open(const lv_font_t *font_title, const lv_font_t *font_smal
     const lv_font_t *f_small = font_small ? font_small : &lv_font_montserrat_20;
 
     s_fb = static_cast<uint16_t *>(
-        heap_caps_calloc(static_cast<size_t>(kFaceSize) * kFaceSize, sizeof(uint16_t), MALLOC_CAP_SPIRAM));
-    if (!s_fb) {
-        ESP_LOGE(TAG, "Falha ao alocar framebuffer mochi na PSRAM");
+        heap_caps_calloc(static_cast<size_t>(kShowW) * kShowH, sizeof(uint16_t), MALLOC_CAP_SPIRAM));
+    s_bg_show = static_cast<uint16_t *>(
+        heap_caps_calloc(static_cast<size_t>(kShowW) * kShowH, sizeof(uint16_t), MALLOC_CAP_SPIRAM));
+    if (!s_fb || !s_bg_show) {
+        ESP_LOGE(TAG, "Falha ao alocar framebuffer mochi showcase na PSRAM");
+        if (s_fb) { heap_caps_free(s_fb); s_fb = nullptr; }
+        if (s_bg_show) { heap_caps_free(s_bg_show); s_bg_show = nullptr; }
         return;
     }
+
+    bake_dome_backdrop(s_bg_show, kShowW, kShowH,
+                       kShowW * 0.5f, 274.0f, 294.0f, 260.0f);
 
     s_dsc = {};
     s_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
     s_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
     s_dsc.header.flags = 0;
-    s_dsc.header.w = kFaceSize;
-    s_dsc.header.h = kFaceSize;
-    s_dsc.header.stride = kFaceSize * sizeof(uint16_t);
-    s_dsc.data_size = static_cast<uint32_t>(kFaceSize) * kFaceSize * sizeof(uint16_t);
+    s_dsc.header.w = kShowW;
+    s_dsc.header.h = kShowH;
+    s_dsc.header.stride = kShowW * sizeof(uint16_t);
+    s_dsc.data_size = static_cast<uint32_t>(kShowW) * kShowH * sizeof(uint16_t);
     s_dsc.data = reinterpret_cast<const uint8_t *>(s_fb);
 
     s_panel = lv_obj_create(lv_layer_top());
@@ -388,64 +757,67 @@ void mochi_showcase_open(const lv_font_t *font_title, const lv_font_t *font_smal
     s_lbl_title = lv_label_create(s_panel);
     lv_obj_set_style_text_font(s_lbl_title, f_title, 0);
     lv_obj_set_style_text_color(s_lbl_title, lv_color_hex(0xF3EEE6), 0);
-    lv_obj_align(s_lbl_title, LV_ALIGN_TOP_MID, 0, 14);
+    lv_label_set_text(s_lbl_title, "Mochi");
+    lv_obj_set_pos(s_lbl_title, 22, 16);
 
     s_lbl_state = lv_label_create(s_panel);
     lv_obj_set_style_text_font(s_lbl_state, f_small, 0);
     lv_obj_set_style_text_color(s_lbl_state, lv_color_hex(0xE99A3D), 0);
-    lv_obj_align(s_lbl_state, LV_ALIGN_TOP_MID, 0, 56);
+    lv_obj_set_pos(s_lbl_state, 22, 52);
 
     lv_obj_t *btn_close = make_button(
-        s_panel, 68, 52, 26,
-        lv_color_hex(0xE99A3D), lv_color_hex(0xE99A3D), f_small,
-        "OK", lv_color_black(),
+        s_panel, 96, 46, 23,
+        lv_color_hex(0x1C1B19), lv_color_hex(0x33312E), f_small,
+        "Voltar", lv_color_hex(0xE99A3D),
         on_close, nullptr);
-    lv_obj_align(btn_close, LV_ALIGN_TOP_RIGHT, -14, 14);
+    lv_obj_align(btn_close, LV_ALIGN_TOP_RIGHT, -16, 16);
 
-    s_img = lv_image_create(s_panel);
-    lv_image_set_src(s_img, &s_dsc);
-    lv_obj_set_size(s_img, kFaceSize, kFaceSize);
-    lv_obj_align(s_img, LV_ALIGN_TOP_MID, 0, 86);
+    // 5 reaction pills in 2 compact rows above the dome
+    lv_obj_t *row1 = lv_obj_create(s_panel);
+    lv_obj_remove_style_all(row1);
+    lv_obj_set_size(row1, 444, 48);
+    lv_obj_set_pos(row1, 18, 92);
+    lv_obj_set_flex_flow(row1, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row1, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
-    lv_obj_t *state_row = lv_obj_create(s_panel);
-    lv_obj_remove_style_all(state_row);
-    lv_obj_set_size(state_row, 448, 52);
-    lv_obj_align(state_row, LV_ALIGN_TOP_MID, 0, 344);
-    lv_obj_set_flex_flow(state_row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(state_row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 3; ++i) {
         s_state_btns[i] = make_button(
-            state_row, 106, 52, 14,
+            row1, 140, 46, 14,
             lv_color_hex(0x1C1B19), lv_color_hex(0x33312E), f_small,
             kStates[i].button, lv_color_hex(0xAAA6A0),
             on_state_btn, reinterpret_cast<void *>(static_cast<intptr_t>(i)),
             &s_state_lbls[i]);
     }
 
-    lv_obj_t *char_row = lv_obj_create(s_panel);
-    lv_obj_remove_style_all(char_row);
-    lv_obj_set_size(char_row, 448, 52);
-    lv_obj_align(char_row, LV_ALIGN_TOP_MID, 0, 408);
-    lv_obj_set_flex_flow(char_row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(char_row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_t *row2 = lv_obj_create(s_panel);
+    lv_obj_remove_style_all(row2);
+    lv_obj_set_size(row2, 300, 48);
+    lv_obj_set_pos(row2, 90, 148);
+    lv_obj_set_flex_flow(row2, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row2, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
-    make_button(char_row, 190, 52, 26,
-                lv_color_hex(0x1C1B19), lv_color_hex(0x33312E), f_small,
-                "< Ant.", lv_color_hex(0xF3EEE6), on_prev_char, nullptr);
-    make_button(char_row, 190, 52, 26,
-                lv_color_hex(0x1C1B19), lv_color_hex(0x33312E), f_small,
-                "Pr\xC3\xB3x. >", lv_color_hex(0xF3EEE6), on_next_char, nullptr);
+    for (int i = 3; i < 5; ++i) {
+        s_state_btns[i] = make_button(
+            row2, 140, 46, 14,
+            lv_color_hex(0x1C1B19), lv_color_hex(0x33312E), f_small,
+            kStates[i].button, lv_color_hex(0xAAA6A0),
+            on_state_btn, reinterpret_cast<void *>(static_cast<intptr_t>(i)),
+            &s_state_lbls[i]);
+    }
 
-    s_char_idx = s_saved_char;
+    s_img = lv_image_create(s_panel);
+    lv_image_set_src(s_img, &s_dsc);
+    lv_obj_set_size(s_img, kShowW, kShowH);
+    lv_obj_set_pos(s_img, 0, 480 - kShowH);
+
+    s_show_anim = DomeAnim{};
+    s_show_anim.state = MOCHI_FACE_CALM;
     s_last_us = esp_timer_get_time();
     s_speak_start_us = s_last_us;
-    s_mascot.setCharacter(static_cast<mochi::Character>(s_char_idx));
-    s_mascot.setState(kStates[static_cast<int>(s_state)].mochi_state);
-    update_speech_level(s_last_us);
-    sync_ui();
-    render_frame();
+    sync_showcase_ui();
+    render_showcase_now();
 
-    s_timer = lv_timer_create(on_frame, 33, nullptr);
+    s_timer = lv_timer_create(on_show_frame, 33, nullptr);
 }
 
 void mochi_showcase_close(void)
@@ -461,15 +833,13 @@ void mochi_showcase_close(void)
     s_img = nullptr;
     s_lbl_title = nullptr;
     s_lbl_state = nullptr;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         s_state_btns[i] = nullptr;
         s_state_lbls[i] = nullptr;
     }
     s_dsc = {};
-    if (s_fb) {
-        heap_caps_free(s_fb);
-        s_fb = nullptr;
-    }
+    if (s_fb) { heap_caps_free(s_fb); s_fb = nullptr; }
+    if (s_bg_show) { heap_caps_free(s_bg_show); s_bg_show = nullptr; }
     s_last_us = 0;
 }
 
@@ -480,21 +850,16 @@ bool mochi_showcase_is_open(void)
 
 void mochi_showcase_set(int char_idx, mochi_face_state_t st)
 {
-    if (char_idx >= 0 && char_idx < mochi::kCharacterCount) {
-        s_char_idx = char_idx;
-        s_mascot.setCharacter(static_cast<mochi::Character>(s_char_idx));
-    }
-    if (st >= MOCHI_FACE_SLEEPING && st <= MOCHI_FACE_SPEAKING) {
-        if (st != s_state) {
-            s_state = st;
-            if (s_state == MOCHI_FACE_SPEAKING) s_speak_start_us = esp_timer_get_time();
-            s_mascot.setState(kStates[static_cast<int>(s_state)].mochi_state);
+    (void)char_idx;
+    if (st >= MOCHI_FACE_SLEEPING && st <= MOCHI_FACE_CALM) {
+        if (st != s_show_anim.state) {
+            s_show_anim.state = st;
+            if (st == MOCHI_FACE_SPEAKING) s_speak_start_us = esp_timer_get_time();
         }
     }
     if (s_panel) {
-        update_speech_level(esp_timer_get_time());
-        sync_ui();
-        render_frame();
+        sync_showcase_ui();
+        render_showcase_now();
     }
 }
 
