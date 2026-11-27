@@ -21,6 +21,10 @@ void audio_chime(void);
 // Reproduz buffer PCM16 mono arbitrario no alto-falante (reamostra para 22050 Hz na PSRAM).
 bool audio_play_pcm16(const int16_t *pcm, int samples, int sample_rate);
 
+// Toca um WAV PCM16 (mono ou estéreo, 22050 Hz) do cartão, ex.: "/sdcard/tts_test.wav".
+// Carrega na PSRAM e toca em seguida; o resultado sai no log ("wav OK"/"wav ERR").
+bool audio_play_wav_file(const char *path);
+
 // Ajusta/le o volume de saida do alto-falante (0-100).
 void audio_set_volume(int vol_0_100);
 int audio_get_volume(void);
@@ -40,5 +44,8 @@ int audio_record_max_ms(void);
 audio_state_t audio_state(void);
 // Volume do microfone agora, de 0 a 100 (escala logarítmica, silêncio ~0).
 int audio_level(void);
-// Segundos já gravados / total, para a tela mostrar o progresso.
+// Milissegundos gravados desde o aperto (sem o pré-roll), para a tela mostrar o progresso.
 int audio_record_ms(void);
+// Amostras de pré-roll (áudio de até 500 ms antes do aperto) no início da última gravação.
+// O buffer entregue ao callback já começa com elas.
+int audio_preroll_samples(void);

@@ -1,11 +1,13 @@
 #include "audio.h"
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "bsp/esp-bsp.h"
 #include "esp_codec_dev.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
 #include "freertos/queue.h"
@@ -19,8 +21,12 @@
 #define SPK_VOLUME      150            // 0-150 (101-150 = boost digital com limitador suave)
 #define SPK_VOL_MAX     150
 #define MIC_GAIN_DB     30.0f
+// Pré-roll: o laço ocioso guarda os últimos 500 ms do microfone e a gravação começa com eles,
+// para não cortar a primeira palavra de quem fala junto com o aperto (ideia do Wisp, Apache-2.0).
+// 11025 = 25 blocos de 441 amostras, então um bloco nunca dá a volta no anel.
+#define PREROLL_SAMPLES (CHUNK_SAMPLES * 25)
 
-typedef enum { CMD_BEEP, CMD_CHIME, CMD_RECORD, CMD_RECORD_CB, CMD_PLAY_EXT } cmd_t;
+typedef enum { CMD_BEEP, CMD_CHIME, CMD_RECORD, CMD_RECORD_CB, CMD_PLAY_EXT, CMD_PLAY_FILE } cmd_t;
 static audio_recorded_cb s_rec_cb;
 
 static const char *TAG = "audio";
@@ -32,9 +38,15 @@ static volatile int s_rec_samples;
 static volatile bool s_stop_req;
 static volatile bool s_rec_pending;
 static int16_t *s_rec;  // PSRAM
+static int16_t *s_pre;  // PSRAM, anel do pré-roll (só a tarefa de áudio mexe)
+static int s_pre_pos;   // próxima posição de escrita no anel
+static int s_pre_fill;  // amostras válidas no anel
+static volatile int s_preroll;  // amostras de pré-roll no início da gravação atual
 static int16_t *s_ext_pcm;
 static int s_ext_samples;
 static int s_vol = SPK_VOLUME;
+static char s_file_path[96];
+#define WAV_MAX_BYTES (6 * 1024 * 1024)  // ~140 s a 22050 Hz mono
 static const int16_t s_silence_flush[FLUSH_SAMPLES] = {0};
 
 static int level_from_samples(const int16_t *x, int n)
@@ -54,24 +66,35 @@ static int level_from_samples(const int16_t *x, int n)
     return lvl < 0 ? 0 : lvl > 100 ? 100 : lvl;
 }
 
-static void play(const int16_t *data, int samples)
+// Devolve quantas amostras foram de fato entregues ao codec (== samples quando não houve erro).
+static int s_last_lag_ms;  // pior atraso do último play(): >0 = o DMA I2S secou (picote audível)
+
+static int play(const int16_t *data, int samples)
 {
     s_state = AUDIO_PLAYING;
     // Escreve em blocos de ~80 ms para nunca estourar o timeout interno do esp_codec_dev_write/I2S
     const int step = CHUNK_SAMPLES * 4;
     int off = 0;
+    int64_t t0 = esp_timer_get_time();
+    int64_t worst = INT64_MIN;
     while (off < samples) {
         int n = samples - off;
         if (n > step) n = step;
-        if (esp_codec_dev_write(s_spk, (void *)(data + off), n * sizeof(int16_t)) != ESP_CODEC_DEV_OK) {
-            ESP_LOGW(TAG, "falha esp_codec_dev_write em %d/%d", off, samples);
+        // Tempo decorrido menos o áudio já entregue: se passar de zero, o alto-falante ficou sem dados.
+        int64_t lag = (esp_timer_get_time() - t0) - (int64_t)off * 1000000 / SAMPLE_RATE;
+        if (off > 0 && lag > worst) worst = lag;
+        int rc = esp_codec_dev_write(s_spk, (void *)(data + off), n * sizeof(int16_t));
+        if (rc != ESP_CODEC_DEV_OK) {
+            ESP_LOGE(TAG, "falha esp_codec_dev_write rc=%d em %d/%d", rc, off, samples);
             break;
         }
         off += n;
     }
     // Envia 40 ms de zeros para drenar o DMA I2S sem clique/estalo no alto-falante
     esp_codec_dev_write(s_spk, (void *)s_silence_flush, sizeof(s_silence_flush));
+    s_last_lag_ms = worst == INT64_MIN ? 0 : (int)(worst / 1000);
     s_state = AUDIO_IDLE;
+    return off;
 }
 
 // Mistura uma nota acústica suave (tipo marimba/sino quente) com ataque cosseno e decaimento exponencial
@@ -163,6 +186,7 @@ static void condition_speaker_pcm16(int16_t *pcm, int n)
 
     // Filtro passa-alta de 1ª ordem (~160 Hz em 22050 Hz): tira DC e sub-graves que distorcem no micro-falante
     const float alpha = 0.956f;
+    const float gain = 1.15f * current_boost_gain();
     float prev_x = 0.0f;
     float prev_y = 0.0f;
     const int fade_in = n < 110 ? n : 110;    // ~5 ms
@@ -175,7 +199,7 @@ static void condition_speaker_pcm16(int16_t *pcm, int n)
         prev_y = y;
 
         // Ganho de presença escalado pelo boost (até 150%) + limitador suave (soft-knee)
-        y = tanhf(y * (1.15f * current_boost_gain()));
+        y = tanhf(y * gain);
 
         if (i < fade_in) {
             y *= 0.5f * (1.0f - cosf((float)M_PI * i / (float)fade_in));
@@ -194,7 +218,17 @@ static void condition_speaker_pcm16(int16_t *pcm, int n)
 static void record_hold(void)
 {
     s_state = AUDIO_RECORDING;
-    s_rec_samples = 0;
+    // Começa com o pré-roll, do mais antigo para o mais novo.
+    int pre = s_pre ? s_pre_fill : 0;
+    int start = (s_pre_pos - pre + PREROLL_SAMPLES) % PREROLL_SAMPLES;
+    int first = pre < PREROLL_SAMPLES - start ? pre : PREROLL_SAMPLES - start;
+    if (pre > 0) {
+        memcpy(s_rec, s_pre + start, first * sizeof(int16_t));
+        memcpy(s_rec + first, s_pre, (pre - first) * sizeof(int16_t));
+    }
+    s_pre_fill = 0;
+    s_preroll = pre;
+    s_rec_samples = pre;
     while (!s_stop_req && s_rec_samples + CHUNK_SAMPLES <= REC_SAMPLES) {
         int16_t *dst = s_rec + s_rec_samples;
         if (esp_codec_dev_read(s_mic, dst, CHUNK_SAMPLES * sizeof(int16_t)) != ESP_CODEC_DEV_OK) {
@@ -213,7 +247,7 @@ static void do_record_and_play(void)
 {
     record_hold();
     s_rec_pending = false;
-    if (s_rec_samples >= SAMPLE_RATE * 3 / 10) {
+    if (s_rec_samples - s_preroll >= SAMPLE_RATE * 3 / 10) {
         condition_speaker_pcm16(s_rec, s_rec_samples);
         play(s_rec, s_rec_samples);
     }
@@ -243,6 +277,109 @@ static void do_play_ext(void)
     free(pcm);
 }
 
+static uint32_t rd_le32(const uint8_t *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); }
+static uint16_t rd_le16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+
+// Carrega um WAV PCM16 inteiro do SD para a PSRAM e toca dali: nenhuma leitura de cartão
+// acontece durante a reprodução, então o DMA I2S (~65 ms) nunca fica sem dados.
+static void do_play_file(void)
+{
+    int64_t t0 = esp_timer_get_time();
+    FILE *f = fopen(s_file_path, "rb");
+    if (!f) {
+        ESP_LOGE(TAG, "wav ERR nao abriu %s", s_file_path);
+        return;
+    }
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (size < 44 || size > WAV_MAX_BYTES) {
+        ESP_LOGE(TAG, "wav ERR tamanho %ld", size);
+        fclose(f);
+        return;
+    }
+    uint8_t *buf = heap_caps_malloc((size_t)size, MALLOC_CAP_SPIRAM);
+    // O SDMMC só faz DMA em RAM interna: ler direto para a PSRAM vira 1 setor por vez (~80 KB/s).
+    uint8_t *bounce = heap_caps_malloc(4096, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    if (!buf || !bounce) {
+        ESP_LOGE(TAG, "wav ERR sem memoria para %ld bytes", size);
+        free(buf);
+        free(bounce);
+        fclose(f);
+        return;
+    }
+    size_t got = 0;
+    while (got < (size_t)size) {
+        size_t want = (size_t)size - got;
+        if (want > 4096) want = 4096;
+        size_t r = fread(bounce, 1, want, f);
+        if (r == 0) break;
+        memcpy(buf + got, bounce, r);
+        got += r;
+    }
+    free(bounce);
+    fclose(f);
+    int64_t t_read = esp_timer_get_time();
+    if (got != (size_t)size || memcmp(buf, "RIFF", 4) || memcmp(buf + 8, "WAVE", 4)) {
+        ESP_LOGE(TAG, "wav ERR leitura/cabecalho got=%u", (unsigned)got);
+        free(buf);
+        return;
+    }
+    int rate = 0, chans = 0, bits = 0, fmt = 0;
+    uint8_t *data = NULL;
+    uint32_t data_len = 0;
+    for (size_t off = 12; off + 8 <= got;) {
+        uint32_t clen = rd_le32(buf + off + 4);
+        uint8_t *body = buf + off + 8;
+        if (!memcmp(buf + off, "fmt ", 4) && clen >= 16) {
+            fmt = rd_le16(body);
+            chans = rd_le16(body + 2);
+            rate = (int)rd_le32(body + 4);
+            bits = rd_le16(body + 14);
+        } else if (!memcmp(buf + off, "data", 4)) {
+            data = body;
+            data_len = clen;
+            if (data + data_len > buf + got) data_len = (uint32_t)(buf + got - data);
+            break;
+        }
+        off += 8 + clen + (clen & 1);
+    }
+    if (!data || fmt != 1 || bits != 16 || chans < 1 || chans > 2 || rate != SAMPLE_RATE) {
+        ESP_LOGE(TAG, "wav ERR formato fmt=%d bits=%d ch=%d rate=%d (precisa PCM16 %d Hz)",
+                 fmt, bits, chans, rate, SAMPLE_RATE);
+        free(buf);
+        return;
+    }
+    // Copia alinhado (o chunk data pode começar em offset ímpar) e faz downmix se for estéreo.
+    int n = (int)(data_len / (2u * chans));
+    int16_t *pcm = heap_caps_malloc((size_t)n * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    if (!pcm) {
+        ESP_LOGE(TAG, "wav ERR sem PSRAM para pcm");
+        free(buf);
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        const uint8_t *p = data + (size_t)i * 2u * chans;
+        int32_t v = (int16_t)rd_le16(p);
+        if (chans == 2) v = (v + (int16_t)rd_le16(p + 2)) / 2;
+        pcm[i] = (int16_t)v;
+    }
+    free(buf);
+    condition_speaker_pcm16(pcm, n);
+    int64_t t1 = esp_timer_get_time();
+    int done = play(pcm, n);
+    int64_t t2 = esp_timer_get_time();
+    free(pcm);
+    if (done == n) {
+        ESP_LOGI(TAG, "wav OK tocou %d/%d amostras (%d ms de audio) em %d ms, pior_atraso=%d ms, "
+                 "leitura_sd %d ms, dsp %d ms, vol=%d",
+                 done, n, n * 1000 / SAMPLE_RATE, (int)((t2 - t1) / 1000), s_last_lag_ms,
+                 (int)((t_read - t0) / 1000), (int)((t1 - t_read) / 1000), s_vol);
+    } else {
+        ESP_LOGE(TAG, "wav ERR parou em %d/%d amostras", done, n);
+    }
+}
+
 static void audio_task(void *arg)
 {
     int16_t chunk[CHUNK_SAMPLES];
@@ -252,14 +389,23 @@ static void audio_task(void *arg)
             if (cmd == CMD_BEEP) do_beep();
             else if (cmd == CMD_CHIME) do_chime();
             else if (cmd == CMD_PLAY_EXT) do_play_ext();
+            else if (cmd == CMD_PLAY_FILE) do_play_file();
             else if (cmd == CMD_RECORD_CB) do_record_cb();
             else do_record_and_play();
+            // O que estava no anel é de antes do comando: não emenda com a próxima gravação.
+            s_pre_fill = 0;
             continue;
         }
-        // Parado: só mede o volume para o medidor da tela.
+        // Parado: mede o volume para o medidor da tela e guarda o pré-roll.
         if (esp_codec_dev_read(s_mic, chunk, sizeof(chunk)) == ESP_CODEC_DEV_OK) {
             s_level = level_from_samples(chunk, CHUNK_SAMPLES);
+            if (s_pre) {
+                memcpy(s_pre + s_pre_pos, chunk, sizeof(chunk));
+                s_pre_pos = (s_pre_pos + CHUNK_SAMPLES) % PREROLL_SAMPLES;
+                if (s_pre_fill < PREROLL_SAMPLES) s_pre_fill += CHUNK_SAMPLES;
+            }
         } else {
+            s_pre_fill = 0;
             vTaskDelay(pdMS_TO_TICKS(20));
         }
     }
@@ -288,14 +434,17 @@ bool audio_start(void)
     esp_codec_dev_set_in_gain(s_mic, MIC_GAIN_DB);
 
     s_rec = heap_caps_malloc(REC_SAMPLES * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    s_pre = heap_caps_malloc(PREROLL_SAMPLES * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    if (!s_pre) ESP_LOGW(TAG, "sem PSRAM para o pré-roll: gravação começa no aperto");
     s_cmds = xQueueCreate(2, sizeof(cmd_t));
     if (!s_rec || !s_cmds) {
         ESP_LOGE(TAG, "sem memória");
         return false;
     }
-    if (xTaskCreateWithCaps(audio_task, "audio", 6144, NULL, 5, NULL,
-                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
-        ESP_LOGE(TAG, "sem PSRAM para tarefa de áudio");
+    // Pilha em RAM interna (não congela quando o cache é desligado para gravar a flash),
+    // prioridade acima da LVGL (6) e núcleo 1, longe do Wi-Fi: o DMA I2S só guarda ~65 ms.
+    if (xTaskCreatePinnedToCore(audio_task, "audio", 6144, NULL, 7, NULL, 1) != pdPASS) {
+        ESP_LOGE(TAG, "sem memoria para tarefa de áudio");
         return false;
     }
     ESP_LOGI(TAG, "áudio pronto: %d Hz, mono, 16 bits", SAMPLE_RATE);
@@ -321,6 +470,7 @@ bool audio_record_start(audio_recorded_cb cb)
     s_rec_cb = cb;
     s_stop_req = false;
     s_rec_samples = 0;
+    s_preroll = 0;
     s_rec_pending = true;
     cmd_t c = cb ? CMD_RECORD_CB : CMD_RECORD;
     if (xQueueSend(s_cmds, &c, 0) != pdTRUE) {
@@ -345,7 +495,12 @@ audio_state_t audio_state(void)
     return (s_state == AUDIO_RECORDING || s_rec_pending) ? AUDIO_RECORDING : s_state;
 }
 int audio_level(void) { return s_level; }
-int audio_record_ms(void) { return s_rec_samples * 1000 / SAMPLE_RATE; }
+int audio_record_ms(void)
+{
+    int n = s_rec_samples - s_preroll;
+    return n > 0 ? n * 1000 / SAMPLE_RATE : 0;
+}
+int audio_preroll_samples(void) { return s_preroll; }
 
 bool audio_play_pcm16(const int16_t *pcm, int samples, int sample_rate)
 {
@@ -388,6 +543,15 @@ bool audio_play_pcm16(const int16_t *pcm, int samples, int sample_rate)
         return false;
     }
     return true;
+}
+
+bool audio_play_wav_file(const char *path)
+{
+    if (!path || !s_cmds || strlen(path) >= sizeof(s_file_path)) return false;
+    if (s_state != AUDIO_IDLE || s_rec_pending || uxQueueMessagesWaiting(s_cmds) > 0) return false;
+    strcpy(s_file_path, path);
+    cmd_t c = CMD_PLAY_FILE;
+    return xQueueSend(s_cmds, &c, 0) == pdTRUE;
 }
 
 void audio_set_volume(int vol_0_100)
