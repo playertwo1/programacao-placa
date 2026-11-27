@@ -14,6 +14,7 @@
 #define NVS_NS        "memory"
 #define NVS_KEY       "list"
 #define NVS_KEY_TURNS "turns"
+#define NVS_KEY_TBLOB "turns_v2"
 
 static const char *TAG = "memory";
 
@@ -55,7 +56,12 @@ static void on_save_timer(void *arg)
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
         if (json) nvs_set_str(h, NVS_KEY, json);
-        if (tjson) nvs_set_str(h, NVS_KEY_TURNS, tjson);
+        if (tjson) {
+            size_t tsz = strlen(tjson) + 1;
+            if (nvs_set_blob(h, NVS_KEY_TBLOB, tjson, tsz) != ESP_OK) {
+                ESP_LOGW(TAG, "nvs_set_blob turns_v2 falhou (%u bytes)", (unsigned)tsz);
+            }
+        }
         nvs_commit(h);
         nvs_close(h);
     }
@@ -106,7 +112,13 @@ void memory_init(void)
             }
         }
         size_t tlen = 0;
-        if (nvs_get_str(h, NVS_KEY_TURNS, NULL, &tlen) == ESP_OK && tlen > 1 && tlen < 8192) {
+        if (nvs_get_blob(h, NVS_KEY_TBLOB, NULL, &tlen) == ESP_OK && tlen > 1 && tlen < 16384) {
+            tjson = heap_caps_malloc(tlen, MALLOC_CAP_SPIRAM);
+            if (tjson && nvs_get_blob(h, NVS_KEY_TBLOB, tjson, &tlen) != ESP_OK) {
+                free(tjson);
+                tjson = NULL;
+            }
+        } else if (nvs_get_str(h, NVS_KEY_TURNS, NULL, &tlen) == ESP_OK && tlen > 1 && tlen < 8192) {
             tjson = heap_caps_malloc(tlen, MALLOC_CAP_SPIRAM);
             if (tjson && nvs_get_str(h, NVS_KEY_TURNS, tjson, &tlen) != ESP_OK) {
                 free(tjson);
@@ -121,8 +133,8 @@ void memory_init(void)
         else free(sd);
     }
     if (!tjson) {
-        char *sd = heap_caps_malloc(8192, MALLOC_CAP_SPIRAM);
-        if (sd && sdcard_store_load_json("turns", sd, 8192)) tjson = sd;
+        char *sd = heap_caps_malloc(16384, MALLOC_CAP_SPIRAM);
+        if (sd && sdcard_store_load_json("turns", sd, 16384)) tjson = sd;
         else free(sd);
     }
     if (json) {

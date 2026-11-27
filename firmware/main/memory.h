@@ -5,7 +5,7 @@
 #define MEMORY_MAX_ITEMS    12
 #define MEMORY_ITEM_MAX     140
 #define MEMORY_CTX_MAX      1024
-#define MEMORY_RECENT_TURNS 6
+#define MEMORY_RECENT_TURNS 20
 #define MEMORY_TURN_U_MAX   200
 #define MEMORY_TURN_A_MAX   280
 
