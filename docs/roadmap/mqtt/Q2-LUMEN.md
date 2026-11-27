@@ -6,6 +6,8 @@
 
 **Pré-requisito:** CPQ1 aprovado.
 
+Roadmap detalhado no próprio app: `coucou/docs/roadmap/l10-placa-mqtt.md` (L10).
+
 Mapa atual (27/11): `mod.rs` (runtime, pareamento, relay tick), `server.rs` (HTTP 8787: `/v1/pair`, `/v1/tasks/sync`, `/v1/media`, `/v1/voice`, `/api/*`), `relay.rs` (cliente `/v1/bridge` e `/v1/usage`), `crypto.rs` (AES-GCM igual ao da placa), `tasks/esp32_sync.rs` (envelopes `origin_role` `esp32`), `settings/esp32.ts` (ajustes).
 
 ## Subfases

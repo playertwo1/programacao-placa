@@ -6,6 +6,8 @@
 
 **Pré-requisito:** CPQ1 aprovado.
 
+Roadmap detalhado no próprio app: `segundamente/docs/roadmap/F17-placa-por-mqtt.md` (F17, decisão D-082).
+
 Mapa atual (27/11): `lib/data/services/esp32_ble_bridge_service.dart`, `lib/ui/esp32/` (tela e view model), Kotlin `Esp32BleManager.kt`, `channels/Esp32BleChannelHandler.kt`, `Esp32NotificationListenerService.kt`, registro em `channels/ChannelRegistrar.kt:30`, permissões BLUETOOTH no manifest, tile `esp32-board-settings` em `settings_page.dart`. As tarefas já usam o `SyncEnvelope` v1 do `todo_sync_service.dart`.
 
 ## Subfases
