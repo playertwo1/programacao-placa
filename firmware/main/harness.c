@@ -62,10 +62,17 @@ static int clamp_int(int v, int lo, int hi)
 static void usj_write_all(const void *data, size_t len)
 {
     const uint8_t *p = (const uint8_t *)data;
+    int zero_tries = 0;
     while (len > 0) {
-        size_t chunk = len > 256 ? 256 : len;
+        size_t chunk = len > 2048 ? 2048 : len;
         int n = usb_serial_jtag_write_bytes(p, chunk, pdMS_TO_TICKS(1000));
-        if (n <= 0) break;
+        if (n < 0) break;
+        if (n == 0) {
+            if (++zero_tries >= 10) break;
+            vTaskDelay(pdMS_TO_TICKS(2));
+            continue;
+        }
+        zero_tries = 0;
         p += n;
         len -= (size_t)n;
     }
@@ -116,6 +123,42 @@ static void send_touch(int x, int y, bool pressed)
     bsp_display_lock(-1);
     lv_indev_read(s_indev);
     bsp_display_unlock();
+}
+
+static uint32_t fnv1a_32_bytes(const uint8_t *p, size_t len)
+{
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < len; i++) {
+        h ^= p[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static void stream_b64_bytes(const uint8_t *data, size_t len)
+{
+    char blk[240];
+    size_t blk_len = 0;
+    for (size_t off = 0; off < len; off += 57) {
+        size_t chunk = len - off;
+        if (chunk > 57) chunk = 57;
+        unsigned char b64[80];
+        size_t olen = 0;
+        mbedtls_base64_encode(b64, sizeof(b64), &olen, &data[off], chunk);
+        b64[olen++] = '\n';
+        if (blk_len + olen > sizeof(blk)) {
+            usj_write_all(blk, blk_len);
+            usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(500));
+            vTaskDelay(pdMS_TO_TICKS(2));
+            blk_len = 0;
+        }
+        memcpy(&blk[blk_len], b64, olen);
+        blk_len += olen;
+    }
+    if (blk_len > 0) {
+        usj_write_all(blk, blk_len);
+        usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(500));
+    }
 }
 
 static uint32_t fnv1a_32_u16le(const uint16_t *px, size_t count)
@@ -194,28 +237,7 @@ static void cmd_snap(void)
     vTaskDelay(pdMS_TO_TICKS(10));
 
     usj_printf("\n!SNAP %d %d %u %08x\n", SCREEN_W, SCREEN_H, (unsigned)rle_len, (unsigned)fnv);
-    char blk[240];
-    size_t blk_len = 0;
-    for (size_t off = 0; off < rle_len; off += 57) {
-        size_t chunk = rle_len - off;
-        if (chunk > 57) chunk = 57;
-        unsigned char b64[80];
-        size_t olen = 0;
-        mbedtls_base64_encode(b64, sizeof(b64), &olen, &rle[off], chunk);
-        b64[olen++] = '\n';
-        if (blk_len + olen > sizeof(blk)) {
-            usj_write_all(blk, blk_len);
-            usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(500));
-            vTaskDelay(pdMS_TO_TICKS(2));
-            blk_len = 0;
-        }
-        memcpy(&blk[blk_len], b64, olen);
-        blk_len += olen;
-    }
-    if (blk_len > 0) {
-        usj_write_all(blk, blk_len);
-        usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(500));
-    }
+    stream_b64_bytes(rle, rle_len);
     usj_printf("!ENDSNAP\n");
     usj_printf("OK snap rle=%u free_int=%u min_int=%u\n",
                (unsigned)rle_len,
@@ -255,6 +277,74 @@ static void handle_line(const char *line)
                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     } else if (strcmp(line, "snap") == 0) {
         cmd_snap();
+    } else if (strncmp(line, "sd bin ", 7) == 0) {
+        unsigned long lba = 0;
+        unsigned cnt = 0;
+        if (sscanf(line + 7, "%lu %u", &lba, &cnt) != 2 || cnt == 0 || cnt > 256) {
+            usj_printf("ERR sd bin args\n");
+            return;
+        }
+        size_t total_bytes = (size_t)cnt * 512u;
+        uint8_t *big = heap_caps_malloc(total_bytes, MALLOC_CAP_SPIRAM);
+        uint8_t *dma = heap_caps_malloc(32u * 512u, MALLOC_CAP_DMA);
+        if (!big || !dma) {
+            free(dma);
+            heap_caps_free(big);
+            usj_printf("ERR no_mem\n");
+            return;
+        }
+        bool ok = true;
+        for (unsigned done = 0; done < cnt; done += 32) {
+            unsigned step = cnt - done;
+            if (step > 32) step = 32;
+            if (!sdcard_raw_read_sectors((uint32_t)(lba + done), step, dma)) {
+                ok = false;
+                break;
+            }
+            memcpy(big + (size_t)done * 512u, dma, (size_t)step * 512u);
+        }
+        free(dma);
+        if (!ok) {
+            heap_caps_free(big);
+            usj_printf("ERR sd bin\n");
+            return;
+        }
+        uint32_t fnv = fnv1a_32_bytes(big, total_bytes);
+        esp_log_level_set("*", ESP_LOG_NONE);
+        vTaskDelay(pdMS_TO_TICKS(2));
+        usj_printf("\n!SDBIN %lu %u %08x\n", lba, (unsigned)total_bytes, (unsigned)fnv);
+        usj_write_all(big, total_bytes);
+        usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(1000));
+        usj_printf("\nOK sd bin\n");
+        esp_log_level_set("*", ESP_LOG_INFO);
+        heap_caps_free(big);
+    } else if (strncmp(line, "sd read ", 8) == 0) {
+        unsigned long lba = 0;
+        unsigned cnt = 0;
+        if (sscanf(line + 8, "%lu %u", &lba, &cnt) != 2 || cnt == 0 || cnt > 32) {
+            usj_printf("ERR sd read args\n");
+            return;
+        }
+        size_t bytes = (size_t)cnt * 512u;
+        uint8_t *buf = heap_caps_malloc(bytes, MALLOC_CAP_DMA);
+        if (!buf) {
+            usj_printf("ERR no_dma\n");
+            return;
+        }
+        if (!sdcard_raw_read_sectors((uint32_t)lba, (uint32_t)cnt, buf)) {
+            free(buf);
+            usj_printf("ERR sd read\n");
+            return;
+        }
+        uint32_t fnv = fnv1a_32_bytes(buf, bytes);
+        esp_log_level_set("*", ESP_LOG_NONE);
+        vTaskDelay(pdMS_TO_TICKS(5));
+        usj_printf("\n!SDSEC %lu %u %08x\n", lba, (unsigned)bytes, (unsigned)fnv);
+        stream_b64_bytes(buf, bytes);
+        usj_printf("!ENDSDSEC\n");
+        usj_printf("OK sd read\n");
+        esp_log_level_set("*", ESP_LOG_INFO);
+        free(buf);
     } else if (strcmp(line, "sd format") == 0) {
         bool ok = sdcard_format_fat32();
         uint64_t total = 0, free_b = 0;
@@ -601,7 +691,7 @@ void harness_start(lv_display_t *disp)
     s_disp = disp;
 
     usb_serial_jtag_driver_config_t cfg = {
-        .tx_buffer_size = 512,
+        .tx_buffer_size = 8192,
         .rx_buffer_size = 128,
     };
     esp_err_t err = usb_serial_jtag_driver_install(&cfg);

@@ -11,6 +11,8 @@ extern "C" {
 bool sdcard_store_init(void);
 bool sdcard_store_rescan(void);
 bool sdcard_format_fat32(void);
+bool sdcard_raw_read_sectors(uint32_t lba, uint32_t count, uint8_t *dst_dma);
+void sdcard_raw_close(void);
 
 bool sdcard_is_present(void);
 bool sdcard_is_mounted(void);

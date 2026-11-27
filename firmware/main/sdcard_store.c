@@ -43,10 +43,31 @@ static lv_obj_t *s_fmt_foot = NULL;
 static lv_timer_t *s_fmt_timer = NULL;
 static int64_t s_fmt_hold_start_us = 0;
 static bool s_fmt_running = false;
+static sdmmc_card_t *s_raw_card = NULL;
+static sdmmc_host_t s_raw_host;
+static bool s_raw_host_open = false;
 
 static void ensure_lock(void)
 {
     if (!s_lock) s_lock = xSemaphoreCreateMutex();
+}
+
+void sdcard_raw_close(void)
+{
+    if (s_raw_host_open) {
+        if (s_raw_host.deinit) s_raw_host.deinit();
+        s_raw_host_open = false;
+    }
+    free(s_raw_card);
+    s_raw_card = NULL;
+}
+
+static sdmmc_host_t make_sd_host(void)
+{
+    sdmmc_host_t h = SDMMC_HOST_DEFAULT();
+    // Clock conservador de 10 MHz evita timeouts 0x107 em leitura contínua 1-bit.
+    h.max_freq_khz = 10000;
+    return h;
 }
 
 static sdmmc_slot_config_t make_slot_cfg(void)
@@ -81,9 +102,18 @@ static void copy_cid_name(const char *raw_name, char *out, size_t len)
     if (!out[0]) strlcpy(out, "microSD", len);
 }
 
+static void detect_vbr_fs(const uint8_t *sec, char *fs, size_t len)
+{
+    if (memcmp(sec + 3, "EXFAT   ", 8) == 0) strlcpy(fs, "exFAT", len);
+    else if (memcmp(sec + 3, "NTFS    ", 8) == 0) strlcpy(fs, "NTFS", len);
+    else if (memcmp(sec + 82, "FAT32   ", 8) == 0) strlcpy(fs, "FAT32?", len);
+    else if (memcmp(sec + 54, "FAT16   ", 8) == 0 || memcmp(sec + 54, "FAT12   ", 8) == 0) strlcpy(fs, "FAT16", len);
+}
+
 static void probe_raw_card_readonly(void)
 {
-    sdmmc_host_t host = SDMMC_HOST_DEFAULT();
+    sdcard_raw_close();
+    sdmmc_host_t host = make_sd_host();
     sdmmc_slot_config_t slot_cfg = make_slot_cfg();
     sdmmc_card_t *card = heap_caps_malloc(sizeof(sdmmc_card_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!card) return;
@@ -106,25 +136,19 @@ static void probe_raw_card_readonly(void)
 
             uint8_t *sec = heap_caps_malloc(512, MALLOC_CAP_DMA);
             if (sec && sdmmc_read_sectors(card, sec, 0, 1) == ESP_OK) {
-                if (memcmp(sec + 3, "EXFAT   ", 8) == 0) {
-                    strlcpy(fs, "exFAT", sizeof(fs));
-                } else if (memcmp(sec + 3, "NTFS    ", 8) == 0) {
-                    strlcpy(fs, "NTFS", sizeof(fs));
-                } else if (sec[510] == 0x55 && sec[511] == 0xAA) {
+                detect_vbr_fs(sec, fs, sizeof(fs));
+                if (strcmp(fs, "Não-FAT32") == 0 && sec[510] == 0x55 && sec[511] == 0xAA) {
                     uint8_t ptype = sec[0x1BE + 4];
                     if (ptype == 0xEE) {
                         strlcpy(fs, "GPT", sizeof(fs));
-                    } else if (ptype == 0x07) {
+                    } else if (ptype == 0x07 || ptype == 0x0B || ptype == 0x0C || ptype == 0x06 || ptype == 0x0E) {
                         uint32_t lba = (uint32_t)sec[0x1C6] |
                                        ((uint32_t)sec[0x1C7] << 8) |
                                        ((uint32_t)sec[0x1C8] << 16) |
                                        ((uint32_t)sec[0x1C9] << 24);
                         if (lba > 0 && sdmmc_read_sectors(card, sec, lba, 1) == ESP_OK) {
-                            if (memcmp(sec + 3, "EXFAT   ", 8) == 0) strlcpy(fs, "exFAT", sizeof(fs));
-                            else if (memcmp(sec + 3, "NTFS    ", 8) == 0) strlcpy(fs, "NTFS", sizeof(fs));
+                            detect_vbr_fs(sec, fs, sizeof(fs));
                         }
-                    } else if (ptype == 0x0B || ptype == 0x0C) {
-                        strlcpy(fs, "FAT32?", sizeof(fs));
                     }
                 }
             }
@@ -148,9 +172,47 @@ static void probe_raw_card_readonly(void)
     }
 }
 
+bool sdcard_raw_read_sectors(uint32_t lba, uint32_t count, uint8_t *dst_dma)
+{
+    if (!dst_dma || count == 0 || count > 32) return false;
+    ensure_lock();
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+
+    bool ok = false;
+    for (int attempt = 0; attempt < 3 && !ok; attempt++) {
+        sdmmc_card_t *card = (s_mounted && bsp_sdcard) ? bsp_sdcard : s_raw_card;
+        if (!card) {
+            s_raw_host = make_sd_host();
+            sdmmc_slot_config_t slot_cfg = make_slot_cfg();
+            s_raw_card = heap_caps_malloc(sizeof(sdmmc_card_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+            if (s_raw_card) {
+                memset(s_raw_card, 0, sizeof(*s_raw_card));
+                if (s_raw_host.init && s_raw_host.init() == ESP_OK) {
+                    s_raw_host_open = true;
+                    if (sdmmc_host_init_slot(s_raw_host.slot, &slot_cfg) == ESP_OK &&
+                        sdmmc_card_init(&s_raw_host, s_raw_card) == ESP_OK) {
+                        card = s_raw_card;
+                    }
+                }
+            }
+            if (!card) sdcard_raw_close();
+        }
+        if (card) {
+            ok = (sdmmc_read_sectors(card, dst_dma, lba, count) == ESP_OK);
+            if (!ok && card == s_raw_card) {
+                sdcard_raw_close();
+                vTaskDelay(pdMS_TO_TICKS(15));
+            }
+        }
+    }
+    if (s_lock) xSemaphoreGive(s_lock);
+    return ok;
+}
+
 static bool mount_internal(bool format_on_fail)
 {
-    sdmmc_host_t host = SDMMC_HOST_DEFAULT();
+    sdcard_raw_close();
+    sdmmc_host_t host = make_sd_host();
     sdmmc_slot_config_t slot_cfg = make_slot_cfg();
     const esp_vfs_fat_sdmmc_mount_config_t mount_cfg = {
         .format_if_mount_failed = format_on_fail,
@@ -218,15 +280,14 @@ static void ensure_dir(void)
     }
 }
 
-bool sdcard_format_fat32(void)
+typedef struct {
+    SemaphoreHandle_t done;
+    bool ok;
+} fmt_job_t;
+
+static void fmt_internal_task(void *arg)
 {
-    ensure_lock();
-    if (s_mounted && bsp_sdcard != NULL) {
-        esp_vfs_fat_sdcard_unmount(BSP_SD_MOUNT_POINT, bsp_sdcard);
-        bsp_sdcard = NULL;
-        s_mounted = false;
-    }
-    ESP_LOGW(TAG, "formatando cartão microSD em FAT32 por confirmação do usuário...");
+    fmt_job_t *job = (fmt_job_t *)arg;
     bool ok = mount_internal(true);
     if (ok) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -236,7 +297,29 @@ bool sdcard_format_fat32(void)
     } else {
         probe_raw_card_readonly();
     }
-    return ok;
+    job->ok = ok;
+    xSemaphoreGive(job->done);
+    vTaskDelete(NULL);
+}
+
+bool sdcard_format_fat32(void)
+{
+    ensure_lock();
+    sdcard_raw_close();
+    if (s_mounted && bsp_sdcard != NULL) {
+        esp_vfs_fat_sdcard_unmount(BSP_SD_MOUNT_POINT, bsp_sdcard);
+        bsp_sdcard = NULL;
+        s_mounted = false;
+    }
+    ESP_LOGW(TAG, "formatando cartão microSD em FAT32 por confirmação do usuário...");
+    fmt_job_t job = { .done = xSemaphoreCreateBinary(), .ok = false };
+    if (!job.done) return false;
+    // Stack interna para f_fdisk/f_mkfs mesmo quando chamado por tasks com pilha em PSRAM.
+    if (xTaskCreate(fmt_internal_task, "sd_fmt_io", 6144, &job, 5, NULL) == pdPASS) {
+        xSemaphoreTake(job.done, portMAX_DELAY);
+    }
+    vSemaphoreDelete(job.done);
+    return job.ok;
 }
 
 bool sdcard_is_present(void) { return s_present; }

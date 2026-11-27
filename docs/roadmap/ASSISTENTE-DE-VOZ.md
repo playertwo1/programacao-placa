@@ -21,7 +21,7 @@ Este arquivo é só um índice. Para trabalhar numa fase, leia apenas o document
 | V8 | Painel dos agentes: sua vez e aprovar ações (cota vem do Painel de uso) | CP8 | Código pronto (`hub.c`, `tokenserver.py`, `hook.py`, trava 2 s) e validado (`!hub test`); falta ativar hook no PC e testar ao vivo | [V8 — Painel dos agentes](assistente-de-voz/V8-PAINEL-AGENTES.md) |
 | V9 | Relógio: clima, agenda do Google e configurar pelo celular | CP9 | Código pronto (clima, portal expandido, `/v1/agenda` ICS e descanso) e validado; falta confirmar Google Agenda, `wrangler deploy` e celular real | [V9 — Relógio](assistente-de-voz/V9-RELOGIO.md) |
 | V10 | Lembretes e alarme com aviso na hora | CP10 | Código pronto/validado USB+reboot 2 min; falta teste presencial de voz/alto-falante (CP10) | [V10 — Lembretes e alarme](assistente-de-voz/V10-LEMBRETES.md) |
-| V11 | Cartão SD em uso pelo assistente | CP11 | Código pronto (`sdcard_store.c` espelhado + fallback NVS + tela `Sem cartão SD`); falta decidir formatação FAT32 e testar cartão físico | [V11 — Cartão SD](assistente-de-voz/V11-CARTAO-SD.md) |
+| V11 | Cartão SD em uso pelo assistente | CP11 | Concluída 27/11 (`EZSD1` 57.6 GB backupeado, formatado FAT32, `mounted=1 rw=1` pós-reboot) | [V11 — Cartão SD](assistente-de-voz/V11-CARTAO-SD.md) |
 | V12 | Extras: casa, música, web, vários personagens | CP12 | Código pronto (`extras.c`, 4 tools e telas `Música`/`Casa`/`Pesquisa`) e validado (`!extras test`); falta fechar preferências V12.1–V12.4 e testar por voz | [V12 — Extras](assistente-de-voz/V12-EXTRAS.md) |
 
 ## Regras da etapa
