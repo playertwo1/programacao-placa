@@ -13,7 +13,7 @@ Este arquivo é só um índice. Para trabalhar numa fase, leia apenas o document
 | V0 | A placa transcreve e recebe resposta em texto pela assinatura | CP0 | Concluída 26/11 | [V0 — Conexão com a IA](assistente-de-voz/V0-CONEXAO.md) |
 | V1 | Relay na Cloudflare testado; token do ChatGPT sai da placa se passar | CP1 | Concluída 26/11 (bloqueado: token fica na placa) | [V1 — Relay](assistente-de-voz/V1-RELAY.md) |
 | V2 | Telas quadradas no design Segunda Mente, com o personagem como rosto | CP2 | Concluída 26/11 | [V2 — Telas e personagem](assistente-de-voz/V2-TELAS.md) |
-| V3 | Conversa segurando para falar, com progresso na tela | CP3 | Não iniciada | [V3 — Conversa](assistente-de-voz/V3-CONVERSA.md) |
+| V3 | Conversa segurando para falar, com progresso na tela | CP3 | Em andamento (falta teste de 10 falas / CP3) | [V3 — Conversa](assistente-de-voz/V3-CONVERSA.md) |
 | V4 | Anotar, listar e concluir tarefas por voz | CP4 | Não iniciada | [V4 — Tarefas](assistente-de-voz/V4-TAREFAS.md) |
 | V5 | Persona e memória que sobrevive ao reinício | CP5 | Não iniciada | [V5 — Persona e memória](assistente-de-voz/V5-PERSONA-MEMORIA.md) |
 | V6 | Ponte com o Lumen: voz pela placa, tarefas no Lumen, local ou pelo relay | CP6 | Não iniciada | [V6 — Ponte com o Lumen](assistente-de-voz/V6-PONTE-LUMEN.md) |

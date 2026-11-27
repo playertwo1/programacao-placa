@@ -15,13 +15,17 @@ bool audio_start(void);
 // Toca um bipe curto no alto-falante.
 void audio_beep(void);
 
-// Grava 4 segundos do microfone e toca de volta. Ignorado se já estiver ocupado.
-void audio_record_and_play(void);
-
-// Grava 4 segundos e entrega o áudio ao callback (chamado na tarefa de áudio; o buffer
-// só vale durante a chamada). Ignorado se já estiver ocupado.
+// Grava enquanto segurar (até audio_record_max_ms()). Se cb != NULL, entrega o áudio
+// ao callback (chamado na tarefa de áudio; o buffer só vale durante a chamada).
+// Se cb == NULL, toca a gravação de volta no alto-falante. Retorna false se ocupado.
 typedef void (*audio_recorded_cb)(const int16_t *pcm, int samples, int sample_rate);
-void audio_record(audio_recorded_cb cb);
+bool audio_record_start(audio_recorded_cb cb);
+
+// Sinaliza o fim da gravação ao soltar botão ou tela.
+void audio_record_stop(void);
+
+// Teto de segurança da gravação em milissegundos.
+int audio_record_max_ms(void);
 
 audio_state_t audio_state(void);
 // Volume do microfone agora, de 0 a 100 (escala logarítmica, silêncio ~0).

@@ -13,6 +13,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "mochi_ui.h"
 #include "nvs.h"
 #include "sdkconfig.h"
 
@@ -34,7 +35,11 @@ static const char *TAG = "ai";
 static SemaphoreHandle_t s_lock;
 static TaskHandle_t s_task;
 static volatile ai_state_t s_state = AI_OFF;
+static volatile int64_t s_ask_t0_us;
+static volatile int s_speech_ms;
 static EXT_RAM_BSS_ATTR char s_heard[HEARD_MAX], s_answer[ANSWER_MAX];
+static EXT_RAM_BSS_ATTR ai_timing_t s_timings[16];
+static int s_timing_total = 0;
 
 static uint8_t *s_wav;  // PSRAM: cabeçalho WAV + PCM
 static int s_wav_len;
@@ -87,6 +92,20 @@ void ai_texts(char *heard, size_t hl, char *answer, size_t al)
 }
 
 ai_state_t ai_state(void) { return s_state; }
+
+int ai_timings_get(ai_timing_t *out, int max_out)
+{
+    if (!out || max_out <= 0 || !s_lock) return 0;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    int avail = s_timing_total < 16 ? s_timing_total : 16;
+    int n = avail < max_out ? avail : max_out;
+    int start = s_timing_total - n;
+    for (int i = 0; i < n; i++) {
+        out[i] = s_timings[(start + i) % 16];
+    }
+    xSemaphoreGive(s_lock);
+    return n;
+}
 
 // ---------- tokens na NVS ----------
 // "seed" guarda o token que veio do menuconfig. Se mudar (login novo), recomeça dele;
@@ -304,12 +323,14 @@ static char *build_request(const char *heard)
         localtime_r(&now, &tm);
         strftime(when, sizeof(when), " Agora são %H:%M de %d/%m/%Y (horário de Brasília).", &tm);
     }
-    char instr[512];
+    char instr[640];
+    const char *persona = mochi_character_name(mochi_get_character());
     snprintf(instr, sizeof(instr),
-             "Você é o assistente de voz de uma pequena tela quadrada na mesa do usuário. "
-             "Responda em português do Brasil, de forma simpática e direta, em 1 a 3 frases curtas, "
-             "sem markdown, listas ou emojis.%s",
-             when);
+             "Você é %s, assistente de voz na tela quadrada da mesa do usuário, inspirado nas personas da Segunda Mente. "
+             "Fale sempre em português do Brasil, com tom simpático, natural e direto, sem enrolação. "
+             "Responda como fala curta: 1 a 3 frases (no máximo 6 só quando o assunto realmente pedir), "
+             "sem markdown, listas, asteriscos ou emojis.%s",
+             persona, when);
 
     cJSON *req = cJSON_CreateObject();
     cJSON_AddStringToObject(req, "model", CONFIG_CHATGPT_MODEL);
@@ -341,8 +362,11 @@ static bool handle_event(const char *json, int64_t t0, int64_t *t_first)
     bool done = false;
     if (type && strcmp(type, "response.output_text.delta") == 0) {
         const char *d = cJSON_GetStringValue(cJSON_GetObjectItem(ev, "delta"));
-        if (d) {
-            if (!*t_first) *t_first = esp_timer_get_time();
+        if (d && d[0]) {
+            if (!*t_first) {
+                *t_first = esp_timer_get_time();
+                set_state(AI_SPEAKING);
+            }
             append_answer(d);
         }
     } else if (type && (strcmp(type, "response.completed") == 0 || strcmp(type, "response.done") == 0)) {
@@ -416,7 +440,8 @@ static void ai_task(void *arg)
 {
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        int64_t t0 = esp_timer_get_time();
+        int64_t t0 = s_ask_t0_us ? s_ask_t0_us : esp_timer_get_time();
+        int speech_ms = s_speech_ms;
         bool text_only = (s_wav == NULL || s_wav_len == 0);
         int64_t t1 = t0;
         int st;
@@ -465,9 +490,22 @@ static void ai_task(void *arg)
             fail(msg);
             continue;
         }
-        // Tempos sem conteúdo: transcrição, primeiro pedaço da resposta (desde o fim da fala), total.
-        ESP_LOGI(TAG, "tempos: transcricao %lld ms, primeiro pedaco %lld ms, total %lld ms",
-                 (t1 - t0) / 1000, t_first ? (t_first - t0) / 1000 : -1, (t2 - t0) / 1000);
+        int trans_ms = (int)((t1 - t0) / 1000);
+        int first_ms = t_first ? (int)((t_first - t0) / 1000) : -1;
+        int total_ms = (int)((t2 - t0) / 1000);
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        int seq = ++s_timing_total;
+        s_timings[(seq - 1) % 16] = (ai_timing_t){
+            .seq = seq,
+            .speech_ms = speech_ms,
+            .trans_ms = trans_ms,
+            .first_ms = first_ms,
+            .total_ms = total_ms,
+        };
+        xSemaphoreGive(s_lock);
+        // Tempos sem conteúdo: fala, transcrição, primeiro pedaço da resposta (desde o fim da fala), total.
+        ESP_LOGI(TAG, "tempos #%d: fala %d ms, transcricao %d ms, primeiro_texto %d ms, total %d ms",
+                 seq, speech_ms, trans_ms, first_ms, total_ms);
         ESP_LOGI(TAG, "memoria interna: livre %u, minima desde o boot %u",
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
@@ -495,13 +533,15 @@ bool ai_start(void)
 bool ai_ask(const int16_t *pcm, int samples, int rate)
 {
     ai_state_t st = s_state;
-    if (st == AI_OFF || st == AI_TRANSCRIBING || st == AI_THINKING || samples <= 0) return false;
+    if (st == AI_OFF || st == AI_TRANSCRIBING || st == AI_THINKING || st == AI_SPEAKING || samples <= 0) return false;
     free(s_wav);
     s_wav_len = 44 + samples * 2;
     s_wav = heap_caps_malloc(s_wav_len, MALLOC_CAP_SPIRAM);
     if (!s_wav) return false;
     wav_header(s_wav, samples, rate);
     memcpy(s_wav + 44, pcm, samples * 2);
+    s_ask_t0_us = esp_timer_get_time();
+    s_speech_ms = (rate > 0) ? (int)((int64_t)samples * 1000 / rate) : 0;
     set_state(AI_TRANSCRIBING);
     xTaskNotifyGive(s_task);
     return true;
@@ -510,10 +550,12 @@ bool ai_ask(const int16_t *pcm, int samples, int rate)
 bool ai_ask_text(const char *prompt)
 {
     ai_state_t st = s_state;
-    if (st == AI_OFF || st == AI_TRANSCRIBING || st == AI_THINKING || !prompt || !prompt[0]) return false;
+    if (st == AI_OFF || st == AI_TRANSCRIBING || st == AI_THINKING || st == AI_SPEAKING || !prompt || !prompt[0]) return false;
     free(s_wav);
     s_wav = NULL;
     s_wav_len = 0;
+    s_ask_t0_us = esp_timer_get_time();
+    s_speech_ms = 0;
     set_heard(prompt);
     set_answer("");
     set_state(AI_THINKING);

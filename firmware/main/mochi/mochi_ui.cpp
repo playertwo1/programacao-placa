@@ -24,11 +24,12 @@ struct StateInfo {
     const char *button;
 };
 
-constexpr StateInfo kStates[4] = {
+constexpr StateInfo kStates[5] = {
     {mochi::State::Sleeping, "Dormindo", "Dormir"},
     {mochi::State::Listening, "Ouvindo", "Ouvir"},
     {mochi::State::Thinking, "Pensando", "Pensar"},
     {mochi::State::Speaking, "Falando", "Falar"},
+    {mochi::State::Idle, "Calmo", "Calmo"},
 };
 
 lv_obj_t *s_panel = nullptr;
@@ -340,7 +341,7 @@ lv_obj_t *mochi_face_create(lv_obj_t *parent, int size_px)
 
 void mochi_face_set_state(mochi_face_state_t st, int audio_level_0_100)
 {
-    if (st < MOCHI_FACE_SLEEPING || st > MOCHI_FACE_SPEAKING) return;
+    if (st < MOCHI_FACE_SLEEPING || st > MOCHI_FACE_CALM) return;
     if (st != s_face_state) {
         s_face_state = st;
         s_face_mascot.setState(kStates[static_cast<int>(st)].mochi_state);

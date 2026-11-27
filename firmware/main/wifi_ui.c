@@ -174,3 +174,8 @@ void wifi_ui_open(void)
     lv_obj_add_flag(s_panel, LV_OBJ_FLAG_CLICKABLE);  // não deixa o toque passar para a tela de baixo
     build_list_view();
 }
+
+bool wifi_ui_is_open(void)
+{
+    return s_panel != NULL;
+}

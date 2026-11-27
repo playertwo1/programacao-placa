@@ -12,7 +12,7 @@ import zlib
 import serial
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-PROTOCOL_PREFIXES = ("OK ", "ERR ", "!SNAP ", "!ENDSNAP")
+PROTOCOL_PREFIXES = ("OK ", "ERR ", "!SNAP ", "!ENDSNAP", "!TIMING ")
 
 
 def open_serial(port: str, timeout: float) -> serial.Serial:
@@ -323,6 +323,8 @@ def build_parser() -> argparse.ArgumentParser:
     snap_p.add_argument("output", type=pathlib.Path, help="Output PNG file path")
 
     subparsers.add_parser("sd", help="Send !sd and check SD card status")
+    subparsers.add_parser("state", help="Send !state and print audio/ai/gpio18/memory state")
+    subparsers.add_parser("timings", help="Send !timings and print recorded conversation timings")
 
     ask_p = subparsers.add_parser("ask", help="Send !ask <prompt> and print response")
     ask_p.add_argument("prompt", type=str, help="Question text to send")
@@ -394,6 +396,17 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "sd":
             send_command(ser, "!sd")
             print(expect_ok(ser, "OK sd ", args.timeout))
+        elif args.command == "state":
+            send_command(ser, "!state")
+            print(expect_ok(ser, "OK state ", args.timeout))
+        elif args.command == "timings":
+            send_command(ser, "!timings")
+            deadline = time.monotonic() + args.timeout
+            while True:
+                line = read_protocol_line(ser, deadline)
+                print(line)
+                if line.startswith("OK timings "):
+                    break
         elif args.command == "ask":
             send_command(ser, f"!ask {prompt_clean}")
             print(expect_ok(ser, "OK ask", args.timeout))

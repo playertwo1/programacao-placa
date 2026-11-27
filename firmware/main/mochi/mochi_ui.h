@@ -11,6 +11,7 @@ typedef enum {
     MOCHI_FACE_LISTENING = 1,
     MOCHI_FACE_THINKING = 2,
     MOCHI_FACE_SPEAKING = 3,
+    MOCHI_FACE_CALM = 4,
 } mochi_face_state_t;
 
 void mochi_init(void);

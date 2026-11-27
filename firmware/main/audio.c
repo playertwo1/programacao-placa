@@ -11,12 +11,12 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 
-#define SAMPLE_RATE   22050            // padrão do BSP: mono, 16 bits
-#define CHUNK_SAMPLES 441              // 20 ms
-#define RECORD_SECS   4
-#define REC_SAMPLES   (SAMPLE_RATE * RECORD_SECS)
-#define SPK_VOLUME    70               // 0-100
-#define MIC_GAIN_DB   30.0f
+#define SAMPLE_RATE     22050          // padrão do BSP: mono, 16 bits
+#define CHUNK_SAMPLES   441            // 20 ms
+#define RECORD_MAX_SECS 30
+#define REC_SAMPLES     (SAMPLE_RATE * RECORD_MAX_SECS)
+#define SPK_VOLUME      70             // 0-100
+#define MIC_GAIN_DB     30.0f
 
 typedef enum { CMD_BEEP, CMD_RECORD, CMD_RECORD_CB } cmd_t;
 static audio_recorded_cb s_rec_cb;
@@ -27,6 +27,8 @@ static QueueHandle_t s_cmds;
 static volatile audio_state_t s_state;
 static volatile int s_level;
 static volatile int s_rec_samples;
+static volatile bool s_stop_req;
+static volatile bool s_rec_pending;
 static int16_t *s_rec;  // PSRAM
 
 static int level_from_samples(const int16_t *x, int n)
@@ -67,11 +69,11 @@ static void do_beep(void)
     free(buf);
 }
 
-static void record(void)
+static void record_hold(void)
 {
     s_state = AUDIO_RECORDING;
     s_rec_samples = 0;
-    while (s_rec_samples < REC_SAMPLES) {
+    while (!s_stop_req && s_rec_samples + CHUNK_SAMPLES <= REC_SAMPLES) {
         int16_t *dst = s_rec + s_rec_samples;
         if (esp_codec_dev_read(s_mic, dst, CHUNK_SAMPLES * sizeof(int16_t)) != ESP_CODEC_DEV_OK) {
             ESP_LOGE(TAG, "falha ao ler o microfone");
@@ -80,12 +82,16 @@ static void record(void)
         s_level = level_from_samples(dst, CHUNK_SAMPLES);
         s_rec_samples += CHUNK_SAMPLES;
     }
+    if (!s_stop_req && s_rec_samples + CHUNK_SAMPLES > REC_SAMPLES) {
+        ESP_LOGW(TAG, "teto de seguranca da gravacao atingido (%d s)", RECORD_MAX_SECS);
+    }
 }
 
 static void do_record_and_play(void)
 {
-    record();
-    if (s_rec_samples > 0) {
+    record_hold();
+    s_rec_pending = false;
+    if (s_rec_samples >= SAMPLE_RATE * 3 / 10) {
         play(s_rec, s_rec_samples);
     }
     s_state = AUDIO_IDLE;
@@ -93,9 +99,10 @@ static void do_record_and_play(void)
 
 static void do_record_cb(void)
 {
-    record();
+    record_hold();
     s_state = AUDIO_IDLE;
-    if (s_rec_cb && s_rec_samples > 0) {
+    s_rec_pending = false;
+    if (s_rec_cb) {
         s_rec_cb(s_rec, s_rec_samples, SAMPLE_RATE);
     }
 }
@@ -160,18 +167,43 @@ bool audio_start(void)
 static void send(cmd_t c)
 {
     // Só aceita comando se estiver parado e sem outro na fila (evita gravar duas vezes num duplo toque).
-    if (s_cmds && s_state == AUDIO_IDLE && uxQueueMessagesWaiting(s_cmds) == 0) {
+    if (s_cmds && s_state == AUDIO_IDLE && !s_rec_pending && uxQueueMessagesWaiting(s_cmds) == 0) {
         xQueueSend(s_cmds, &c, 0);
     }
 }
 
 void audio_beep(void) { send(CMD_BEEP); }
-void audio_record_and_play(void) { send(CMD_RECORD); }
-void audio_record(audio_recorded_cb cb)
+
+bool audio_record_start(audio_recorded_cb cb)
 {
+    if (!s_cmds || s_state == AUDIO_RECORDING || s_rec_pending || uxQueueMessagesWaiting(s_cmds) > 0) {
+        return false;
+    }
     s_rec_cb = cb;
-    send(CMD_RECORD_CB);
+    s_stop_req = false;
+    s_rec_samples = 0;
+    s_rec_pending = true;
+    cmd_t c = cb ? CMD_RECORD_CB : CMD_RECORD;
+    if (xQueueSend(s_cmds, &c, 0) != pdTRUE) {
+        s_rec_pending = false;
+        return false;
+    }
+    return true;
 }
-audio_state_t audio_state(void) { return s_state; }
+
+void audio_record_stop(void)
+{
+    s_stop_req = true;
+}
+
+int audio_record_max_ms(void)
+{
+    return RECORD_MAX_SECS * 1000;
+}
+
+audio_state_t audio_state(void)
+{
+    return (s_state == AUDIO_RECORDING || s_rec_pending) ? AUDIO_RECORDING : s_state;
+}
 int audio_level(void) { return s_level; }
 int audio_record_ms(void) { return s_rec_samples * 1000 / SAMPLE_RATE; }

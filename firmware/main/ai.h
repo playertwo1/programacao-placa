@@ -11,9 +11,21 @@ typedef enum {
     AI_IDLE,
     AI_TRANSCRIBING,
     AI_THINKING,
+    AI_SPEAKING,
     AI_DONE,
     AI_ERROR,
 } ai_state_t;
+
+typedef struct {
+    int seq;
+    int speech_ms;
+    int trans_ms;
+    int first_ms;
+    int total_ms;
+} ai_timing_t;
+
+// Copia os últimos registros de tempos (até max_out) em ordem cronológica.
+int ai_timings_get(ai_timing_t *out, int max_out);
 
 // Liga a tarefa do assistente. Devolve false se não houver token configurado.
 bool ai_start(void);

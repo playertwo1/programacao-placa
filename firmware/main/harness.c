@@ -9,7 +9,9 @@
 #include <string.h>
 
 #include "ai.h"
+#include "audio.h"
 #include "bsp/esp-bsp.h"
+#include "driver/gpio.h"
 #include "driver/usb_serial_jtag.h"
 #include "driver/usb_serial_jtag_vfs.h"
 #include "esp_heap_caps.h"
@@ -255,6 +257,21 @@ static void handle_line(const char *line)
                    (unsigned long long)(free_b / (1024 * 1024)),
                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                    (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+    } else if (strcmp(line, "state") == 0) {
+        usj_printf("OK state audio=%d ai=%d rec_ms=%d gpio18=%d free_int=%u min_int=%u\n",
+                   (int)audio_state(), (int)ai_state(), audio_record_ms(),
+                   gpio_get_level(GPIO_NUM_18),
+                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                   (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+    } else if (strcmp(line, "timings") == 0) {
+        ai_timing_t arr[16];
+        int count = ai_timings_get(arr, 16);
+        for (int i = 0; i < count; i++) {
+            usj_printf("!TIMING %d %d %d %d %d\n",
+                       arr[i].seq, arr[i].speech_ms, arr[i].trans_ms,
+                       arr[i].first_ms, arr[i].total_ms);
+        }
+        usj_printf("OK timings count=%d\n", count);
     } else if (strncmp(line, "ask ", 4) == 0) {
         if (ai_ask_text(line + 4)) usj_printf("OK ask\n");
         else usj_printf("ERR busy_or_off\n");
@@ -313,7 +330,7 @@ static void handle_line(const char *line)
     } else if (sscanf(line, "tap %d %d %d", &x1, &y1, &ms) >= 2) {
         int n = sscanf(line, "tap %d %d %d", &x1, &y1, &ms);
         if (n < 3) ms = 80;
-        ms = clamp_int(ms, 10, 10000);
+        ms = clamp_int(ms, 10, 35000);
         x1 = clamp_int(x1, 0, SCREEN_W - 1);
         y1 = clamp_int(y1, 0, SCREEN_H - 1);
         send_touch(x1, y1, true);
