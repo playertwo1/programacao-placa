@@ -36,14 +36,18 @@ const USAGE_PCT_KEYS = new Set([
   "claudeWeekPct",
   "codexSessionPct",
   "codexWeekPct",
+  "antigravitySessionPct",
+  "antigravityWeekPct",
 ]);
 const USAGE_MIN_KEYS = new Set([
   "claudeSessionResetMin",
   "claudeWeekResetMin",
   "codexSessionResetMin",
   "codexWeekResetMin",
+  "antigravitySessionResetMin",
+  "antigravityWeekResetMin",
 ]);
-const USAGE_BOOL_KEYS = new Set(["claudeStale", "codexStale"]);
+const USAGE_BOOL_KEYS = new Set(["claudeStale", "codexStale", "antigravityStale"]);
 
 function validateUsagePayload(data) {
   if (!data || typeof data !== "object" || Array.isArray(data)) return null;
