@@ -748,11 +748,7 @@ static void refresh_ui(lv_timer_t *t)
         hub_tick_lvgl();
         notif_ui_tick_lvgl();
     }
-    int largura_wifi = hub_atualizar_faixa(s_faixa_descanso) ? 130 : 250;
-    if (lv_obj_get_width(s_wifi_btn) != largura_wifi) {
-        lv_obj_set_width(s_wifi_btn, largura_wifi);
-        lv_obj_set_width(s_wifi, largura_wifi - 4);
-    }
+    hub_atualizar_faixa(s_faixa_descanso);
     tasks_ui_refresh_if_dirty();
 
     audio_state_t ast = audio_state();
@@ -1013,10 +1009,19 @@ static void build_idle_view(lv_obj_t *scr)
     lv_label_set_long_mode(s_wifi, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_align(s_wifi, LV_ALIGN_LEFT_MID, 0, 0);
 
-    s_faixa_descanso = hub_faixa_agentes(top, 134, 5, 209);
+    // Direita do topo: contadores de agentes e, ao lado, a bateria.
+    lv_obj_t *direita = lv_obj_create(top);
+    lv_obj_remove_style_all(direita);
+    lv_obj_set_size(direita, LV_SIZE_CONTENT, 42);
+    lv_obj_align(direita, LV_ALIGN_RIGHT_MID, 0, 0);
+    lv_obj_set_flex_flow(direita, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(direita, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(direita, 14, 0);
+    lv_obj_add_flag(direita, LV_OBJ_FLAG_EVENT_BUBBLE);
 
-    s_batt = ui_label(top, &font_inter_20, COL_MUTED, NULL);
-    lv_obj_align(s_batt, LV_ALIGN_RIGHT_MID, 0, 0);
+    s_faixa_descanso = hub_faixa_agentes(direita, 0, 0, 0);
+
+    s_batt = ui_label(direita, &font_inter_20, COL_MUTED, NULL);
 
     lv_obj_add_flag(s_idle_view, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_idle_view, on_idle_touch, LV_EVENT_PRESSED, NULL);

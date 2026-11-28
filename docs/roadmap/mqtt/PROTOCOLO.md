@@ -73,7 +73,7 @@ Lógica adaptada do [VibePulse](https://github.com/niclasvestlund-YT/vibepulse) 
 | `sm/<sala>/pc/uso` | lumen | sim | mesmos campos de `/api/tokens` + previsão e semanal do modelo mais pesado |
 | `sm/<sala>/pc/max-tracker` | lumen | sim | JSON v1 do Max Tracker, quando muda (no máximo 1 a cada 5 min) |
 
-**Snapshot de agentes (v2):** `{"v":2,"seq":N,"agents":{"claude":{"active_count":n,"jobs":[{"task_id","state","project","activity","model","effort","updated_ms"}]},"codex":{...}}}`. `state` ∈ `working`, `waiting`, `done`, `error`, `unknown`; `updated_ms` é idade em ms. Ativo = `working`, ou `waiting`/`error` com idade ≤ 120 s. No máximo 4 jobs por provedor; só o nome da pasta do projeto, nunca o caminho.
+**Snapshot de agentes (v2):** `{"v":2,"seq":N,"agents":{"claude":{"active_count":n,"jobs":[{"task_id","state","project","activity","model","effort","updated_ms"}]},"codex":{...}}}`. `state` ∈ `working`, `waiting`, `done`, `error`, `unknown`; `updated_ms` é idade em ms. Ativo = `working`, ou `waiting`/`error` com idade ≤ 120 s. No máximo 4 jobs por provedor; só o nome da pasta do projeto, nunca o caminho. A placa também aceita `"antigravity":{...}` no mesmo formato e mostra, ao lado da bateria, um número por agente com atividades: Claude em âmbar, Codex em violeta e Antigravity em verde-menta.
 
 **Pedido pendente:** `{"request_id","provider":"claude"|"codex","kind":"question"|"permission","project","expires_at","hold_ms","view_sha256","can_approve","title","subtitle","prompt","options_total","tool"}`. Textos cortados em 96/64/64 bytes; `expires_at` em segundos Unix. Quem recebe ignora pedido vencido.
 

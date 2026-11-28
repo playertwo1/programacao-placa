@@ -90,7 +90,8 @@ static EXT_RAM_BSS_ATTR agenda_ev_t s_agenda[6];
 static int s_agenda_count = 0;
 
 #define STATUS_VALIDADE_MS 120000
-#define STATUS_JOBS_MAX 8
+#define AGENTES 3
+#define STATUS_JOBS_MAX (AGENTES * 4)
 
 typedef struct {
     uint32_t idade_ms;
@@ -427,9 +428,9 @@ static bool parse_status_agentes(const char *json, status_agentes_t *saida)
     bool valido = cJSON_IsNumber(v) && v->valuedouble == 2 &&
                   cJSON_IsNumber(seq) && cJSON_IsObject(agentes);
     if (valido) {
-        static const char *const provedores[] = {"claude", "codex"};
+        static const char *const provedores[AGENTES] = {"claude", "codex", "antigravity"};
         *saida = (status_agentes_t){.recebido_us = esp_timer_get_time(), .seq = seq->valuedouble};
-        for (unsigned p = 0; p < 2; p++) {
+        for (unsigned p = 0; p < AGENTES; p++) {
             const cJSON *jobs = cJSON_GetObjectItemCaseSensitive(
                 cJSON_GetObjectItemCaseSensitive(agentes, provedores[p]), "jobs");
             if (!cJSON_IsArray(jobs)) continue;
@@ -1213,9 +1214,13 @@ static unsigned jobs_ativos(status_job_t *jobs)
     return total;
 }
 
+// Claude em âmbar, Codex em violeta, Antigravity em verde-menta.
+static const uint32_t COR_AGENTE[AGENTES] = {COL_AMBER, 0xBF9AFF, 0x6FD8A8};
+static const char *const NOME_AGENTE[AGENTES] = {"Claude", "Codex", "Antigravity"};
+
 static uint32_t cor_job(const status_job_t *job)
 {
-    return job->provedor ? 0xBF9AFF : COL_AMBER;
+    return COR_AGENTE[job->provedor < AGENTES ? job->provedor : 0];
 }
 
 static const char *atividade_job(const status_job_t *job)
@@ -1260,21 +1265,31 @@ static void ao_abrir_jobs(lv_event_t *e)
         lv_obj_t *linha = ui_label(lista, &font_inter_20, cor_job(&jobs[i]), "");
         lv_obj_set_width(linha, 420);
         lv_label_set_long_mode(linha, LV_LABEL_LONG_MODE_DOTS);
-        lv_label_set_text_fmt(linha, "%s · %s\n%s", jobs[i].provedor ? "Codex" : "Claude",
+        lv_label_set_text_fmt(linha, "%s · %s\n%s", NOME_AGENTE[jobs[i].provedor < AGENTES ? jobs[i].provedor : 0],
                               jobs[i].projeto[0] ? jobs[i].projeto : "Projeto", atividade_job(&jobs[i]));
     }
 }
 
+// Um número por agente com atividades (Claude, Codex, Antigravity), cada um na
+// sua cor. Agente sem atividade não aparece. Toque abre a lista de agentes.
 lv_obj_t *hub_faixa_agentes(lv_obj_t *pai, int x, int y, int largura)
 {
-    lv_obj_t *l = ui_label(pai, &font_inter_20, COL_AMBER, "");
-    lv_obj_set_size(l, largura, 34);
-    lv_obj_set_pos(l, x, y);
-    lv_obj_set_style_pad_ver(l, 4, 0);
-    lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_add_flag(l, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_event_cb(l, ao_abrir_jobs, LV_EVENT_CLICKED, NULL);
-    return l;
+    (void)largura;
+    lv_obj_t *faixa = lv_obj_create(pai);
+    lv_obj_remove_style_all(faixa);
+    lv_obj_set_size(faixa, LV_SIZE_CONTENT, 34);
+    lv_obj_set_pos(faixa, x, y);
+    lv_obj_set_flex_flow(faixa, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(faixa, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(faixa, 10, 0);
+    lv_obj_set_ext_click_area(faixa, 8);
+    for (unsigned p = 0; p < AGENTES; p++) {
+        lv_obj_t *n = ui_label(faixa, &font_inter_20, COR_AGENTE[p], "");
+        lv_obj_add_flag(n, LV_OBJ_FLAG_HIDDEN | LV_OBJ_FLAG_EVENT_BUBBLE);
+    }
+    lv_obj_add_flag(faixa, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_event_cb(faixa, ao_abrir_jobs, LV_EVENT_CLICKED, NULL);
+    return faixa;
 }
 
 bool hub_atualizar_faixa(lv_obj_t *faixa)
@@ -1285,26 +1300,28 @@ bool hub_atualizar_faixa(lv_obj_t *faixa)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     bool antigo = !s_preview_status && s_status_agentes.recebido_us && fonte_locked() == FONTE_NENHUMA;
     xSemaphoreGive(s_lock);
-    if (!total && !antigo) {
+    unsigned por_agente[AGENTES] = {0};
+    for (unsigned i = 0; i < total; i++) {
+        if (jobs[i].provedor < AGENTES) por_agente[jobs[i].provedor]++;
+    }
+    for (unsigned p = 0; p < AGENTES; p++) {
+        lv_obj_t *n = lv_obj_get_child(faixa, p);
+        if (!n) continue;
+        if (!por_agente[p]) {
+            lv_obj_add_flag(n, LV_OBJ_FLAG_HIDDEN);
+            continue;
+        }
+        char texto[12];
+        snprintf(texto, sizeof(texto), "%u", por_agente[p]);
+        if (strcmp(lv_label_get_text(n), texto)) lv_label_set_text(n, texto);
+        // Dado antigo (sem fonte conectada): número apagado em cinza.
+        lv_color_t cor = lv_color_hex(antigo ? COL_MUTED : COR_AGENTE[p]);
+        if (!lv_color_eq(lv_obj_get_style_text_color(n, 0), cor)) lv_obj_set_style_text_color(n, cor, 0);
+        lv_obj_remove_flag(n, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (!total) {
         lv_obj_add_flag(faixa, LV_OBJ_FLAG_HIDDEN);
         return false;
-    }
-    char texto[80];
-    if (antigo) {
-        snprintf(texto, sizeof(texto), "%u · desatualizado", total);
-    } else if (total == 1 && jobs[0].estado == 1) {
-        snprintf(texto, sizeof(texto), "Agora%s%s%s%s",
-                 jobs[0].modelo[0] ? " · " : "", jobs[0].modelo,
-                 jobs[0].esforco[0] ? " · " : "", jobs[0].esforco);
-    } else if (total == 1) {
-        strlcpy(texto, "1 agente ativo", sizeof(texto));
-    } else {
-        snprintf(texto, sizeof(texto), "%u agentes ativos", total);
-    }
-    if (strcmp(lv_label_get_text(faixa), texto)) lv_label_set_text(faixa, texto);
-    lv_color_t cor = lv_color_hex(total == 1 ? cor_job(&jobs[0]) : COL_AMBER);
-    if (!lv_color_eq(lv_obj_get_style_text_color(faixa, 0), cor)) {
-        lv_obj_set_style_text_color(faixa, cor, 0);
     }
     lv_obj_remove_flag(faixa, LV_OBJ_FLAG_HIDDEN);
     return true;
@@ -1322,6 +1339,21 @@ void hub_preview_agentes(unsigned quantidade)
         "\"updated_ms\":240}]}}}";
     s_preview_status = quantidade && parse_status_agentes(exemplo, &s_status_preview);
     if (s_preview_status && quantidade == 1) s_status_preview.total = 1;
+}
+
+// Prévia de um agente com modelo e esforço livres, para testar a faixa do topo.
+void hub_preview_agente(unsigned agente, const char *modelo, const char *esforco)
+{
+    // Acumula: cada chamada soma um job à prévia (ui auto limpa).
+    if (!s_preview_status) s_status_preview = (status_agentes_t){0};
+    if (s_status_preview.total >= STATUS_JOBS_MAX) return;
+    status_job_t *job = &s_status_preview.jobs[s_status_preview.total++];
+    *job = (status_job_t){0};
+    job->estado = 1;
+    job->provedor = agente < AGENTES ? agente : 0;
+    copiar_rotulo(job->modelo, sizeof(job->modelo), modelo);
+    copiar_rotulo(job->esforco, sizeof(job->esforco), esforco);
+    s_preview_status = true;
 }
 #endif
 

@@ -106,6 +106,7 @@ lv_obj_t *hub_faixa_agentes(lv_obj_t *pai, int x, int y, int largura);
 bool hub_atualizar_faixa(lv_obj_t *faixa);
 #ifdef CONFIG_APP_DEV_TOOLS
 void hub_preview_agentes(unsigned quantidade);
+void hub_preview_agente(unsigned agente, const char *modelo, const char *esforco);
 #endif
 void hub_jobs_fechar(void);
 

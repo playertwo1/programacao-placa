@@ -839,6 +839,22 @@ static void handle_line(const char *line)
         usj_printf("OK mochi %d %d %s\n", x1, y1, mochi_character_name(x1));
     } else if (strncmp(line, "ui ", 3) == 0) {
         const char *m = line + 3;
+        if (strncmp(m, "agent ", 6) == 0) {
+            // ui agent <claude|codex|antigravity> <modelo>|<esforço>
+            char buf[96];
+            strlcpy(buf, m + 6, sizeof(buf));
+            char *modelo = strchr(buf, ' ');
+            char *esforco = modelo ? strchr(modelo, '|') : NULL;
+            if (!esforco) { usj_printf("ERR ui agent args\n"); return; }
+            *modelo++ = '\0';
+            *esforco++ = '\0';
+            bsp_display_lock(-1);
+            hub_preview_agente(!strcmp(buf, "codex") ? 1 : !strcmp(buf, "antigravity") ? 2 : 0, modelo, esforco);
+            ui_set_preview(UI_PREVIEW_IDLE);
+            bsp_display_unlock();
+            usj_printf("OK ui agent\n");
+            return;
+        }
         if (strcmp(m, "tasks") == 0) {
             bsp_display_lock(-1);
             fechar_telas_de_previa();
