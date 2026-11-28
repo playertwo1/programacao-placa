@@ -12,14 +12,18 @@
 #include "freertos/idf_additions.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "nvs.h"
 
 #define SAMPLE_RATE     22050          // padrão do BSP: mono, 16 bits
 #define CHUNK_SAMPLES   441            // 20 ms
 #define FLUSH_SAMPLES   882            // 40 ms de silêncio para zerar o DMA I2S sem estalo
 #define RECORD_MAX_SECS 30
 #define REC_SAMPLES     (SAMPLE_RATE * RECORD_MAX_SECS)
-#define SPK_VOLUME      150            // 0-150 (101-150 = boost digital com limitador suave)
-#define SPK_VOL_MAX     150
+#define SPK_VOLUME      90             // padrão de fábrica; o usuário muda e fica salvo na NVS
+#define SPK_VOL_MAX     100            // sem boost digital: acima disso o som estourava
+// Teto da saída do DSP (-1 dBFS) e início do limitador suave: abaixo do joelho o som passa intacto.
+#define OUT_CEIL        0.89f
+#define OUT_KNEE        0.60f
 #define MIC_GAIN_DB     30.0f
 // Pré-roll: o laço ocioso guarda os últimos 500 ms do microfone e a gravação começa com eles,
 // para não cortar a primeira palavra de quem fala junto com o aperto (ideia do Wisp, Apache-2.0).
@@ -125,37 +129,44 @@ static void mix_warm_note(float *mix, int total_n, int start_idx,
     }
 }
 
-static float current_boost_gain(void)
+// Limitador suave: linear até o joelho, depois curva tanh que nunca passa do teto.
+static inline float soft_limit(float y)
 {
-    if (s_vol <= 100) return 1.0f;
-    // 100% -> 1.0x, 150% -> 2.15x de ganho com limitador suave tanh
-    return 1.0f + ((float)(s_vol - 100) / 50.0f) * 1.15f;
+    float a = fabsf(y);
+    if (a <= OUT_KNEE) return y;
+    const float room = OUT_CEIL - OUT_KNEE;
+    float l = OUT_KNEE + room * tanhf((a - OUT_KNEE) / room);
+    return y < 0 ? -l : l;
 }
 
-static void play_float_mix(const float *mix, int total_n)
+// Toca uma mistura de notas normalizada pelo pico (sem saturar): o volume vem só do codec.
+static void play_float_mix(const float *mix, int total_n, float peak_target)
 {
     int16_t *pcm = heap_caps_malloc((size_t)total_n * sizeof(int16_t), MALLOC_CAP_SPIRAM);
     if (!pcm) return;
-    const float drive = 1.45f * current_boost_gain();
+    float peak = 0.0f;
     for (int i = 0; i < total_n; i++) {
-        float v = tanhf(mix[i] * drive);
-        pcm[i] = (int16_t)(v * 32400.0f);
+        float a = fabsf(mix[i]);
+        if (a > peak) peak = a;
     }
+    const float k = peak > 0.0f ? peak_target / peak : 0.0f;
+    for (int i = 0; i < total_n; i++) pcm[i] = (int16_t)(mix[i] * k * 32767.0f);
     play(pcm, total_n);
     free(pcm);
 }
 
 static void do_beep(void)
 {
-    // Toque curto na faixa mais eficiente do alto-falante (A5 -> E6 estilo marimba)
-    const int total_n = (int)(0.26f * SAMPLE_RATE);
+    // "Plim" curto: quinta ascendente C6 -> G6, na faixa em que o alto-falante pequeno projeta
+    // melhor. Notas curtas que quase não se sobrepõem, normalizadas sem saturação.
+    const int total_n = (int)(0.21f * SAMPLE_RATE);
     float *mix = heap_caps_calloc((size_t)total_n, sizeof(float), MALLOC_CAP_SPIRAM);
     if (!mix) return;
 
-    mix_warm_note(mix, total_n, (int)(0.008f * SAMPLE_RATE), 880.00f, 0.14f, 0.52f, 13.0f);   // A5
-    mix_warm_note(mix, total_n, (int)(0.062f * SAMPLE_RATE), 1318.51f, 0.19f, 0.58f, 11.0f);  // E6
+    mix_warm_note(mix, total_n, (int)(0.004f * SAMPLE_RATE), 1046.50f, 0.085f, 0.50f, 26.0f);  // C6
+    mix_warm_note(mix, total_n, (int)(0.058f * SAMPLE_RATE), 1567.98f, 0.150f, 0.46f, 18.0f);  // G6
 
-    play_float_mix(mix, total_n);
+    play_float_mix(mix, total_n, 0.70f);
     free(mix);
 }
 
@@ -174,7 +185,7 @@ static void do_chime(void)
     mix_warm_note(mix, total_n, (int)(0.008f * SAMPLE_RATE), 523.25f,  0.34f, 0.22f, 7.0f);   // C5
     mix_warm_note(mix, total_n, (int)(0.270f * SAMPLE_RATE), 1046.50f, 0.42f, 0.26f, 6.5f);   // C6
 
-    play_float_mix(mix, total_n);
+    play_float_mix(mix, total_n, 0.85f);
     free(mix);
 }
 
@@ -186,7 +197,7 @@ static void condition_speaker_pcm16(int16_t *pcm, int n)
 
     // Filtro passa-alta de 1ª ordem (~160 Hz em 22050 Hz): tira DC e sub-graves que distorcem no micro-falante
     const float alpha = 0.956f;
-    const float gain = 1.15f * current_boost_gain();
+    const float gain = 1.10f;  // leve presença; o volume de verdade é o do codec
     float prev_x = 0.0f;
     float prev_y = 0.0f;
     const int fade_in = n < 110 ? n : 110;    // ~5 ms
@@ -198,8 +209,8 @@ static void condition_speaker_pcm16(int16_t *pcm, int n)
         prev_x = x;
         prev_y = y;
 
-        // Ganho de presença escalado pelo boost (até 150%) + limitador suave (soft-knee)
-        y = tanhf(y * gain);
+        // Limitador só nos picos: a voz normal passa linear, sem a distorção da tanh contínua.
+        y = soft_limit(y * gain);
 
         if (i < fade_in) {
             y *= 0.5f * (1.0f - cosf((float)M_PI * i / (float)fade_in));
@@ -208,10 +219,7 @@ static void condition_speaker_pcm16(int16_t *pcm, int n)
             y *= 0.5f * (1.0f - cosf((float)M_PI * rem / (float)fade_out));
         }
 
-        int32_t out = (int32_t)(y * 32400.0f);
-        if (out > 32767) out = 32767;
-        if (out < -32768) out = -32768;
-        pcm[i] = (int16_t)out;
+        pcm[i] = (int16_t)(y * 32767.0f);
     }
 }
 
@@ -430,7 +438,21 @@ bool audio_start(void)
         ESP_LOGE(TAG, "não consegui abrir os codecs");
         return false;
     }
-    esp_codec_dev_set_out_vol(s_spk, s_vol > 100 ? 100 : s_vol);
+    // A BSP declara PA de 5 V e DAC de 3,3 V, e o ES8311 compensa com +3,6 dB digitais: na curva
+    // padrão, 100 virava +3,6 dB no DAC e cortava os picos. Aqui 0-90 segue a curva padrão
+    // (-50 a -5 dB) e 100 para em 0 dB no DAC, sem passar do fundo de escala.
+    esp_codec_dev_vol_map_t vmap[] = {{.vol = 0, .db_value = -50.0f},
+                                      {.vol = 90, .db_value = -5.0f},
+                                      {.vol = 100, .db_value = -3.6f}};
+    esp_codec_dev_vol_curve_t curve = {.vol_map = vmap, .count = 3};
+    esp_codec_dev_set_vol_curve(s_spk, &curve);
+    nvs_handle_t h;
+    if (nvs_open("ui", NVS_READONLY, &h) == ESP_OK) {
+        int32_t v;
+        if (nvs_get_i32(h, "vol", &v) == ESP_OK && v >= 0 && v <= SPK_VOL_MAX) s_vol = (int)v;
+        nvs_close(h);
+    }
+    esp_codec_dev_set_out_vol(s_spk, s_vol);
     esp_codec_dev_set_in_gain(s_mic, MIC_GAIN_DB);
 
     s_rec = heap_caps_malloc(REC_SAMPLES * sizeof(int16_t), MALLOC_CAP_SPIRAM);
@@ -558,8 +580,15 @@ void audio_set_volume(int vol_0_100)
 {
     if (vol_0_100 < 0) vol_0_100 = 0;
     if (vol_0_100 > SPK_VOL_MAX) vol_0_100 = SPK_VOL_MAX;
+    if (vol_0_100 == s_vol) return;
     s_vol = vol_0_100;
-    if (s_spk) esp_codec_dev_set_out_vol(s_spk, s_vol > 100 ? 100 : s_vol);
+    if (s_spk) esp_codec_dev_set_out_vol(s_spk, s_vol);
+    nvs_handle_t h;
+    if (nvs_open("ui", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_i32(h, "vol", s_vol);
+        nvs_commit(h);
+        nvs_close(h);
+    }
 }
 
 int audio_get_volume(void)

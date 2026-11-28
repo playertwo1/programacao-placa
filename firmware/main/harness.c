@@ -755,6 +755,15 @@ static void handle_line(const char *line)
         const char *path = line[8] == ' ' ? line + 9 : BSP_SD_MOUNT_POINT "/tts_test.wav";
         if (audio_play_wav_file(path)) usj_printf("OK play_wav %s\n", path);
         else usj_printf("ERR play_wav busy\n");
+    } else if (strcmp(line, "beep") == 0) {
+        audio_beep();
+        usj_printf("OK beep vol=%d\n", audio_get_volume());
+    } else if (strcmp(line, "chime") == 0) {
+        audio_chime();
+        usj_printf("OK chime vol=%d\n", audio_get_volume());
+    } else if (strncmp(line, "vol", 3) == 0 && (line[3] == '\0' || line[3] == ' ')) {
+        if (line[3] == ' ') audio_set_volume(atoi(line + 4));
+        usj_printf("OK vol=%d\n", audio_get_volume());
     } else if (strncmp(line, "ask ", 4) == 0) {
         if (ai_ask_text(line + 4)) usj_printf("OK ask\n");
         else usj_printf("ERR busy_or_off\n");
