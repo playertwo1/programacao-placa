@@ -1,6 +1,6 @@
 # Etapa: Firmware enxuto (revisão de 27/11/2026)
 
-**Estado:** R0 concluída em 27/11; R4 em andamento (R4.2 e R4.5 feitas); R2 concluída; R3.1–R3.4 concluídas e R3.5 pendente; R1 não iniciada. Atualizado em 28/11/2026.
+**Estado:** R0 concluída em 27/11; R4 em andamento (R4.2, R4.4 e R4.5 feitas); R2 concluída; R3.1–R3.4 concluídas e R3.5 pendente; R1 não iniciada. Atualizado em 28/11/2026.
 
 **Objetivo:** firmware da placa sem código morto nem repetido, com a RAM interna folgada e um build de uso sem as ferramentas de teste, e tudo conferido na placa física. Não muda funções para o usuário.
 
