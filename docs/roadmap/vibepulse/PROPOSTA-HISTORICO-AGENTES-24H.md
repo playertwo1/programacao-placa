@@ -1,11 +1,21 @@
 # Histórico de atividades dos agentes por 24 horas
 
-**Estado:** proposta de implementação. Não altera firmware nem muda o aceite de P1, P4 ou P6.  
+**Estado:** recorte MQTT implementado na placa e no Lumen, com testes sintéticos. Aceite de produção pendente de instalar o Lumen compatível.
+
 **Pedido:** na tela **Agentes** da Waveshare ESP32-S3 AMOLED 2,16", consultar o que os agentes fizeram depois que deixam de aparecer como ativos.
 
 ## Recorte implementado na PR
 
+[PR do produtor no Lumen](https://github.com/playertwo1/lumen/pull/4).
+
 A placa recebe um snapshot separado, cifrado e limitado a 64 turnos. Valida o envelope e o esquema, grava o cache quando o conjunto muda e expira a apresentação pela hora original de fim. A lista mostra provedor, horário e resultado, com cobertura parcial e última atualização. O produtor do Lumen reconstrói eventos explícitos dos logs locais persistentes, com até 32 arquivos recentes por provedor e 256 KiB por arquivo. Assim, sessões com mais dados podem gerar histórico parcial. LAN, detalhamento por categoria/duração e cobertura de Antigravity ficam para uma extensão após validar as fontes. O aceite em tráfego real é separado dos testes sintéticos.
+
+## Bancada de 28/11/2026
+
+- Lumen: compilação da biblioteca Rust e três testes passaram. O teste com broker local confirmou retenção e entrega cifrada a um assinante que chegou depois.
+- Placa: build ESP-IDF 6.1.1 da revisão `0a273f0`, `app-flash` na COM7, somente partição de aplicativo em `0x10000`, com hash confirmado pelo esptool. Foram conferidas 27 tarefas e 12 memórias antes e depois.
+- Harness na placa: autoteste de janela, parser e envelope; Histórico com três registros sintéticos de Claude/Codex; volta por gesto; Descanso econômico Central após 30 s e Matriz de pontos após 10 s, com despertar por toque simulado. A seleção voltou a Central/30 s após os testes.
+- Pendências: instalar um Lumen que inclua a PR do produtor e conferir um turno real chegando pelo broker configurado, inclusive com a placa offline. Botão lateral e consumo ainda pedem verificação física.
 
 ## O que acontece hoje
 
