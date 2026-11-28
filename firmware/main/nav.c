@@ -80,7 +80,7 @@ void nav_reset(void)
 {
     s_cur = NAV_DESCANSO;
     s_stack_n = 0;
-    s_block = 0;
+    // s_block fica: cada dono (P2, SD, tarefas, alarmes) libera no proprio close.
 }
 
 // --- Movimento ---------------------------------------------------------------
