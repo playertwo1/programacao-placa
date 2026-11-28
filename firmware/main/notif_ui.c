@@ -8,6 +8,7 @@
 
 #include "audio.h"
 #include "esp_attr.h"
+#include "esp_timer.h"
 #include "fonts.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -22,6 +23,7 @@ static SemaphoreHandle_t s_lock = NULL;
 static lv_obj_t *s_notif_panel = NULL;
 static lv_timer_t *s_notif_timer = NULL;
 static bool s_notif_silent = false;
+static int64_t s_notif_us;  // quando a ultima foi aceita (dedupe de reentrega QoS 1)
 
 static portMUX_TYPE s_init_mux = portMUX_INITIALIZER_UNLOCKED;
 static StaticSemaphore_t s_lock_buf;
@@ -134,10 +136,20 @@ void notif_ui_set_preview(void)
 void notif_ui_post(const char *app, const char *title, const char *body, bool silent)
 {
     if (!allowed_notif_app(app)) return;
+    char t[sizeof(s_notif_title)], b[sizeof(s_notif_body)];
+    strlcpy(t, (title && title[0]) ? title : "Notificação", sizeof(t));
+    strlcpy(b, body ? body : "", sizeof(b));
+    int64_t agora = esp_timer_get_time();
     lock_take();
+    if (s_notif_us && agora - s_notif_us < 3000000LL && !strcmp(s_notif_app, app) &&
+        !strcmp(s_notif_title, t) && !strcmp(s_notif_body, b)) {
+        lock_give();  // igual a anterior ha menos de 3 s: reentrega (DUP) apos reconexao
+        return;
+    }
+    s_notif_us = agora;
     strlcpy(s_notif_app, app, sizeof(s_notif_app));
-    strlcpy(s_notif_title, (title && title[0]) ? title : "Notificação", sizeof(s_notif_title));
-    strlcpy(s_notif_body, body ? body : "", sizeof(s_notif_body));
+    strlcpy(s_notif_title, t, sizeof(s_notif_title));
+    strlcpy(s_notif_body, b, sizeof(s_notif_body));
     s_notif_silent = silent;
     lock_give();
     s_open_notif_req = true;

@@ -12,6 +12,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "nvs.h"
+#include "persist.h"
 
 #include "sdkconfig.h"
 
@@ -19,6 +20,9 @@
 #define MAX_SCAN     20
 #define RETRIES      3          // tentativas na mesma rede antes de procurar outra
 #define RESCAN_US    (10 * 1000 * 1000)
+#define RESCAN_SLOW_US (45 * 1000 * 1000)  // depois de ~6 buscas sem rede
+#define SLOW_AFTER   6
+#define DHCP_US      (20 * 1000 * 1000)    // conectou no AP mas nao veio IP
 
 typedef struct {
     char ssid[33];
@@ -28,7 +32,9 @@ typedef struct {
 static const char *TAG = "net";
 static esp_netif_t *s_netif, *s_ap_netif;
 static SemaphoreHandle_t s_lock;
-static esp_timer_handle_t s_rescan;
+static esp_timer_handle_t s_rescan, s_dhcp;
+static persist_debounce_t s_known_db;
+static int s_fail_n;  // buscas/ciclos seguidos sem conectar
 
 static known_t s_known[MAX_KNOWN];
 static int s_known_n;
@@ -75,7 +81,7 @@ static void known_add(const char *ssid, const char *pass)
     memmove(&s_known[1], &s_known[0], i * sizeof(known_t));
     strlcpy(s_known[0].ssid, ssid, sizeof(s_known[0].ssid));
     strlcpy(s_known[0].pass, pass, sizeof(s_known[0].pass));
-    known_save();
+    persist_debounce_kick(&s_known_db);  // grava no timer, nao na tarefa de eventos (pilha curta)
 }
 
 static const known_t *known_find(const char *ssid)
@@ -110,13 +116,22 @@ static void start_scan(bool user)
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "não consegui procurar redes (%s)", esp_err_to_name(err));
         s_scan_n = 0;
-        esp_timer_start_once(s_rescan, RESCAN_US);
+        esp_timer_start_once(s_rescan, ++s_fail_n >= SLOW_AFTER ? RESCAN_SLOW_US : RESCAN_US);
     }
 }
 
 static void on_rescan(void *arg)
 {
     if (!s_connected && s_new_state != NET_NEW_TRYING) start_scan(false);
+}
+
+// Sem IP (DHCP travado ou IP perdido): reassocia. O ASSOC_LEAVE do disconnect e ignorado no handler.
+static void on_dhcp_timeout(void *arg)
+{
+    if (s_connected || s_new_state == NET_NEW_TRYING || s_user_scan) return;
+    ESP_LOGW(TAG, "sem IP apos associar: reconectando");
+    esp_wifi_disconnect();
+    esp_wifi_connect();
 }
 
 static void on_scan_done(void)
@@ -151,7 +166,7 @@ static void on_scan_done(void)
         if (best) connect_to(best->ssid, best->pass);
         else if (s_known_n) {
             ESP_LOGW(TAG, "nenhuma rede conhecida ao alcance");
-            esp_timer_start_once(s_rescan, RESCAN_US);
+            esp_timer_start_once(s_rescan, ++s_fail_n >= SLOW_AFTER ? RESCAN_SLOW_US : RESCAN_US);
         }
     }
     free(recs);
@@ -178,6 +193,7 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         const wifi_event_sta_disconnected_t *d = data;
         bool was = s_connected;
         s_connected = false;
+        esp_timer_stop(s_dhcp);
         if (d->reason == WIFI_REASON_ASSOC_LEAVE) return;  // nós mesmos desconectamos para trocar de rede
         ESP_LOGW(TAG, "Wi-Fi caiu (motivo %d)", d->reason);
         if (s_new_state == NET_NEW_TRYING) {
@@ -196,11 +212,22 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
             esp_wifi_connect();
         } else {
             s_cur_ssid[0] = '\0';
-            start_scan(false);  // procura outra rede conhecida
+            if (++s_fail_n >= SLOW_AFTER) esp_timer_start_once(s_rescan, RESCAN_SLOW_US);  // roteador sumiu
+            else start_scan(false);  // procura outra rede conhecida
         }
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
+        esp_timer_stop(s_dhcp);
+        esp_timer_start_once(s_dhcp, DHCP_US);
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
+        ESP_LOGW(TAG, "IP perdido");
+        s_connected = false;
+        esp_timer_stop(s_dhcp);
+        esp_timer_start_once(s_dhcp, 3 * 1000 * 1000);  // da uma chance do DHCP renovar sozinho
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         s_connected = true;
         s_tries = 0;
+        s_fail_n = 0;
+        esp_timer_stop(s_dhcp);
         ESP_LOGI(TAG, "conectado a \"%s\"", s_cur_ssid);
         if (s_new_state == NET_NEW_TRYING) {
             known_add(s_new.ssid, s_new.pass);
@@ -216,6 +243,7 @@ void net_start(void)
     tzset();
     s_lock = xSemaphoreCreateMutex();
 
+    persist_debounce_init(&s_known_db, "known_save", known_save);
     known_load();
     if (sizeof(CONFIG_WIFI_SSID) > 1 && !known_find(CONFIG_WIFI_SSID)) {
         // A rede do menuconfig entra no fim da lista, sem passar à frente das cadastradas.
@@ -238,14 +266,21 @@ void net_start(void)
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));  // as redes ficam na nossa lista
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_event, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_event, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_LOST_IP, on_event, NULL));
 
     const esp_timer_create_args_t t = {.callback = on_rescan, .name = "wifi_rescan"};
     ESP_ERROR_CHECK(esp_timer_create(&t, &s_rescan));
+    const esp_timer_create_args_t td = {.callback = on_dhcp_timeout, .name = "wifi_dhcp"};
+    ESP_ERROR_CHECK(esp_timer_create(&td, &s_dhcp));
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_start());
 
+#if CONFIG_LWIP_SNTP_MAX_SERVERS >= 2
+    esp_sntp_config_t sntp = ESP_NETIF_SNTP_DEFAULT_CONFIG_MULTIPLE(2, ESP_SNTP_SERVER_LIST("pool.ntp.org", "a.ntp.br"));
+#else
     esp_sntp_config_t sntp = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+#endif
     sntp.sync_cb = on_time_sync;
     ESP_ERROR_CHECK(esp_netif_sntp_init(&sntp));
 }
@@ -275,6 +310,7 @@ void net_scan(void)
     if (!s_started) return;
     if (!s_connected) esp_wifi_disconnect();  // não dá para procurar enquanto tenta conectar
     esp_timer_stop(s_rescan);
+    s_fail_n = 0;
     start_scan(true);
 }
 
@@ -294,15 +330,17 @@ void net_connect_new(const char *ssid, const char *password)
     strlcpy(s_new.pass, password, sizeof(s_new.pass));
     s_new_state = NET_NEW_TRYING;
     s_user_scan = false;
+    s_fail_n = 0;
     esp_timer_stop(s_rescan);
     connect_to(s_new.ssid, s_new.pass);
 }
 
 net_new_state_t net_new_state(void) { return s_new_state; }
 
-bool net_ap_start(const char *ap_ssid)
+bool net_ap_start(const char *ap_ssid, const char *ap_pass)
 {
     if (!s_started || !s_ap_netif) return false;
+    if (!ap_pass || strlen(ap_pass) < 8 || strlen(ap_pass) > 63) return false;
     if (s_ap_active) return true;
     wifi_config_t ap = {0};
     const char *name = (ap_ssid && ap_ssid[0]) ? ap_ssid : "SegundaMente-Placa";
@@ -314,7 +352,8 @@ bool net_ap_start(const char *ap_ssid)
                         ? sta_info.primary
                         : 1;
     ap.ap.max_connection = 1;
-    ap.ap.authmode = WIFI_AUTH_OPEN;
+    ap.ap.authmode = WIFI_AUTH_WPA2_PSK;
+    strlcpy((char *)ap.ap.password, ap_pass, sizeof(ap.ap.password));
     if (esp_wifi_set_mode(WIFI_MODE_APSTA) != ESP_OK) return false;
     if (esp_wifi_set_config(WIFI_IF_AP, &ap) != ESP_OK) {
         esp_wifi_set_mode(WIFI_MODE_STA);

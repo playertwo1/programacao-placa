@@ -1,5 +1,5 @@
 // Tela de Wi-Fi (D18, v2 c05/c06): rede atual, busca de redes, senha no teclado da tela e
-// portal "Configurar pelo celular" com QR da rede aberta da placa.
+// portal "Configurar pelo celular" com QR da rede WPA2 da placa, senha e código na tela.
 // Roda dentro da tarefa do LVGL (eventos e timers), então não precisa travar o display.
 // Voltar é o gesto da navegação (nav_push_back): das subtelas volta para a tela inicial do
 // Wi-Fi e, dela, fecha o painel.
@@ -205,6 +205,12 @@ static void build_list_view(void)
 
 // ---------- portal (c06) ----------
 
+static void on_portal_poll(lv_timer_t *t)
+{
+    (void)t;
+    if (s_view == VIEW_PORTAL && !portal_active()) build_home_view();
+}
+
 static void on_portal_open(lv_event_t *e)
 {
     (void)e;
@@ -223,31 +229,44 @@ static void on_portal_open(lv_event_t *e)
         return;
     }
 
-    // QR da rede aberta da placa (nome público, sem senha): o celular entra sozinho.
+    // QR da rede da placa (WPA2, senha nova a cada abertura): o celular entra sozinho.
     lv_obj_t *fundo = lv_obj_create(s_panel);
     lv_obj_remove_style_all(fundo);
-    lv_obj_set_size(fundo, 200, 200);
-    lv_obj_set_pos(fundo, 140, 132);
+    lv_obj_set_size(fundo, 164, 164);
+    lv_obj_set_pos(fundo, 158, 122);
     lv_obj_set_style_bg_color(fundo, lv_color_hex(COL_IVORY), 0);
     lv_obj_set_style_bg_opa(fundo, LV_OPA_COVER, 0);
     lv_obj_t *qr = lv_qrcode_create(fundo);
-    lv_qrcode_set_size(qr, 184);
+    lv_qrcode_set_size(qr, 150);
     lv_qrcode_set_dark_color(qr, lv_color_black());
     lv_qrcode_set_light_color(qr, lv_color_hex(COL_IVORY));
-    const char *wq = "WIFI:T:nopass;S:" PORTAL_SSID ";;";
+    char wq[96];
+    snprintf(wq, sizeof(wq), "WIFI:T:WPA;S:%s;P:%s;;", PORTAL_SSID, portal_ap_pass());
     lv_qrcode_update(qr, wq, strlen(wq));
     lv_obj_center(qr);
+    memset(wq, 0, sizeof(wq));
+
+    char t[48];
+    snprintf(t, sizeof(t), "Senha do Wi-Fi: %s", portal_ap_pass());
+    lv_obj_t *p = ui_label(s_panel, &font_inter_24, COL_IVORY, t);
+    lv_obj_align(p, LV_ALIGN_TOP_MID, 0, 298);
+    snprintf(t, sizeof(t), "Código do portal: %s", portal_code());
+    lv_obj_t *c = ui_label(s_panel, &font_inter_24, COL_IVORY, t);
+    lv_obj_align(c, LV_ALIGN_TOP_MID, 0, 334);
+    memset(t, 0, sizeof(t));
 
     lv_obj_t *a = ui_label(s_panel, &font_inter_20, COL_MUTED, "Abra 192.168.4.1");
-    lv_obj_align(a, LV_ALIGN_TOP_MID, 0, 346);
+    lv_obj_align(a, LV_ALIGN_TOP_MID, 0, 378);
     char sta_ip[16] = "";
     net_ip(sta_ip, sizeof(sta_ip));
     if (sta_ip[0]) {
         char msg[48];
         snprintf(msg, sizeof(msg), "ou %s na mesma rede", sta_ip);
         lv_obj_t *b = ui_label(s_panel, &font_inter_20, COL_MUTED, msg);
-        lv_obj_align(b, LV_ALIGN_TOP_MID, 0, 376);
+        lv_obj_align(b, LV_ALIGN_TOP_MID, 0, 406);
     }
+    // Se o portal desligar sozinho (5 min sem uso), volta para a tela inicial do Wi-Fi.
+    s_poll = lv_timer_create(on_portal_poll, 1000, NULL);
 }
 
 static void on_scan_open(lv_event_t *e)
@@ -301,7 +320,13 @@ static void build_home_view(void)
 
 void wifi_ui_open(void)
 {
-    if (s_panel) return;
+    if (s_panel) {
+        // ja aberta (por baixo de outra tela): traz para frente e refaz a entrada de volta
+        lv_obj_move_foreground(s_panel);
+        nav_pop_back(nav_voltar);
+        nav_push_back(nav_voltar);
+        return;
+    }
     s_panel = ui_panel_fullscreen(lv_layer_top());
     lv_obj_add_flag(s_panel, LV_OBJ_FLAG_CLICKABLE);  // não deixa o toque passar para a tela de baixo
     lv_obj_remove_flag(s_panel, LV_OBJ_FLAG_SCROLLABLE);

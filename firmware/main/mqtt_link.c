@@ -56,6 +56,8 @@ static volatile bool s_suback_ok;  // SUBACK de tarefas/+ aceito nesta conexao
 static volatile bool s_pruned;
 static int s_sub_id;
 static volatile int64_t s_conn_us;
+static volatile int64_t s_disc_us;  // ultima queda/falha de conexao (backoff da reconexao)
+static volatile int s_fails;        // quedas seguidas sem conectar
 static volatile uint32_t s_rx, s_tx;
 static bool s_started;
 
@@ -216,6 +218,8 @@ static void handle_msg(const char *topic, const char *payload, size_t len)
         } else {
             on_task_msg(sub + 8, key, payload, len);
         }
+    } else if (strcmp(sub, "presenca/lumen") == 0) {
+        hub_lumen_presenca(len > 0 && payload[0] == '1');  // sem cifra; retida, LWT "0"
     } else if (strcmp(sub, "notif") == 0 && len > 0) {
         on_notif_msg(key, payload, len);
     } else if (tratar_pc(sub, key, payload, len, NULL, esp_timer_get_time(), time(NULL))) {
@@ -262,6 +266,8 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         s_sub_id = esp_mqtt_client_subscribe(ev->client, t, 1);
         snprintf(t, sizeof(t), "sm/%s/notif", room);
         esp_mqtt_client_subscribe(ev->client, t, 1);
+        snprintf(t, sizeof(t), "sm/%s/presenca/lumen", room);
+        esp_mqtt_client_subscribe(ev->client, t, 1);
         for (int i = 0; i < HUB_MQTT_TOTAL; i++) {
             snprintf(t, sizeof(t), "sm/%s/%s", room, s_topicos_pc[i]);
             esp_mqtt_client_subscribe(ev->client, t, 1);
@@ -269,7 +275,8 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         tasks_clear_seen();
         s_suback_ok = false;
         s_pruned = false;
-        tasks_unsynced_count(true);  // republica o estado completo depois que as retidas chegarem
+        // so as pendentes sao enviadas; o reenvio completo fica com tasks_prune_unseen (sem retidas)
+        s_fails = 0;
         s_conn_us = esp_timer_get_time();
         s_connected = true;
         s_err[0] = '\0';
@@ -281,6 +288,9 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     case MQTT_EVENT_DISCONNECTED:
         s_connected = false;
         hub_mqtt_invalidar();
+        hub_lumen_presenca(false);
+        s_disc_us = esp_timer_get_time();
+        if (s_fails < 20) s_fails++;
         break;
     case MQTT_EVENT_DATA:
         on_data(ev);
@@ -313,6 +323,8 @@ static void stop_client(void)
     }
     s_connected = false;
     hub_mqtt_invalidar();
+    hub_lumen_presenca(false);
+    s_fails = 0;
 }
 
 static void start_client(void)
@@ -339,7 +351,12 @@ static void start_client(void)
         .buffer.size = 4096,
         .buffer.out_size = 4096,
         .task.stack_size = 6144,
+        .network.timeout_ms = 10000,
+        .network.reconnect_timeout_ms = 10000,
+        .network.disable_auto_reconnect = true,  // o link_task reconecta com backoff
     };
+    s_fails = 0;
+    s_disc_us = 0;
     xSemaphoreTake(s_publicacao, portMAX_DELAY);
     s_client = esp_mqtt_client_init(&cfg);  // copia as strings
     xSemaphoreGive(s_publicacao);
@@ -416,6 +433,15 @@ static void link_task(void *arg)
             continue;
         }
         if (s_connected && esp_timer_get_time() - s_conn_us > SETTLE_US) pump_tx();
+        if (!s_connected && s_disc_us && net_connected()) {
+            // 5, 10, 20, 40, 80 e 120 s entre tentativas
+            int64_t espera = 5000000LL << (s_fails > 1 ? (s_fails > 6 ? 5 : s_fails - 1) : 0);
+            if (espera > 120000000LL) espera = 120000000LL;
+            if (esp_timer_get_time() - s_disc_us >= espera) {
+                s_disc_us = esp_timer_get_time();  // reconect so e aceito em WAIT_RECONNECT; senao tenta de novo
+                esp_mqtt_client_reconnect(s_client);
+            }
+        }
     }
 }
 
