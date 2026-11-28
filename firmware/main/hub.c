@@ -1562,7 +1562,7 @@ static void renderizar_agentes(void)
     cabecalho_v2(s_painel_agentes, "Agentes", resumo, COL_MUTED);
 
     if (!v->total && !v->pedido) {
-        // O rosto procedural do Mochi é um singleton na raiz; aqui só texto.
+        // O rosto procedural do Bento é um singleton na raiz; aqui só texto.
         lv_obj_t *t = ui_label(s_painel_agentes, &font_inter_24, COL_IVORY, "Nenhum agente agora");
         lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 248);
         lv_obj_t *s = ui_label(s_painel_agentes, &font_inter_20, COL_MUTED,
@@ -1809,7 +1809,7 @@ void hub_preview_agentes(unsigned quantidade)
 {
     static const char exemplo[] =
         "{\"v\":2,\"seq\":1,\"agents\":{\"claude\":{\"active_count\":1,\"jobs\":["
-        "{\"task_id\":\"1\",\"state\":\"working\",\"project\":\"Mochi\",\"activity\":\"editing\","
+        "{\"task_id\":\"1\",\"state\":\"working\",\"project\":\"Bento\",\"activity\":\"editing\","
         "\"model\":\"claude-opus-4-8\",\"effort\":\"alto\",\"updated_ms\":120}]},"
         "\"codex\":{\"active_count\":1,\"jobs\":[{\"task_id\":\"2\",\"state\":\"waiting\","
         "\"project\":\"Lumen\",\"activity\":\"testing\",\"model\":\"gpt-5.5\",\"effort\":\"médio\","
@@ -2452,17 +2452,17 @@ static void desenhar_pedido(void)
         lv_obj_set_scrollable(s_anel_pedido, false);
         s_angulo_pedido = 360;
         lv_obj_add_event_cb(s_anel_pedido, desenhar_anel, LV_EVENT_DRAW_MAIN, NULL);
-        // O rosto procedural do Mochi é um singleton na raiz; aqui só uma mini-carinha.
-        lv_obj_t *mochi = lv_obj_create(s_agent_panel);
-        lv_obj_remove_style_all(mochi);
-        lv_obj_set_size(mochi, 104, 66);
-        lv_obj_set_pos(mochi, 188, 190);
-        lv_obj_set_style_radius(mochi, 30, 0);
-        lv_obj_set_style_bg_color(mochi, lv_color_hex(0xF3DDCA), 0);
-        lv_obj_set_style_bg_opa(mochi, LV_OPA_COVER, 0);
-        lv_obj_set_clickable(mochi, false);
-        lv_obj_set_scrollable(mochi, false);
-        lv_obj_center(ui_label(mochi, &font_inter_24, 0x37251B, "^_^"));
+        // O rosto procedural do Bento é um singleton na raiz; aqui só uma mini-carinha.
+        lv_obj_t *bento = lv_obj_create(s_agent_panel);
+        lv_obj_remove_style_all(bento);
+        lv_obj_set_size(bento, 104, 66);
+        lv_obj_set_pos(bento, 188, 190);
+        lv_obj_set_style_radius(bento, 30, 0);
+        lv_obj_set_style_bg_color(bento, lv_color_hex(0xF3DDCA), 0);
+        lv_obj_set_style_bg_opa(bento, LV_OPA_COVER, 0);
+        lv_obj_set_clickable(bento, false);
+        lv_obj_set_scrollable(bento, false);
+        lv_obj_center(ui_label(bento, &font_inter_24, 0x37251B, "^_^"));
         char prazo[16];
         texto_prazo(s_exibido.vence, prazo, sizeof(prazo));
         s_rotulo_prazo = ui_label(s_agent_panel, &font_inter_36, cor, prazo);

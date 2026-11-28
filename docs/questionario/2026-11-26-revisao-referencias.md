@@ -10,7 +10,7 @@ Combinado: estimadas 10 a 12 perguntas, feitas 13 · ritmo normal · numeração
 - esp32-pager (MIT, Waveshare 2.16 quadrada, ESP-IDF 5.5 + LVGL + ESP-Brookesia): segurar para falar no botão lateral (GPIO18, ativo em nível baixo), programa no Windows (Python/FastAPI) com Faster-Whisper local (~1,4 GB) e resposta por Edge-TTS ou SAPI, pareamento por código de 6 dígitos, conexão WSS com TLS, aprovação de ações de agentes (Codex, Claude, Cursor via ACP) com níveis de risco L0–L3, telemetria de CPU/GPU do PC — fonte: README de github.com/LjfsGitHub/esp32-pager
 - esp32-agent-dashboard (MIT, tela redonda 466×466, USB serial): avisa quando o agente devolve a vez; a cor segue o estado (apagado parado, verde-azulado trabalhando, dourado sua vez); hook do Claude Code → daemon → JSON pela serial — fonte: README e PROTOCOL.md de github.com/Caldis/esp32-agent-dashboard
 - clawdmeter-plus (Waveshare 2.16, licença não declarada — NOASSERTION; fork do Clawdmeter): limites de uso do Claude Code (5 h e semanal), clima pelo open-meteo sem chave, pontos de saúde de agentes em tmux, cumprimento em voz duas vezes por dia, daemon macOS por Bluetooth LE — fonte: README de github.com/sorryhumans/clawdmeter-plus
-- mochi (MIT, C++17, v0.3.0, adaptador para a Waveshare 2.16 via PlatformIO): 4 personagens, 10 estados (inclusive Listening, Thinking, Speaking, Sleeping), boca guiada pelo nível da fala, desenha num buffer RGB565 sem alocação — fonte: README de github.com/prabhavalabs/mochi. Esforço de portar para ESP-IDF + LVGL: não verificado.
+- bento (MIT, C++17, v0.3.0, adaptador para a Waveshare 2.16 via PlatformIO): 4 personagens, 10 estados (inclusive Listening, Thinking, Speaking, Sleeping), boca guiada pelo nível da fala, desenha num buffer RGB565 sem alocação — fonte: README de github.com/prabhavalabs/bento. Esforço de portar para ESP-IDF + LVGL: não verificado.
 - ESP32-S3-LVGL-Clock (Apache-2.0, Waveshare 2.16): relógio, papel de parede do clima, fotos, vídeo e música pelo cartão TF, alarme, calendário, rotação automática; configuração por ponto de acesso aberto e página em 192.168.4.1 — fonte: README de github.com/maxiumlee/ESP32-S3-LVGL-Clock
 - esp-harness (MIT, Waveshare 2.16): protocolo de console OK/ERR/EVT, comandos `tap`/`swipe`/`?dump`, captura de tela pela serial, simulador LVGL no PC e regressão visual; firmware Aurora com 20 cenas — fonte: README de github.com/Caldis/esp-harness
 - VibePulse v1.5.0 (suporta a 2.16 quadrada): cota de Claude Code e Codex, alerta "NEEDS YOU" respondível na tela, serviço local tokenserver; relays opcionais num Cloudflare Worker da conta do próprio usuário, só com conexões HTTPS de saída, criptografia de ponta a ponta no relay de interação; o painel prefere a rede local e cai para o Worker quando ela falha — fonte: cópia local, docs/relay.md e docs/interaction-relay.md
@@ -21,7 +21,7 @@ Combinado: estimadas 10 a 12 perguntas, feitas 13 · ritmo normal · numeração
 ## Decisões
 ### D19 - Ideias que entram
 - Pergunta: quais ideias dos projetos entram na placa (ponte de voz com o PC, painel dos agentes, personagem animado, relógio completo); as desmarcadas iriam para ideias guardadas.
-- Decisão: as quatro entram — ponte de voz com o PC (esp32-pager), painel dos agentes (esp32-agent-dashboard, VibePulse, clawdmeter-plus), personagem animado (mochi) e relógio completo (ESP32-S3-LVGL-Clock).
+- Decisão: as quatro entram — ponte de voz com o PC (esp32-pager), painel dos agentes (esp32-agent-dashboard, VibePulse, clawdmeter-plus), personagem animado (bento) e relógio completo (ESP32-S3-LVGL-Clock).
 - Por quê: tirar o máximo de proveito dos projetos.
 - Descartado: deixar alguma como ideia guardada.
 
@@ -94,7 +94,7 @@ Combinado: estimadas 10 a 12 perguntas, feitas 13 · ritmo normal · numeração
 - Descartado: perigosos só aprovados no PC, como no esp32-pager (recomendação do Claude); tudo com um toque.
 
 ### D30 - Personagem é o rosto do assistente
-- Pergunta: onde o personagem animado (como no mochi) aparece.
+- Pergunta: onde o personagem animado (como no bento) aparece.
 - Decisão: é o rosto do assistente — ouve, pensa e fala, mexe a boca com a voz e dorme no descanso ao lado do relógio; o texto da resposta aparece embaixo.
 - Por quê: dá cara à persona (D9) e mostra o progresso que a D23 pede.
 - Descartado: só quando o usuário fala (descanso só com o relógio); só como mascote no descanso.
@@ -177,7 +177,7 @@ Combinado: estimadas 10 a 12 perguntas, feitas 13 · ritmo normal · numeração
 - O usuário usa o Google Agenda como calendário — se estiver errado: muda a fonte da agenda na D32.
 
 ## Decidir vendo
-- Aparência do personagem (D30): portar os quatro personagens do mochi para a placa e mostrar animando no fundo preto — aprovado quando: o usuário escolhe um dos quatro ou pede um próprio no estilo Segunda Mente.
+- Aparência do personagem (D30): portar os quatro personagens do bento para a placa e mostrar animando no fundo preto — aprovado quando: o usuário escolhe um dos quatro ou pede um próprio no estilo Segunda Mente.
 
 ## Riscos
 - Bluetooth LE e Wi-Fi ao mesmo tempo consomem memória interna, que já faltou para a tela no teste da V0 (D38) — sinal de alerta: mais falhas ESP_ERR_NO_MEM com o Bluetooth ligado.

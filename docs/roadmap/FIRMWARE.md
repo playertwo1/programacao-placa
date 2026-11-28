@@ -10,7 +10,7 @@ Este arquivo é só um índice. Para trabalhar numa fase, leia apenas o document
 
 | Fase | Resultado | Checkpoint | Estado | Documento |
 |---|---|---|---|---|
-| R0 | Revisão aplicada: BLE fora, persistência em flash, PSRAM de verdade, fontes e widgets enxutos, Mochi parcial | CPR0 | Concluída 27/11 | [R0 — Revisão aplicada](firmware/R0-REVISAO-APLICADA.md) |
+| R0 | Revisão aplicada: BLE fora, persistência em flash, PSRAM de verdade, fontes e widgets enxutos, Bento parcial | CPR0 | Concluída 27/11 | [R0 — Revisão aplicada](firmware/R0-REVISAO-APLICADA.md) |
 | R1 | O que a USB não conferiu, conferido na placa física | CPR1 | Não iniciada | [R1 — Conferências na placa](firmware/R1-CONFERENCIAS.md) |
 | R2 | Interface com um só conjunto de cores e construtores; sem cópias de buffers | CPR2 | Concluída na COM7 | [R2 — Código comum da interface](firmware/R2-INTERFACE-COMUM.md) |
 | R3 | Build de uso sem harness, telas de prévia e autotestes, com o build de teste mantido | CPR3 | R3.5 e teste serial do build de uso pendentes | [R3 — Build de uso](firmware/R3-BUILD-DE-USO.md) |

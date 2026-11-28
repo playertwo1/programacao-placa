@@ -1,5 +1,5 @@
 // Interface principal 480x480 estilo Segunda Mente: descanso, estados do assistente,
-// erros e navegação automática, usando o rosto animado mochi e a lista de tarefas.
+// erros e navegação automática, usando o rosto animado bento e a lista de tarefas.
 #include "ui_common.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,7 +30,7 @@
 #include "hub.h"
 #include "mqtt_link.h"
 #include "memory.h"
-#include "mochi_ui.h"
+#include "bento_ui.h"
 #include "nav.h"
 #include "net.h"
 #include "portal.h"
@@ -103,7 +103,7 @@ static lv_obj_t *s_face;
 static EXT_RAM_BSS_ATTR lv_obj_t *s_faixa_descanso, *s_faixa_conversa, *s_wifi_btn;
 static lv_obj_t *s_idle_view, *s_active_view, *s_task_view, *s_rem_view, *s_err_view;
 static lv_obj_t *s_wifi, *s_batt, *s_clock, *s_date, *s_weather_lbl;
-static lv_obj_t *s_act_badge, *s_act_show_mochi_btn, *s_meter, *s_act_scroll, *s_act_body, *s_chat_scroll;
+static lv_obj_t *s_act_badge, *s_act_show_bento_btn, *s_meter, *s_act_scroll, *s_act_body, *s_chat_scroll;
 static lv_obj_t *s_act_back_btn, *s_act_mic_btn;
 static lv_obj_t *s_task_added_title, *s_task_added_sub;
 static lv_obj_t *s_rem_badge, *s_rem_time, *s_rem_title, *s_rem_sub;
@@ -261,7 +261,7 @@ static void poll_hold_inputs(void)
         s_hold_indev = NULL;
     }
 
-    // Segurar 2 segundos no Mochi na tela inicial abre a tela de conversa
+    // Segurar 2 segundos no Bento na tela inicial abre a tela de conversa
     if (s_face_hold_active) {
         if (s_last_view != VIEW_IDLE || !any_touch_pressed()) {
             s_face_hold_active = false;
@@ -286,7 +286,7 @@ static void poll_hold_inputs(void)
                 LIMPAR_PREVIA();
                 s_done_at_us = esp_timer_get_time();
                 audio_beep();
-                ESP_LOGI(TAG, "hold 2s no Mochi: abrindo conversa");
+                ESP_LOGI(TAG, "hold 2s no Bento: abrindo conversa");
             }
         }
     }
@@ -331,7 +331,7 @@ static void on_face_click(lv_event_t *e)
     (void)e;
     if (nav_gesture_consumed()) return;
     if (s_last_view == VIEW_IDLE) {
-        mochi_showcase_open(&font_inter_24, &font_inter_20);
+        bento_showcase_open(&font_inter_24, &font_inter_20);
     } else if (s_chat_expanded) {
         s_chat_expanded = false;
         refresh_ui(NULL);
@@ -349,7 +349,7 @@ static void on_act_text_click(lv_event_t *e)
     }
 }
 
-static void on_act_show_mochi(lv_event_t *e)
+static void on_act_show_bento(lv_event_t *e)
 {
     (void)e;
     s_chat_expanded = false;
@@ -819,7 +819,7 @@ static void refresh_ui(lv_timer_t *t)
     set_visible(s_act_mic_btn, is_act && s_has_audio);
 
     if (is_idle) {
-        mochi_face_set_compact(false);
+        bento_face_set_compact(false);
         lv_obj_set_pos(s_face, 0, 180);
         // d02: pedido pendente (P2) acende a dica da esquerda em ambar.
         static int8_t s_hint_amber = -1;
@@ -829,7 +829,7 @@ static void refresh_ui(lv_timer_t *t)
             lv_obj_set_style_bg_color(s_hint_l, lv_color_hex(amber ? COL_AMBER : COL_MUTED), 0);
         }
         bool holding_face = (s_face_hold_active && (now_us - s_face_hold_start_us) >= 300000LL);
-        mochi_face_set_state(holding_face ? MOCHI_FACE_LISTENING : MOCHI_FACE_CALM, holding_face ? 40 : 0);
+        bento_face_set_state(holding_face ? BENTO_FACE_LISTENING : BENTO_FACE_CALM, holding_face ? 40 : 0);
 
         bool want_short = (MODO_PREVIA(UI_PREVIEW_NONE) && s_short_hold_us > 0 && (now_us - s_short_hold_us) < 3500000LL);
         if (mode_changed || t == NULL || want_short != s_short_hint_shown || (now_us - s_last_idle_us) >= 900000LL) {
@@ -852,30 +852,30 @@ static void refresh_ui(lv_timer_t *t)
         }
         if (!allow_expand) s_chat_expanded = false;
 
-        set_visible(s_act_show_mochi_btn, s_chat_expanded);
+        set_visible(s_act_show_bento_btn, s_chat_expanded);
         set_visible(s_chat_scroll, s_chat_expanded);
         set_visible(s_act_scroll, !s_chat_expanded);
 
         if (s_chat_expanded) {
-            mochi_face_set_compact(true);
+            bento_face_set_compact(true);
             lv_obj_set_pos(s_face, 130, 392);
             set_visible(s_meter, false);
-            set_text_if_changed(s_act_badge, "Mochi");
+            set_text_if_changed(s_act_badge, "Bento");
             bool mouth_anim = (MODO_PREVIA(UI_PREVIEW_SPEAKING)) || (st == AI_SPEAKING);
-            mochi_face_set_state(mouth_anim ? MOCHI_FACE_SPEAKING : MOCHI_FACE_CALM, 0);
+            bento_face_set_state(mouth_anim ? BENTO_FACE_SPEAKING : BENTO_FACE_CALM, 0);
             if (s_chat_dirty || mode_changed) {
                 rebuild_chat_bubbles();
             }
             return;
         }
 
-        mochi_face_set_compact(false);
+        bento_face_set_compact(false);
         lv_obj_set_pos(s_face, 0, 224);
 
         if (mode == VIEW_LISTENING) {
             int lvl = (MODO_PREVIA(UI_PREVIEW_LISTENING)) ? 62 : audio_level();
             int ms = (MODO_PREVIA(UI_PREVIEW_LISTENING)) ? 1400 : audio_record_ms();
-            mochi_face_set_state(MOCHI_FACE_LISTENING, lvl);
+            bento_face_set_state(BENTO_FACE_LISTENING, lvl);
             set_text_if_changed(s_act_badge, "Ouvindo");
             set_visible(s_meter, true);
             lv_bar_set_value(s_meter, lvl, LV_ANIM_OFF);
@@ -885,14 +885,14 @@ static void refresh_ui(lv_timer_t *t)
             snprintf(sec, sizeof(sec), "Solte para enviar · %d.%d s", ms / 1000, (ms % 1000) / 100);
             set_active_body(sec, COL_MUTED, mode_changed, false);
         } else if (mode == VIEW_TRANSCRIBING) {
-            mochi_face_set_state(MOCHI_FACE_THINKING, 0);
+            bento_face_set_state(BENTO_FACE_THINKING, 0);
             set_text_if_changed(s_act_badge, "Transcrevendo");
             set_visible(s_meter, false);
             lv_obj_set_pos(s_act_scroll, 26, 56);
             lv_obj_set_size(s_act_scroll, 428, 168);
             set_active_body("Entendendo o que você disse...", COL_MUTED, mode_changed, false);
         } else if (mode == VIEW_THINKING) {
-            mochi_face_set_state(MOCHI_FACE_THINKING, 0);
+            bento_face_set_state(BENTO_FACE_THINKING, 0);
             set_text_if_changed(s_act_badge, "Pensando");
             set_visible(s_meter, false);
             lv_obj_set_pos(s_act_scroll, 26, 56);
@@ -908,8 +908,8 @@ static void refresh_ui(lv_timer_t *t)
         } else {
             bool mouth_anim = (MODO_PREVIA(UI_PREVIEW_SPEAKING)) || (st == AI_SPEAKING) ||
                               (st == AI_DONE && (now_us - s_done_at_us) < 600000LL);
-            mochi_face_set_state(mouth_anim ? MOCHI_FACE_SPEAKING : MOCHI_FACE_CALM, 0);
-            set_text_if_changed(s_act_badge, "Mochi");
+            bento_face_set_state(mouth_anim ? BENTO_FACE_SPEAKING : BENTO_FACE_CALM, 0);
+            set_text_if_changed(s_act_badge, "Bento");
             set_visible(s_meter, false);
             lv_obj_set_pos(s_act_scroll, 26, 56);
             lv_obj_set_size(s_act_scroll, 428, 168);
@@ -1071,16 +1071,16 @@ static void build_active_view(lv_obj_t *scr)
     s_act_badge = ui_label(s_active_view, &font_inter_24, COL_AMBER, NULL);
     lv_obj_set_pos(s_act_badge, 26, 16);
 
-    s_act_show_mochi_btn = lv_button_create(s_active_view);
-    lv_obj_remove_style_all(s_act_show_mochi_btn);
-    lv_obj_set_size(s_act_show_mochi_btn, 166, 38);
-    lv_obj_set_pos(s_act_show_mochi_btn, 292, 12);
-    lv_obj_set_style_bg_opa(s_act_show_mochi_btn, LV_OPA_TRANSP, 0);
-    lv_obj_add_event_cb(s_act_show_mochi_btn, on_act_show_mochi, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *sm_lbl = ui_label(s_act_show_mochi_btn, &font_inter_20, COL_AMBER, NULL);
-    lv_label_set_text(sm_lbl, "Mostrar Mochi");
+    s_act_show_bento_btn = lv_button_create(s_active_view);
+    lv_obj_remove_style_all(s_act_show_bento_btn);
+    lv_obj_set_size(s_act_show_bento_btn, 166, 38);
+    lv_obj_set_pos(s_act_show_bento_btn, 292, 12);
+    lv_obj_set_style_bg_opa(s_act_show_bento_btn, LV_OPA_TRANSP, 0);
+    lv_obj_add_event_cb(s_act_show_bento_btn, on_act_show_bento, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *sm_lbl = ui_label(s_act_show_bento_btn, &font_inter_20, COL_AMBER, NULL);
+    lv_label_set_text(sm_lbl, "Mostrar Bento");
     lv_obj_align(sm_lbl, LV_ALIGN_RIGHT_MID, 0, 0);
-    set_visible(s_act_show_mochi_btn, false);
+    set_visible(s_act_show_bento_btn, false);
 
     s_meter = lv_bar_create(s_active_view);
     lv_obj_set_size(s_meter, 428, 10);
@@ -1388,7 +1388,7 @@ static void build_ui(void)
     build_idle_view(scr);
     build_active_view(scr);
 
-    s_face = mochi_face_create(scr, 480);
+    s_face = bento_face_create(scr, 480);
     if (s_face) {
         lv_obj_set_pos(s_face, 0, 180);
         lv_obj_set_clickable(s_face, true);
@@ -1540,7 +1540,7 @@ void app_main(void)
     hub_init();
     s_has_ai = ai_start();
 
-    mochi_init();
+    bento_init();
     tasks_init();
     memory_init();
     alarms_init();

@@ -1,5 +1,5 @@
 #include "ui_common.h"
-#include "mochi_ui.h"
+#include "bento_ui.h"
 
 #include <algorithm>
 #include <cmath>
@@ -16,7 +16,7 @@ extern "C" {
 
 namespace {
 
-constexpr const char *TAG = "mochi_ui";
+constexpr const char *TAG = "bento_ui";
 
 constexpr int kFullW = 480;
 constexpr int kFullH = 300;
@@ -38,7 +38,7 @@ constexpr StateInfo kStates[5] = {
     {"Calmo", "Calmo"},
 };
 
-// Repertório rico de poses/animações autônomas no modo descanso (MOCHI_FACE_CALM)
+// Repertório rico de poses/animações autônomas no modo descanso (BENTO_FACE_CALM)
 enum IdleMood {
     IDLE_CENTER = 0,       // Olhando para frente, sorriso calmo
     IDLE_LOOK_UP,          // Olhando para cima (90°) para o relógio
@@ -72,7 +72,7 @@ struct DomeAnim {
     float sleepy_amt = 0.0f;   // 0 = acordado, 1 = dormindo (Zzz)
     float yawn_amt = 0.0f;     // 0 = normal, 1 = bocejando
     float curious_amt = 0.0f;  // 0 = normal, 1 = curioso 'o'
-    mochi_face_state_t state = MOCHI_FACE_CALM;
+    bento_face_state_t state = BENTO_FACE_CALM;
 
     // Coreografia autônoma no idle
     IdleMood idle_mood = IDLE_CENTER;
@@ -138,7 +138,7 @@ struct Rect {
     bool empty() const { return x1 < x0 || y1 < y0; }
 };
 
-// Caixa acumulada pelas primitivas durante um draw_mochi_features (já limitada ao buffer)
+// Caixa acumulada pelas primitivas durante um draw_bento_features (já limitada ao buffer)
 Rect g_bbox;
 
 inline Rect rect_union(const Rect &a, const Rect &b)
@@ -420,7 +420,7 @@ void update_anim(DomeAnim &a, float dt)
     dt = std::clamp(dt, 0.001f, 0.08f);
     a.t += dt;
 
-    if (a.state == MOCHI_FACE_CALM) {
+    if (a.state == BENTO_FACE_CALM) {
         a.idle_elapsed += dt;
         a.idle_timer -= dt;
         if (a.idle_timer <= 0.0f) {
@@ -428,8 +428,8 @@ void update_anim(DomeAnim &a, float dt)
         }
     }
 
-    const bool is_sleeping = (a.state == MOCHI_FACE_SLEEPING) ||
-                             (a.state == MOCHI_FACE_CALM && a.idle_mood == IDLE_SLEEPY_NAP);
+    const bool is_sleeping = (a.state == BENTO_FACE_SLEEPING) ||
+                             (a.state == BENTO_FACE_CALM && a.idle_mood == IDLE_SLEEPY_NAP);
 
     // Piscada natural (pausada quando dormindo ou com olhos felizes)
     float blink_open = 1.0f;
@@ -465,29 +465,29 @@ void update_anim(DomeAnim &a, float dt)
     float target_curious = 0.0f;
 
     switch (a.state) {
-    case MOCHI_FACE_SLEEPING:
+    case BENTO_FACE_SLEEPING:
         target_gx = 0.0f;
         target_gy = 6.0f;
         target_mouth = 0.0f;
         target_open_l = 0.0f;
         target_open_r = 0.0f;
         break;
-    case MOCHI_FACE_LISTENING:
+    case BENTO_FACE_LISTENING:
         target_gx = std::sin(a.t * 1.1f) * 3.5f;
         target_gy = -6.0f;
         target_mouth = 0.18f + 0.25f * a.speech_lvl;
         break;
-    case MOCHI_FACE_THINKING:
+    case BENTO_FACE_THINKING:
         target_gx = 14.0f + std::sin(a.t * 1.6f) * 5.0f;
         target_gy = -12.0f;
         target_mouth = 0.15f;
         break;
-    case MOCHI_FACE_SPEAKING:
+    case BENTO_FACE_SPEAKING:
         target_gx = std::sin(a.t * 1.4f) * 3.0f;
         target_gy = -5.5f;
         target_mouth = std::clamp(a.speech_lvl, 0.15f, 1.0f);
         break;
-    case MOCHI_FACE_CALM:
+    case BENTO_FACE_CALM:
     default:
         switch (a.idle_mood) {
         case IDLE_CENTER:
@@ -588,14 +588,14 @@ void update_anim(DomeAnim &a, float dt)
 
 float face_bob(const DomeAnim &a, float scale)
 {
-    const float bob_speed = (a.state == MOCHI_FACE_SPEAKING) ? 3.4f
+    const float bob_speed = (a.state == BENTO_FACE_SPEAKING) ? 3.4f
                           : (a.sleepy_amt > 0.5f) ? 1.05f : 1.75f;
-    const float bob_amp = (a.state == MOCHI_FACE_SPEAKING) ? 3.5f
+    const float bob_amp = (a.state == BENTO_FACE_SPEAKING) ? 3.5f
                         : (a.sleepy_amt > 0.5f) ? 4.2f : 2.6f;
     return std::sin(a.t * bob_speed) * bob_amp * scale;
 }
 
-// Chave de render: valores quantizados que realmente mudam pixels em draw_mochi_features
+// Chave de render: valores quantizados que realmente mudam pixels em draw_bento_features
 struct RenderKey {
     int16_t v[16];
     bool operator==(const RenderKey &o) const { return std::memcmp(v, o.v, sizeof(v)) == 0; }
@@ -626,7 +626,7 @@ RenderKey make_render_key(const DomeAnim &a, float scale, bool compact)
     return k;
 }
 
-void draw_mochi_features(uint16_t *fb, int w, int h,
+void draw_bento_features(uint16_t *fb, int w, int h,
                          float cx, float eye_y, float scale,
                          const DomeAnim &a)
 {
@@ -649,7 +649,7 @@ void draw_mochi_features(uint16_t *fb, int w, int h,
 
     // Olhos (#241410)
     const float eye_dx = 109.0f * scale;
-    const float size_boost = (a.state == MOCHI_FACE_LISTENING) ? 1.06f
+    const float size_boost = (a.state == BENTO_FACE_LISTENING) ? 1.06f
                            : (1.0f + 0.09f * a.curious_amt);
     const float eye_r = 40.5f * scale * size_boost;
 
@@ -702,7 +702,7 @@ void draw_mochi_features(uint16_t *fb, int w, int h,
     const float mx = cx + gx * 0.62f;
     const float my = ey + 52.0f * scale + gy * 0.55f;
 
-    if ((a.state == MOCHI_FACE_SPEAKING && a.mouth_open > 0.12f) || a.yawn_amt > 0.20f) {
+    if ((a.state == BENTO_FACE_SPEAKING && a.mouth_open > 0.12f) || a.yawn_amt > 0.20f) {
         const float lvl = std::max(a.mouth_open, a.yawn_amt * 0.95f);
         const float mrx = (16.0f + 7.5f * lvl) * scale;
         const float mry = (8.0f + 11.0f * lvl) * scale;
@@ -714,12 +714,12 @@ void draw_mochi_features(uint16_t *fb, int w, int h,
         const float mrx = 10.5f * scale;
         const float mry = 11.5f * scale;
         fill_ellipse_aa(fb, w, h, mx, my + 4.0f * scale, mrx, mry, 0.0f, 36, 20, 16, 1.0f);
-    } else if (a.state == MOCHI_FACE_THINKING) {
+    } else if (a.state == BENTO_FACE_THINKING) {
         const float mrx = 11.5f * scale;
         const float mry = 6.5f * scale;
         fill_ellipse_aa(fb, w, h, mx + 4.0f * scale, my + 4.0f * scale, mrx, mry, 0.0f,
                         36, 20, 16, 1.0f);
-    } else if (a.state == MOCHI_FACE_LISTENING && a.mouth_open > 0.24f) {
+    } else if (a.state == BENTO_FACE_LISTENING && a.mouth_open > 0.24f) {
         const float mrx = 12.5f * scale;
         const float mry = (6.0f + 5.5f * a.mouth_open) * scale;
         fill_ellipse_aa(fb, w, h, mx, my + 3.0f * scale, mrx, mry, 0.0f, 36, 20, 16, 1.0f);
@@ -785,13 +785,13 @@ float calc_sine_speech(int64_t now_us, int64_t start_us)
 
 void update_face_speech(int64_t now_us)
 {
-    if (s_face_anim.state == MOCHI_FACE_SPEAKING) {
+    if (s_face_anim.state == BENTO_FACE_SPEAKING) {
         if (s_face_audio_level > 5) {
             s_face_anim.speech_lvl = 0.2f + 0.8f * std::clamp(s_face_audio_level / 100.0f, 0.0f, 1.0f);
         } else {
             s_face_anim.speech_lvl = calc_sine_speech(now_us, s_face_speak_start_us);
         }
-    } else if (s_face_anim.state == MOCHI_FACE_LISTENING) {
+    } else if (s_face_anim.state == BENTO_FACE_LISTENING) {
         s_face_anim.speech_lvl = std::clamp(s_face_audio_level / 100.0f, 0.0f, 1.0f);
     } else {
         s_face_anim.speech_lvl = 0.0f;
@@ -827,7 +827,7 @@ void render_incremental(RenderState &rs, lv_obj_t *img, uint16_t *fb, const uint
     }
 
     g_bbox = Rect{};
-    draw_mochi_features(fb, w, h, cx, eye_y, scale, a);
+    draw_bento_features(fb, w, h, cx, eye_y, scale, a);
     const Rect cur = rect_clamp(g_bbox, w, h);
     rs.prev = cur;
     rs.key = key;
@@ -886,7 +886,7 @@ PoseSnap snap_pose(const DomeAnim &a)
 // Em CALM sem piscada nem transição de pose, 15 fps bastam
 bool face_is_calm(const DomeAnim &a, const PoseSnap &before, float dt)
 {
-    if (a.state != MOCHI_FACE_CALM || a.blink_phase > 0.0f || a.blink_timer < 0.15f) return false;
+    if (a.state != BENTO_FACE_CALM || a.blink_phase > 0.0f || a.blink_timer < 0.15f) return false;
     const PoseSnap now = snap_pose(a);
     const float m = (std::fabs(now.gx - before.gx) + std::fabs(now.gy - before.gy)) / 10.0f +
                     (std::fabs(now.lid - before.lid) + std::fabs(now.mouth - before.mouth) +
@@ -953,9 +953,9 @@ void on_show_frame(lv_timer_t * /*t*/)
     const float dt = s_last_us > 0 ? static_cast<float>(now_us - s_last_us) * 1e-6f : (1.0f / 30.0f);
     s_last_us = now_us;
 
-    if (s_show_anim.state == MOCHI_FACE_SPEAKING) {
+    if (s_show_anim.state == BENTO_FACE_SPEAKING) {
         s_show_anim.speech_lvl = calc_sine_speech(now_us, s_speak_start_us);
-    } else if (s_show_anim.state == MOCHI_FACE_LISTENING) {
+    } else if (s_show_anim.state == BENTO_FACE_LISTENING) {
         s_show_anim.speech_lvl = 0.55f;
     } else {
         s_show_anim.speech_lvl = 0.0f;
@@ -966,47 +966,47 @@ void on_show_frame(lv_timer_t * /*t*/)
 
 void on_close(lv_event_t * /*e*/)
 {
-    mochi_showcase_close();
+    bento_showcase_close();
 }
 
 void on_state_btn(lv_event_t *e)
 {
     const int idx = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
-    mochi_showcase_set(0, static_cast<mochi_face_state_t>(idx));
+    bento_showcase_set(0, static_cast<bento_face_state_t>(idx));
 }
 
 }  // namespace
 
 extern "C" {
 
-void mochi_init(void)
+void bento_init(void)
 {
     s_face_anim = DomeAnim{};
     s_show_anim = DomeAnim{};
 }
 
-int mochi_character_count(void)
+int bento_character_count(void)
 {
     return 1;
 }
 
-const char *mochi_character_name(int idx)
+const char *bento_character_name(int idx)
 {
     (void)idx;
-    return "Mochi";
+    return "Bento";
 }
 
-int mochi_get_character(void)
+int bento_get_character(void)
 {
     return 0;
 }
 
-void mochi_set_character(int idx)
+void bento_set_character(int idx)
 {
     (void)idx;
 }
 
-lv_obj_t *mochi_face_create(lv_obj_t *parent, int size_px)
+lv_obj_t *bento_face_create(lv_obj_t *parent, int size_px)
 {
     (void)size_px;
     if (!parent) return nullptr;
@@ -1022,7 +1022,7 @@ lv_obj_t *mochi_face_create(lv_obj_t *parent, int size_px)
         heap_caps_calloc(static_cast<size_t>(kCompactW) * kCompactH, sizeof(uint16_t), MALLOC_CAP_SPIRAM));
 
     if (!s_face_fb || !s_face_bg_full || !s_face_bg_compact) {
-        ESP_LOGE(TAG, "Falha ao alocar framebuffers Mochi dome na PSRAM");
+        ESP_LOGE(TAG, "Falha ao alocar framebuffers Bento dome na PSRAM");
         if (s_face_fb) { heap_caps_free(s_face_fb); s_face_fb = nullptr; }
         if (s_face_bg_full) { heap_caps_free(s_face_bg_full); s_face_bg_full = nullptr; }
         if (s_face_bg_compact) { heap_caps_free(s_face_bg_compact); s_face_bg_compact = nullptr; }
@@ -1057,7 +1057,7 @@ lv_obj_t *mochi_face_create(lv_obj_t *parent, int size_px)
 
     s_face_last_us = esp_timer_get_time();
     s_face_speak_start_us = s_face_last_us;
-    s_face_anim.state = MOCHI_FACE_CALM;
+    s_face_anim.state = BENTO_FACE_CALM;
     s_face_anim.rng ^= static_cast<uint32_t>(s_face_last_us);
     s_face_rs = RenderState{};  // buffer recém-alocado: primeiro render é completo
     s_face_period_ms = 33;
@@ -1067,7 +1067,7 @@ lv_obj_t *mochi_face_create(lv_obj_t *parent, int size_px)
     return s_face_img;
 }
 
-void mochi_face_set_compact(bool compact)
+void bento_face_set_compact(bool compact)
 {
     if (!s_face_img || !s_face_fb || compact == s_face_compact) return;
     s_face_compact = compact;
@@ -1083,18 +1083,18 @@ void mochi_face_set_compact(bool compact)
     render_face_now();
 }
 
-void mochi_face_next_idle_pose(void)
+void bento_face_next_idle_pose(void)
 {
     pick_next_idle_mood(s_face_anim, true);
 }
 
-void mochi_face_set_state(mochi_face_state_t st, int audio_level_0_100)
+void bento_face_set_state(bento_face_state_t st, int audio_level_0_100)
 {
-    if (st < MOCHI_FACE_SLEEPING || st > MOCHI_FACE_CALM) return;
+    if (st < BENTO_FACE_SLEEPING || st > BENTO_FACE_CALM) return;
     if (st != s_face_anim.state) {
         s_face_anim.state = st;
         s_face_rs.key_valid = false;  // mudança de estado sempre re-renderiza
-        if (st == MOCHI_FACE_SPEAKING) {
+        if (st == BENTO_FACE_SPEAKING) {
             s_face_speak_start_us = esp_timer_get_time();
         }
     }
@@ -1102,7 +1102,7 @@ void mochi_face_set_state(mochi_face_state_t st, int audio_level_0_100)
     update_face_speech(esp_timer_get_time());
 }
 
-void mochi_showcase_open(const lv_font_t *font_title, const lv_font_t *font_small)
+void bento_showcase_open(const lv_font_t *font_title, const lv_font_t *font_small)
 {
     if (s_panel) return;
 
@@ -1114,7 +1114,7 @@ void mochi_showcase_open(const lv_font_t *font_title, const lv_font_t *font_smal
     s_bg_show = static_cast<uint16_t *>(
         heap_caps_calloc(static_cast<size_t>(kShowW) * kShowH, sizeof(uint16_t), MALLOC_CAP_SPIRAM));
     if (!s_fb || !s_bg_show) {
-        ESP_LOGE(TAG, "Falha ao alocar framebuffer mochi showcase na PSRAM");
+        ESP_LOGE(TAG, "Falha ao alocar framebuffer bento showcase na PSRAM");
         if (s_fb) { heap_caps_free(s_fb); s_fb = nullptr; }
         if (s_bg_show) { heap_caps_free(s_bg_show); s_bg_show = nullptr; }
         return;
@@ -1140,7 +1140,7 @@ void mochi_showcase_open(const lv_font_t *font_title, const lv_font_t *font_smal
     s_lbl_title = lv_label_create(s_panel);
     lv_obj_set_style_text_font(s_lbl_title, f_title, 0);
     lv_obj_set_style_text_color(s_lbl_title, lv_color_hex(COL_IVORY), 0);
-    lv_label_set_text(s_lbl_title, "Mochi");
+    lv_label_set_text(s_lbl_title, "Bento");
     lv_obj_set_pos(s_lbl_title, 22, 16);
 
     s_lbl_state = lv_label_create(s_panel);
@@ -1187,7 +1187,7 @@ void mochi_showcase_open(const lv_font_t *font_title, const lv_font_t *font_smal
     lv_obj_set_pos(s_img, 0, 480 - kShowH);
 
     s_show_anim = DomeAnim{};
-    s_show_anim.state = MOCHI_FACE_CALM;
+    s_show_anim.state = BENTO_FACE_CALM;
     s_show_rs = RenderState{};  // buffer recém-alocado: primeiro render é completo
     s_last_us = esp_timer_get_time();
     s_speak_start_us = s_last_us;
@@ -1197,7 +1197,7 @@ void mochi_showcase_open(const lv_font_t *font_title, const lv_font_t *font_smal
     s_timer = lv_timer_create(on_show_frame, 33, nullptr);
 }
 
-void mochi_showcase_close(void)
+void bento_showcase_close(void)
 {
     if (s_timer) {
         lv_timer_delete(s_timer);
@@ -1220,19 +1220,19 @@ void mochi_showcase_close(void)
     s_last_us = 0;
 }
 
-bool mochi_showcase_is_open(void)
+bool bento_showcase_is_open(void)
 {
     return s_panel != nullptr;
 }
 
-void mochi_showcase_set(int char_idx, mochi_face_state_t st)
+void bento_showcase_set(int char_idx, bento_face_state_t st)
 {
     (void)char_idx;
-    if (st >= MOCHI_FACE_SLEEPING && st <= MOCHI_FACE_CALM) {
+    if (st >= BENTO_FACE_SLEEPING && st <= BENTO_FACE_CALM) {
         if (st != s_show_anim.state) {
             s_show_anim.state = st;
             s_show_rs.key_valid = false;
-            if (st == MOCHI_FACE_SPEAKING) s_speak_start_us = esp_timer_get_time();
+            if (st == BENTO_FACE_SPEAKING) s_speak_start_us = esp_timer_get_time();
         }
     }
     if (s_panel) {

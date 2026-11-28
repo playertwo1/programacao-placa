@@ -4,7 +4,7 @@
 #include "alarms.h"
 #include "fonts.h"
 #include "hub.h"
-#include "mochi_ui.h"
+#include "bento_ui.h"
 #include "nav.h"
 #include "portal.h"
 #include "notif_ui.h"
@@ -67,7 +67,7 @@ void ui_close_all_overlays(void)
     if (tasks_ui_is_open()) tasks_ui_close();
     if (alarms_ui_is_open()) alarms_ui_close();
     if (agenda_ui_is_open()) agenda_ui_close();
-    if (mochi_showcase_is_open()) mochi_showcase_close();
+    if (bento_showcase_is_open()) bento_showcase_close();
     if (sdcard_ui_is_open()) sdcard_ui_close();
     hub_jobs_fechar();
     if (hub_usage_ui_is_open()) hub_usage_ui_close();

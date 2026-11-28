@@ -17,7 +17,7 @@ Antes de gerar, leia:
 - Toque capacitivo; alvos de toque com no mínimo ~80 px (a tela é pequena e fica na mesa).
 - Vista de perto, numa mesa: texto principal grande. Hora em torno de 72–88 px; corpo 24–28 px; metadados 18–20 px.
 - Uma tela por vez, sem rolagem longa, exceto a lista de tarefas e o texto da resposta.
-- O personagem animado (**Mochi**, D30) é o rosto do assistente nas telas principais (descanso, ouvindo, pensando, falando e escolha de personagem).
+- O personagem animado (**Bento**, D30) é o rosto do assistente nas telas principais (descanso, ouvindo, pensando, falando e escolha de personagem).
 
 ## Direção visual (do Segunda Mente)
 
@@ -35,14 +35,14 @@ Uma imagem por tela, com o nome do arquivo indicado. Entre parênteses, a fase d
 
 | Arquivo | Tela | O que mostra |
 |---|---|---|
-| `01-descanso.png` | Descanso (V1, D11, D18, D30) | Mochi dormindo à esquerda, hora grande e data à direita, bateria (%), Wi-Fi e SD no topo; rodapé "Toque para falar" e "Tarefas (3)" |
-| `02-ouvindo.png` | Ouvindo (V1/V2, D7, D30) | Mochi ouvindo com brilho âmbar + barras de voz, rótulo "Ouvindo", ação "Toque para terminar" |
-| `03-pensando.png` | Pensando (V1/V2, D30) | Mochi pensando no topo, rótulo "Pensando", o que o usuário disse em texto pequeno |
-| `04-falando.png` | Falando com texto da resposta (V1/V2, D11, D30) | Mochi falando no topo, nome do personagem, texto da resposta em 1 a 3 frases, ação "Voltar ao descanso" |
+| `01-descanso.png` | Descanso (V1, D11, D18, D30) | Bento dormindo à esquerda, hora grande e data à direita, bateria (%), Wi-Fi e SD no topo; rodapé "Toque para falar" e "Tarefas (3)" |
+| `02-ouvindo.png` | Ouvindo (V1/V2, D7, D30) | Bento ouvindo com brilho âmbar + barras de voz, rótulo "Ouvindo", ação "Toque para terminar" |
+| `03-pensando.png` | Pensando (V1/V2, D30) | Bento pensando no topo, rótulo "Pensando", o que o usuário disse em texto pequeno |
+| `04-falando.png` | Falando com texto da resposta (V1/V2, D11, D30) | Bento falando no topo, nome do personagem, texto da resposta em 1 a 3 frases, ação "Voltar ao descanso" |
 | `05-tarefa-anotada.png` | Confirmação de tarefa (V3, D2) | "Anotado: comprar leite", confirmação clara, atalho para a lista |
 | `06-tarefas.png` | Lista de tarefas (V3, D11) | Lista em linhas abertas com divisores finos; marcar como feita por toque; estado vazio na variação `06b-tarefas-vazia.png` |
 | `07-lembrete.png` | Lembrete na hora (V6) | Hora e texto do lembrete, ações "Concluir" e "Adiar 10 min" |
-| `08-personagem.png` | Personagem (V4/V7, D9, D30) | Nome, expressão e jeito do personagem atual com prévia dos 4 (Mochi, Sprout, Peach, Nimbus); variação `08b-trocar-personagem.png` para escolher entre eles |
+| `08-personagem.png` | Personagem (V4/V7, D9, D30) | Nome, expressão e jeito do personagem atual com prévia dos 4 (Bento, Sprout, Peach, Nimbus); variação `08b-trocar-personagem.png` para escolher entre eles |
 | `09-musica.png` | Música tocando (V7) | Título, artista, pausa/avançar, volume; sem capa grande |
 | `10-casa.png` | Controle de casa (V7) | Resultado de um comando ("Luz da sala acesa") e alguns aparelhos com estado em texto |
 | `11-pesquisa.png` | Resposta de pesquisa na web (V7) | Resposta curta com a fonte citada em metadado |

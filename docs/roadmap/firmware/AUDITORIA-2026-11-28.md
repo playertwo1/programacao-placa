@@ -11,7 +11,7 @@
 | Menor RAM interna livre, passando por todas as telas | **7.796 B** | **71.832 B** | `bisect_ram.py`: `!ping` (`min_int`) depois de cada tela |
 | RAM interna consumida ao abrir Tarefas (28 itens) / Uso | ~67 KB / ~42 KB | 0 / 0 | idem |
 | RAM interna livre em repouso | 124.095 B | 118.835 B | `!ping` |
-| PSRAM livre em repouso | 4.084.476 B | 4.018.904 B | `!ping` (sem a galeria do Mochi aberta) |
+| PSRAM livre em repouso | 4.084.476 B | 4.018.904 B | `!ping` (sem a galeria do Bento aberta) |
 | Falhas HTTP/TLS com o PC fora da LAN | ~50 conexões em 17 min (a cada ~15 s) | 5 em 10 min | log `E` por tag |
 | Autoteste do hub | falhava `usage` e `off` | 8/8 | `!h hub test` |
 | Autoteste MQTT | OK | OK | `!h mqtt selftest` |

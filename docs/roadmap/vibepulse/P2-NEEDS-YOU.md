@@ -2,7 +2,7 @@
 
 **Estado:** Implementada com dados fixos. CPP2 real: NOT_RUN (L11.2). **Checkpoint:** CPP2. **Índice:** [VIBEPULSE](../VIBEPULSE.md).
 
-**Resultado:** quando o Claude Code ou o Codex para esperando você, a placa inteira vira o alerta (cor do provedor, nome do projeto, anel de contagem regressiva com o Mochi). Tocar mostra a pergunta; **Aprovar** envia a opção que o próprio agente recomendou, **Negar** recusa, **Deixar no PC** devolve ao terminal. Termina com um "Feito" curto.
+**Resultado:** quando o Claude Code ou o Codex para esperando você, a placa inteira vira o alerta (cor do provedor, nome do projeto, anel de contagem regressiva com o Bento). Tocar mostra a pergunta; **Aprovar** envia a opção que o próprio agente recomendou, **Negar** recusa, **Deixar no PC** devolve ao terminal. Termina com um "Feito" curto.
 
 **Pré-requisito:** CPP0. Lumen com a L11.2 (pedidos segurados e `POST /api/interaction/<id>`).
 

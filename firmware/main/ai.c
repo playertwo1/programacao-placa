@@ -19,7 +19,7 @@
 #include "freertos/task.h"
 #include "hub.h"
 #include "memory.h"
-#include "mochi_ui.h"
+#include "bento_ui.h"
 #include "nvs.h"
 #include "sdkconfig.h"
 #include "sdcard_store.h"
@@ -365,7 +365,7 @@ static char *build_instructions(bool with_tools)
     alarms_format_for_prompt(ctx->alarmes, 512);
     weather_format_for_prompt(ctx->clima, 256);
     memory_format_for_prompt(ctx->memoria, MEMORY_CTX_MAX);
-    const char *persona = persona_card_for(mochi_get_character());
+    const char *persona = persona_card_for(bento_get_character());
     snprintf(instr, 3200,
              "%s Fale sempre em português do Brasil, em 1 a 3 frases curtas (no máximo 6 só quando "
              "o assunto realmente pedir), sem markdown, listas, asteriscos ou emojis.%s%s"
@@ -955,7 +955,7 @@ static void summarize_conversation(const char *heard, const char *answer)
         if (strcasecmp(sum_buf, "NADA") != 0 && strncmp(sum_buf, "NADA.", 5) != 0) {
             char tagged[MEMORY_ITEM_MAX];
             snprintf(tagged, sizeof(tagged), "[%s] %s",
-                     mochi_character_name(mochi_get_character()), sum_buf);
+                     bento_character_name(bento_get_character()), sum_buf);
             memory_add(tagged);
             ESP_LOGI(TAG, "resumo da conversa salvo (total=%d)", memory_count());
         } else {
@@ -964,7 +964,7 @@ static void summarize_conversation(const char *heard, const char *answer)
     } else {
         char fallback[MEMORY_ITEM_MAX];
         snprintf(fallback, sizeof(fallback), "[%s] %.45s -> %.45s",
-                 mochi_character_name(mochi_get_character()), heard, answer);
+                 bento_character_name(bento_get_character()), heard, answer);
         memory_add(fallback);
         ESP_LOGW(TAG, "resumo remoto falhou (HTTP %d); salvo resumo compacto local", st);
     }
@@ -1016,7 +1016,7 @@ static void ai_task(void *arg)
                     set_answer(b_ans);
                     set_state(AI_DONE);
                     memory_add_turn(b_heard, b_ans);
-                    sdcard_store_append_turn(mochi_character_name(mochi_get_character()), b_heard, b_ans);
+                    sdcard_store_append_turn(bento_character_name(bento_get_character()), b_heard, b_ans);
                     ESP_LOGI(TAG, "ponte Lumen respondeu em %d ms", (int)((esp_timer_get_time() - t0) / 1000));
                     free(b_heard);
                     free(b_ans);
@@ -1096,7 +1096,7 @@ static void ai_task(void *arg)
         if (ans_copy) {
             ai_texts(heard, sizeof(heard), ans_copy, ANSWER_MAX);
             memory_add_turn(heard, ans_copy);
-            sdcard_store_append_turn(mochi_character_name(mochi_get_character()), heard, ans_copy);
+            sdcard_store_append_turn(bento_character_name(bento_get_character()), heard, ans_copy);
             if (!s_req_pending) {
                 s_mem_busy = true;
                 summarize_conversation(heard, ans_copy);
