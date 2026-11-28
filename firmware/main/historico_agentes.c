@@ -20,7 +20,6 @@
 #include "ui_common.h"
 
 #define CAPACIDADE 64
-#define MAX_ENVELOPE 8192
 #define JANELA_S 86400
 #define DATA_MINIMA 1700000000
 #define CACHE "agentes-h24"
@@ -122,7 +121,7 @@ static bool na_janela(uint32_t fim, time_t agora)
 static bool abrir_envelope(const char *key, const char *envelope, snapshot_t *out)
 {
     size_t len = strlen(envelope);
-    if (!len || len > MAX_ENVELOPE) return false;
+    if (!len || len > HIST_AG_ENVELOPE_MAX) return false;
     char *plain = heap_caps_malloc(len + 1, MALLOC_CAP_SPIRAM);
     if (!plain) return false;
     char origem[16];
@@ -150,7 +149,7 @@ void hist_ag_init(const char *key)
     s_lock = xSemaphoreCreateMutex();
     if (!s_lock) return;
     hist_ag_trocar_chave(key);
-    char *envelope = persist_load(CACHE, MAX_ENVELOPE, NULL);
+    char *envelope = persist_load(CACHE, HIST_AG_ENVELOPE_MAX, NULL);
     if (envelope) {
         snapshot_t *snap = heap_caps_calloc(1, sizeof(*snap), MALLOC_CAP_SPIRAM);
         if (snap && abrir_envelope(key, envelope, snap)) {

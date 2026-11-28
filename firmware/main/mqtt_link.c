@@ -249,7 +249,9 @@ static void on_data(esp_mqtt_event_handle_t ev)
         memcpy(s_rx_topic, ev->topic, tl);
         s_rx_topic[tl] = '\0';
         const char *sub = strrchr(s_rx_topic, '/');
-        int limite = sub && !strcmp(sub, "/max-tracker") ? RX_HIST_MAX : RX_MAX;
+        int limite = RX_MAX;
+        if (sub && !strcmp(sub, "/max-tracker")) limite = RX_HIST_MAX;
+        else if (sub && !strcmp(sub, "/historico-24h")) limite = HIST_AG_ENVELOPE_MAX;
         if (ev->total_data_len > limite) return;
         s_rx_buf = heap_caps_malloc((size_t)ev->total_data_len + 1, MALLOC_CAP_SPIRAM);
     }

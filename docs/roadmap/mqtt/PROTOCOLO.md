@@ -81,7 +81,7 @@ O Lumen publica em `sm/<sala>/pc/agentes/historico-24h`, QoS 1, retido e cifrado
 {"v":1,"generated_at":1800000000,"partial":false,"records":[{"id":"000000000000000000000001","provider":"claude","state":"done","ended_at":1799999900}]}
 ~~~
 
-- Os tempos são segundos Unix UTC. Aceitar até 64 registros, cada um com ID opaco de 24 caracteres hexadecimais, provedor `claude` ou `codex` e estado `done`, `interrupted` ou `error`. O receptor recusa envelope maior que 8 KiB e snapshots inválidos, repetidos com conteúdo conflitante ou anteriores ao cache.
+- Os tempos são segundos Unix UTC. Aceitar até 64 registros, cada um com ID opaco de 24 caracteres hexadecimais, provedor `claude` ou `codex` e estado `done`, `interrupted` ou `error`. O receptor recusa envelope de histórico maior que 10 KiB e snapshots inválidos, repetidos com conteúdo conflitante ou anteriores ao cache.
 - O Lumen usa somente eventos explícitos nos logs locais e sinaliza `partial` em erro de leitura ou quando os limites truncam a janela. Publica quando mudam os dados e renova a retida no máximo a cada seis horas quando não há mudanças. Antigravity permanece em Agora enquanto não houver evento terminal verificado.
 - Na placa, o envelope autenticado fica em cache local atomicamente e só abre com a chave atual da sala. Receber novamente a mesma lista não regrava a flash. A visualização usa hora local com janela móvel de 24 h, independente da hora de download.
 
