@@ -39,9 +39,6 @@ AES-256-GCM com AAD = texto do campo `from` (UTF-8). `from` ∈ `placa`, `lumen`
 | `sm/<sala>/notif` | celular | não | 1 | `{"app","title","body","silent"}` |
 | `sm/<sala>/pc/midia` | placa | não | 1 | `{"action":"play_pause"\|"next"\|"prev"\|"vol_up"\|"vol_down"}` |
 | `sm/<sala>/pc/midia/estado` | lumen | sim | 1 | `{"playing":bool,"title","artist"}` |
-| `sm/<sala>/pc/uso` | lumen | sim | 1 | fase futura: cotas Claude/Codex (hoje HTTP + relay `/v1/usage`) |
-| `sm/<sala>/pc/agentes` | lumen | sim | 1 | fase futura: pedidos de aprovação pendentes |
-| `sm/<sala>/pc/agentes/decisao` | placa | não | 1 | fase futura: `{"id","decision":"allow"\|"deny"}` |
 
 ### Formato da tarefa (`SyncEnvelope` v1)
 
@@ -71,7 +68,7 @@ Lógica adaptada do [VibePulse](https://github.com/niclasvestlund-YT/vibepulse) 
 | Tópico | Quem publica | Retido | Conteúdo |
 |---|---|---|---|
 | `sm/<sala>/pc/agentes/status` | lumen | sim | snapshot v2 (abaixo), a cada mudança e no máximo 1 por segundo |
-| `sm/<sala>/pc/agentes/pedido` | lumen | sim | pedido pendente mais antigo (abaixo); **payload vazio** quando não há nenhum |
+| `sm/<sala>/pc/agentes/pedido` | lumen | sim | pedido pendente mais antigo (abaixo); **payload MQTT vazio** quando não há nenhum. A placa também aceita um envelope autenticado com JSON `{}` ou `null` |
 | `sm/<sala>/pc/agentes/decisao` | placa ou celular | não | `{"request_id","view_sha256","verdict":"approve"\|"deny"\|"terminal","ts"}` |
 | `sm/<sala>/pc/uso` | lumen | sim | mesmos campos de `/api/tokens` + previsão e semanal do modelo mais pesado |
 | `sm/<sala>/pc/max-tracker` | lumen | sim | JSON v1 do Max Tracker, quando muda (no máximo 1 a cada 5 min) |
@@ -93,4 +90,4 @@ Lógica adaptada do [VibePulse](https://github.com/niclasvestlund-YT/vibepulse) 
 ## O que fica fora do MQTT
 
 - **Voz pelo PC** (`/v1/voice`, WAV de dezenas de KB): continua HTTP na rede local até haver motivo para mudar.
-- **Agenda e uso pelo relay** (`/v1/agenda`, `/v1/usage`): continuam no Worker até as fases futuras acima.
+- **Relay:** a agenda continua em `/v1/agenda`. A placa suspende `/v1/usage` enquanto o MQTT for a fonte ativa.

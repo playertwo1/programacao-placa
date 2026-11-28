@@ -2,6 +2,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <time.h>
 #include "lvgl.h"
 
 #ifdef __cplusplus
@@ -53,7 +54,22 @@ typedef struct {
     bool has_data;
     bool online;
     bool via_relay;
+    bool via_mqtt;
 } hub_usage_t;
+
+typedef enum {
+    HUB_MQTT_STATUS, HUB_MQTT_PEDIDO, HUB_MQTT_USO, HUB_MQTT_HISTORICO,
+    HUB_MQTT_TOTAL,
+} hub_mqtt_topico_t;
+
+typedef struct hub_mqtt_dados hub_mqtt_dados_t;
+typedef bool (*hub_mqtt_injetar_t)(hub_mqtt_dados_t *, hub_mqtt_topico_t, const char *,
+                                  int64_t, time_t, unsigned);
+
+bool hub_mqtt_receber(hub_mqtt_dados_t *teste, hub_mqtt_topico_t topico,
+                     const char *json, int64_t agora_us, time_t agora);
+void hub_mqtt_invalidar(void);
+unsigned hub_mqtt_testar(hub_mqtt_injetar_t injetar);
 
 void hub_init(void);
 void hub_tick_lvgl(void);

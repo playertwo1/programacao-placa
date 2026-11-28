@@ -406,7 +406,7 @@ def main(argv: list[str] | None = None) -> int:
                 line = read_protocol_line(ser, deadline)
                 print(line)
                 falhou |= line.startswith("FAIL")
-                if "apagar remoto sem tombstone" in line or "sem memoria" in line:
+                if "mqtt selftest fim" in line:
                     return int(falhou)
 
         if args.command == "ping":

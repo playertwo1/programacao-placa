@@ -19,6 +19,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "mqtt_client.h"
+#include "hub.h"
 #include "net.h"
 #include "notif_ui.h"
 #include "nvs.h"
@@ -27,6 +28,7 @@
 
 #define NVS_NS     "mqtt"
 #define RX_MAX     8192
+#define RX_HIST_MAX (24 * 1024)  // JSON de até 16 KiB, base64 e envelope
 #define SETTLE_US  3000000LL  // espera os retidos chegarem antes de publicar o estado local
 
 static const char *TAG = "mqtt";
@@ -39,6 +41,14 @@ static char s_key[72];
 static char s_err[48];
 
 static SemaphoreHandle_t s_mtx;
+static EXT_RAM_BSS_ATTR SemaphoreHandle_t s_publicacao;
+
+static const char *const s_topicos_pc[HUB_MQTT_TOTAL] = {
+    [HUB_MQTT_STATUS] = "pc/agentes/status",
+    [HUB_MQTT_PEDIDO] = "pc/agentes/pedido",
+    [HUB_MQTT_USO] = "pc/uso",
+    [HUB_MQTT_HISTORICO] = "pc/max-tracker",
+};
 static esp_mqtt_client_handle_t s_client;
 static volatile bool s_connected;
 static volatile bool s_restart;
@@ -50,7 +60,7 @@ static volatile uint32_t s_rx, s_tx;
 static bool s_started;
 
 // Remontagem de mensagens fragmentadas pelo esp-mqtt.
-static char s_rx_topic[128];
+static EXT_RAM_BSS_ATTR char s_rx_topic[128];
 static char *s_rx_buf;
 
 static void nvs_put(const char *k, const char *v)
@@ -144,6 +154,47 @@ static void on_notif_msg(const char *key, const char *payload, size_t len)
     free(plain);
 }
 
+static bool tratar_pc(const char *sub, const char *chave, const char *payload, size_t len,
+                      hub_mqtt_dados_t *teste, int64_t agora_us, time_t agora)
+{
+    for (hub_mqtt_topico_t i = 0; i < HUB_MQTT_TOTAL; i++) {
+        if (strcmp(sub, s_topicos_pc[i])) continue;
+        if (!len) return i == HUB_MQTT_PEDIDO && hub_mqtt_receber(teste, i, "", agora_us, agora);
+        char *json = heap_caps_malloc(len + 1, MALLOC_CAP_SPIRAM);
+        if (!json) return false;
+        char origem[16];
+        bool ok = sm_open(chave, payload, json, len + 1, origem, sizeof(origem)) &&
+                  !strcmp(origem, "lumen") &&
+                  hub_mqtt_receber(teste, i, json, agora_us, agora);
+        free(json);
+        return ok;
+    }
+    return false;
+}
+
+static bool injetar_pc(hub_mqtt_dados_t *dados, hub_mqtt_topico_t topico, const char *json,
+                       int64_t agora_us, time_t agora, unsigned alteracao)
+{
+    const char *chave = "chave-fixa-do-autoteste";
+    const char *sub = s_topicos_pc[topico];
+    if (!json[0]) return tratar_pc(sub, chave, "", 0, dados, agora_us, agora);
+    size_t cap = strlen(json) * 2 + 200;
+    char *env = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM);
+    if (!env) return false;
+    // Sela como outro remetente e troca o campo para o esperado pelo tratador.
+    bool ok = sm_seal(alteracao == 1 ? "outra-chave" : chave,
+                      alteracao == 2 ? "placa" : "lumen", json, env, cap);
+    if (ok && alteracao == 2) memcpy(strstr(env, "\"placa\"") + 1, "lumen", 5);
+    ok = ok && tratar_pc(sub, chave, env, strlen(env), dados, agora_us, agora);
+    free(env);
+    return ok;
+}
+
+unsigned mqtt_link_testar_pc(void)
+{
+    return hub_mqtt_testar(injetar_pc);
+}
+
 static void handle_msg(const char *topic, const char *payload, size_t len)
 {
     char key[72], prefix[32];
@@ -163,6 +214,8 @@ static void handle_msg(const char *topic, const char *payload, size_t len)
         }
     } else if (strcmp(sub, "notif") == 0 && len > 0) {
         on_notif_msg(key, payload, len);
+    } else if (tratar_pc(sub, key, payload, len, NULL, esp_timer_get_time(), time(NULL))) {
+        s_rx++;
     }
 }
 
@@ -174,7 +227,9 @@ static void on_data(esp_mqtt_event_handle_t ev)
         size_t tl = (size_t)ev->topic_len < sizeof(s_rx_topic) - 1 ? (size_t)ev->topic_len : sizeof(s_rx_topic) - 1;
         memcpy(s_rx_topic, ev->topic, tl);
         s_rx_topic[tl] = '\0';
-        if (ev->total_data_len > RX_MAX) return;
+        const char *sub = strrchr(s_rx_topic, '/');
+        int limite = sub && !strcmp(sub, "/max-tracker") ? RX_HIST_MAX : RX_MAX;
+        if (ev->total_data_len > limite) return;
         s_rx_buf = heap_caps_malloc((size_t)ev->total_data_len + 1, MALLOC_CAP_SPIRAM);
     }
     if (!s_rx_buf) return;
@@ -203,6 +258,10 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         s_sub_id = esp_mqtt_client_subscribe(ev->client, t, 1);
         snprintf(t, sizeof(t), "sm/%s/notif", room);
         esp_mqtt_client_subscribe(ev->client, t, 1);
+        for (int i = 0; i < HUB_MQTT_TOTAL; i++) {
+            snprintf(t, sizeof(t), "sm/%s/%s", room, s_topicos_pc[i]);
+            esp_mqtt_client_subscribe(ev->client, t, 1);
+        }
         tasks_clear_seen();
         s_suback_ok = false;
         s_pruned = false;
@@ -217,6 +276,7 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         break;
     case MQTT_EVENT_DISCONNECTED:
         s_connected = false;
+        hub_mqtt_invalidar();
         break;
     case MQTT_EVENT_DATA:
         on_data(ev);
@@ -238,12 +298,17 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 
 static void stop_client(void)
 {
-    if (s_client) {
-        esp_mqtt_client_stop(s_client);
-        esp_mqtt_client_destroy(s_client);
-        s_client = NULL;
+    xSemaphoreTake(s_publicacao, portMAX_DELAY);
+    esp_mqtt_client_handle_t cliente = s_client;
+    s_client = NULL;
+    s_connected = false;
+    xSemaphoreGive(s_publicacao);
+    if (cliente) {
+        esp_mqtt_client_stop(cliente);
+        esp_mqtt_client_destroy(cliente);
     }
     s_connected = false;
+    hub_mqtt_invalidar();
 }
 
 static void start_client(void)
@@ -271,18 +336,19 @@ static void start_client(void)
         .buffer.out_size = 4096,
         .task.stack_size = 6144,
     };
+    xSemaphoreTake(s_publicacao, portMAX_DELAY);
     s_client = esp_mqtt_client_init(&cfg);  // copia as strings
+    xSemaphoreGive(s_publicacao);
     if (!s_client) return;
     esp_mqtt_client_register_event(s_client, ESP_EVENT_ANY_ID, on_event, NULL);
     if (esp_mqtt_client_start(s_client) != ESP_OK) {
-        esp_mqtt_client_destroy(s_client);
-        s_client = NULL;
+        stop_client();
     }
 }
 
 bool mqtt_link_publish_sealed(const char *subtopic, const char *plain_json, bool retain)
 {
-    if (!s_client || !s_connected || !subtopic || !plain_json) return false;
+    if (!s_publicacao || !s_connected || !subtopic || !plain_json) return false;
     char key[72], topic[96];
     xSemaphoreTake(s_mtx, portMAX_DELAY);
     strlcpy(key, s_key, sizeof(key));
@@ -291,8 +357,13 @@ bool mqtt_link_publish_sealed(const char *subtopic, const char *plain_json, bool
     size_t cap = strlen(plain_json) * 2 + 200;
     char *env = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM);
     if (!env) return false;
-    bool ok = sm_seal(key, "placa", plain_json, env, cap) &&
-              esp_mqtt_client_publish(s_client, topic, env, 0, 1, retain ? 1 : 0) >= 0;
+    bool ok = sm_seal(key, "placa", plain_json, env, cap);
+    if (ok) {
+        xSemaphoreTake(s_publicacao, portMAX_DELAY);
+        ok = s_client && s_connected &&
+             esp_mqtt_client_publish(s_client, topic, env, 0, 1, retain ? 1 : 0) >= 0;
+        xSemaphoreGive(s_publicacao);
+    }
     free(env);
     if (ok) s_tx++;
     return ok;
@@ -348,6 +419,7 @@ void mqtt_link_start(void)
 {
     if (s_started) return;
     s_mtx = xSemaphoreCreateMutex();
+    s_publicacao = xSemaphoreCreateMutex();
     load_config();
     s_started = true;
     if (xTaskCreateWithCaps(link_task, "mqtt_link", 6144, NULL, 3, NULL,
@@ -436,6 +508,7 @@ void mqtt_link_revoke(void)
     gen_key_locked();
     nvs_put("key", s_key);
     xSemaphoreGive(s_mtx);
+    hub_mqtt_invalidar();
     tasks_unsynced_count(true);  // o laco de envio republica tudo com a chave nova
     ESP_LOGI(TAG, "chave da sala renovada");
 }

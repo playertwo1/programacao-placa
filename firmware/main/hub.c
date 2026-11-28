@@ -169,6 +169,45 @@ static volatile hub_bridge_mode_t s_bridge_mode = HUB_BRIDGE_ALONE;
 static SemaphoreHandle_t s_lock = NULL;
 static persist_debounce_t s_save_db;
 
+#define LAN_VALIDADE_US 5000000LL
+#define MQTT_VALIDADE_US 20000000LL
+
+typedef struct hub_mqtt_dados {
+    int64_t ultima_us;
+    unsigned recebidos;
+    status_agentes_t status;
+    pedido_t pedido;
+    hub_usage_t uso;
+    historico_t historico;
+} hub_mqtt_dados_t;
+
+static EXT_RAM_BSS_ATTR hub_mqtt_dados_t s_mqtt;
+static EXT_RAM_BSS_ATTR int64_t s_lan_us;
+
+typedef enum { FONTE_NENHUMA, FONTE_LAN, FONTE_MQTT } fonte_t;
+
+static fonte_t fonte_em(int64_t lan_us, int64_t mqtt_us, int64_t agora_us)
+{
+    if (lan_us && agora_us - lan_us < LAN_VALIDADE_US) return FONTE_LAN;
+    if (agora_us >= LAN_VALIDADE_US && mqtt_us &&
+        agora_us - mqtt_us < MQTT_VALIDADE_US) return FONTE_MQTT;
+    return FONTE_NENHUMA;
+}
+
+static fonte_t fonte_locked(void)
+{
+    return fonte_em(s_lan_us, mqtt_link_connected() ? s_mqtt.ultima_us : 0,
+                    esp_timer_get_time());
+}
+
+static bool mqtt_assumiu(void)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool ativo = fonte_locked() == FONTE_MQTT;
+    xSemaphoreGive(s_lock);
+    return ativo;
+}
+
 // Telas LVGL
 static lv_obj_t *s_usage_panel = NULL;
 static lv_obj_t *s_agent_panel = NULL;
@@ -428,16 +467,15 @@ static bool hex_valido(const char *valor, size_t tamanho)
            strspn(valor, "0123456789abcdef") == tamanho;
 }
 
-static pedido_t ler_pedido(const char *json)
+static pedido_t ler_pedido(const char *json, bool lan, time_t agora)
 {
     pedido_t pedido = {0};
-    cJSON *raiz = cJSON_Parse(json);
-    const cJSON *p = cJSON_GetObjectItemCaseSensitive(raiz, "pending");
+    cJSON *raiz = cJSON_ParseWithOpts(json, NULL, true);
+    const cJSON *p = lan ? cJSON_GetObjectItemCaseSensitive(raiz, "pending") : raiz;
     const char *id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(p, "request_id"));
     const char *hash = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(p, "view_sha256"));
     const char *prov = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(p, "provider"));
     double vence = cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(p, "expires_at"));
-    time_t agora = time(NULL);
     if (hex_valido(id, 32) && hex_valido(hash, 64) && prov &&
         (!strcmp(prov, "claude") || !strcmp(prov, "codex")) &&
         agora > 1700000000 && vence >= agora + 3 && vence <= agora + 86400) {
@@ -472,12 +510,13 @@ static bool consultar_status_agentes(void)
     int http = http_request_psram(url, HTTP_METHOD_GET, NULL, NULL, NULL, 0, 900, &resp, HTTP_SMALL_MAX);
     status_agentes_t status;
     bool ok = http == 200 && resp && parse_status_agentes(resp, &status);
-    pedido_t pedido = ok ? ler_pedido(resp) : (pedido_t){0};
+    pedido_t pedido = ok ? ler_pedido(resp, true, time(NULL)) : (pedido_t){0};
     free(resp);
     if (ok) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
         s_status_agentes = status;
         s_pedido = pedido;
+        s_lan_us = status.recebido_us;
         xSemaphoreGive(s_lock);
     }
     return ok;
@@ -527,11 +566,151 @@ static bool ler_historico(const char *json, historico_t *saida)
     return ok;
 }
 
+// O autoteste usa um estado isolado e os mesmos parsers do recebimento real.
+bool hub_mqtt_receber(hub_mqtt_dados_t *teste, hub_mqtt_topico_t topico,
+                     const char *json, int64_t agora_us, time_t agora)
+{
+    if (!teste && !s_lock) return false;
+    hub_mqtt_dados_t *dados = teste ? teste : &s_mqtt;
+    if (!teste) xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool ok = false;
+    if (agora_us - dados->ultima_us >= MQTT_VALIDADE_US) dados->recebidos = 0;
+    switch (topico) {
+    case HUB_MQTT_STATUS: {
+        status_agentes_t status;
+        ok = parse_status_agentes(json, &status);
+        if (ok) {
+            status.recebido_us = agora_us;
+            dados->status = status;
+        }
+        break;
+    }
+    case HUB_MQTT_PEDIDO: {
+        pedido_t pedido = ler_pedido(json, false, agora);
+        ok = pedido.id[0] || !json[0] || !strcmp(json, "{}") || !strcmp(json, "null");
+        if (ok) dados->pedido = pedido;
+        break;
+    }
+    case HUB_MQTT_USO: {
+        hub_usage_t uso = {0};
+        ok = ler_uso(json, false, &uso);
+        if (ok) {
+            uso.via_mqtt = true;
+            dados->uso = uso;
+        }
+        break;
+    }
+    case HUB_MQTT_HISTORICO: {
+        historico_t historico;
+        ok = ler_historico(json, &historico);
+        if (ok) dados->historico = historico;
+        break;
+    }
+    case HUB_MQTT_TOTAL:
+        break;
+    }
+    if (ok) {
+        dados->recebidos |= 1U << topico;
+        // Uma publicação vazia remove o pedido, mas não autentica o Lumen.
+        if (json[0]) dados->ultima_us = agora_us;
+    }
+    if (!teste) xSemaphoreGive(s_lock);
+    return ok;
+}
+
+void hub_mqtt_invalidar(void)
+{
+    if (!s_lock) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_mqtt.ultima_us = 0;
+    s_mqtt.recebidos = 0;
+    xSemaphoreGive(s_lock);
+}
+
+static bool recebido_mqtt(const hub_mqtt_dados_t *dados, hub_mqtt_topico_t topico)
+{
+    return (dados->recebidos & (1U << topico)) != 0;
+}
+
+static pedido_t pedido_atual_locked(void)
+{
+    fonte_t fonte = fonte_locked();
+    if (fonte == FONTE_LAN) return s_pedido;
+    if (fonte == FONTE_MQTT && recebido_mqtt(&s_mqtt, HUB_MQTT_PEDIDO)) return s_mqtt.pedido;
+    return (pedido_t){0};
+}
+
+unsigned hub_mqtt_testar(hub_mqtt_injetar_t injetar)
+{
+    const int64_t inicio = 1000000;
+    const time_t agora = 1800000000;
+    hub_mqtt_dados_t *dados = heap_caps_calloc(1, sizeof(*dados), MALLOC_CAP_SPIRAM);
+    if (!dados) return 0;
+    unsigned testes = 0;
+    const char *status = "{\"v\":2,\"seq\":123,\"agents\":{}}";
+    if (injetar(dados, HUB_MQTT_STATUS, status, inicio, agora, 0) &&
+        dados->status.seq == 123) testes |= 1;
+    if (injetar(dados, HUB_MQTT_PEDIDO,
+                "{\"request_id\":\"0123456789abcdef0123456789abcdef\",\"provider\":\"claude\","
+                "\"view_sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\","
+                "\"expires_at\":1800000060,\"can_approve\":true}", inicio, agora, 0) &&
+        dados->pedido.aprovar) testes |= 2;
+    if (injetar(dados, HUB_MQTT_PEDIDO, "{}", inicio, agora, 0) && !dados->pedido.id[0] &&
+        injetar(dados, HUB_MQTT_PEDIDO, "", inicio + 1, agora, 0) &&
+        dados->ultima_us == inicio) testes |= 4;
+    if (injetar(dados, HUB_MQTT_USO, "{\"claudeSessionPct\":42}", inicio, agora, 0) &&
+        dados->uso.claude_5h_pct == 42) testes |= 8;
+    char *hist = heap_caps_malloc(4096, MALLOC_CAP_SPIRAM);
+    if (hist) {
+        char *p = hist + sprintf(hist, "{\"v\":1,\"weeks\":20,\"claude\":{\"days\":[");
+        for (int i = 0; i < HIST_TOTAL; i++) p += sprintf(p, "%s[42,1]", i ? "," : "");
+        p += sprintf(p, "]},\"codex\":{\"days\":[");
+        for (int i = 0; i < HIST_TOTAL; i++) p += sprintf(p, "%s[42,1]", i ? "," : "");
+        strcpy(p, "]}}");
+        if (injetar(dados, HUB_MQTT_HISTORICO, hist, inicio, agora, 0) &&
+            dados->historico.provedores[1].dias[139].pico == 42) testes |= 16;
+        free(hist);
+    }
+    if (!injetar(dados, HUB_MQTT_STATUS, status, inicio + 1, agora, 1) &&
+        dados->ultima_us == inicio) testes |= 32;
+    if (!injetar(dados, HUB_MQTT_STATUS, status, inicio + 1, agora, 2) &&
+        dados->ultima_us == inicio) testes |= 64;
+    if (fonte_em(0, inicio, LAN_VALIDADE_US - 1) == FONTE_NENHUMA &&
+        fonte_em(inicio, inicio, inicio + LAN_VALIDADE_US - 1) == FONTE_LAN &&
+        fonte_em(inicio, inicio, inicio + LAN_VALIDADE_US) == FONTE_MQTT &&
+        fonte_em(0, inicio, inicio + MQTT_VALIDADE_US - 1) == FONTE_MQTT &&
+        fonte_em(0, inicio, inicio + MQTT_VALIDADE_US) == FONTE_NENHUMA &&
+        fonte_em(inicio + MQTT_VALIDADE_US, inicio, inicio + MQTT_VALIDADE_US) == FONTE_LAN)
+        testes |= 128;
+    free(dados);
+    return testes;
+}
+
 static void publicar_historico(const historico_t *dados)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
     if (memcmp(dados, &s_historico, sizeof(*dados)) != 0) {
         s_historico = *dados;
+        s_rev_historico++;
+    }
+    xSemaphoreGive(s_lock);
+}
+
+static void atualizar_fontes(void)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    fonte_t fonte = fonte_locked();
+    if (fonte == FONTE_MQTT) {
+        if (recebido_mqtt(&s_mqtt, HUB_MQTT_STATUS)) s_status_agentes = s_mqtt.status;
+        if (recebido_mqtt(&s_mqtt, HUB_MQTT_USO)) s_usage = s_mqtt.uso;
+        if (recebido_mqtt(&s_mqtt, HUB_MQTT_HISTORICO) &&
+            memcmp(&s_mqtt.historico, &s_historico, sizeof(s_historico))) {
+            s_historico = s_mqtt.historico;
+            s_rev_historico++;
+        }
+    }
+    if (fonte == FONTE_NENHUMA && s_historico.disponivel && !s_historico.antigo) {
+        s_historico.antigo = true;
         s_rev_historico++;
     }
     xSemaphoreGive(s_lock);
@@ -589,7 +768,7 @@ static void poll_usage(void)
         if (st == 200 && resp) ok = parse_usage_json(resp, false);
         free(resp);
     }
-    if (!ok && r_url[0] && r_key[0]) {
+    if (!ok && !mqtt_assumiu() && r_url[0] && r_key[0]) {
         char url[160];
         snprintf(url, sizeof(url), "%s/v1/usage", r_url);
         char *resp = NULL;
@@ -610,15 +789,21 @@ static void enviar_decisao(void)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     decisao_t decisao = s_decisao;
     pedido_t pedido = s_envio;
+    pedido_t atual = pedido_atual_locked();
+    bool valido = decisao == PANICO ? fonte_locked() == FONTE_LAN :
+                  atual.id[0] && !strcmp(atual.id, pedido.id) &&
+                  !strcmp(atual.hash, pedido.hash) &&
+                  (decisao != APROVAR || atual.aprovar);
     strlcpy(base, s_usage_url[0] ? s_usage_url : s_bridge_url, sizeof(base));
     xSemaphoreGive(s_lock);
     if (!decisao) return;
+    bool publicado = false;
 
     char url[192], rota[64], chave[128], mensagem[192], hmac[65], corpo[256];
     mqtt_link_key(chave, sizeof(chave));
     time_t agora = time(NULL);
     int status = 0;
-    if (base[0] && chave[0] && agora > 1700000000 &&
+    if (valido && base[0] && chave[0] && agora > 1700000000 &&
         (decisao == PANICO || agora < pedido.vence)) {
         const char *veredito = decisao == APROVAR ? "approve" :
                               decisao == TERMINAL ? "terminal" : "deny";
@@ -642,8 +827,28 @@ static void enviar_decisao(void)
         status = http_request_psram(url, HTTP_METHOD_POST, NULL, "application/json",
                                     corpo, strlen(corpo), 2500, NULL, 512);
     }
+    if (valido && status <= 0 && decisao != PANICO) {
+        agora = time(NULL);
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        const pedido_t *remoto = &s_mqtt.pedido;
+        bool alternar = mqtt_link_connected() && s_mqtt.ultima_us &&
+                       esp_timer_get_time() - s_mqtt.ultima_us < MQTT_VALIDADE_US &&
+                       recebido_mqtt(&s_mqtt, HUB_MQTT_PEDIDO) &&
+                       agora < pedido.vence && agora < remoto->vence &&
+                       !strcmp(remoto->id, pedido.id) && !strcmp(remoto->hash, pedido.hash) &&
+                       (decisao != APROVAR || remoto->aprovar);
+        xSemaphoreGive(s_lock);
+        if (alternar) {
+            const char *veredito = decisao == APROVAR ? "approve" :
+                                  decisao == TERMINAL ? "terminal" : "deny";
+            snprintf(corpo, sizeof(corpo),
+                     "{\"request_id\":\"%s\",\"view_sha256\":\"%s\",\"verdict\":\"%s\",\"ts\":%lld}",
+                     pedido.id, pedido.hash, veredito, (long long)agora);
+            publicado = mqtt_link_publish_sealed("pc/agentes/decisao", corpo, false);
+        }
+    }
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_resultado = status >= 200 && status < 300 ? 1 : -1;
+    s_resultado = publicado ? 2 : (status >= 200 && status < 300 ? 1 : -1);
     s_decisao = s_panico_na_fila ? PANICO : SEM_DECISAO;
     if (s_panico_na_fila) s_resultado = 0;
     s_panico_na_fila = false;
@@ -733,7 +938,8 @@ static void hub_task(void *arg)
         if (ast == AI_TRANSCRIBING || ast == AI_THINKING || ast == AI_SPEAKING) continue;
 
         int64_t now = esp_timer_get_time();
-        if (now >= proximo_status_us) {
+        bool mqtt = mqtt_assumiu();
+        if (!mqtt && now >= proximo_status_us) {
             bool ok = consultar_status_agentes();
             espera_status_s = ok ? 1 : (espera_status_s >= 15 ? 30 : espera_status_s * 2);
             proximo_status_us = (ok ? now : esp_timer_get_time()) + espera_status_s * 1000000LL;
@@ -741,12 +947,18 @@ static void hub_task(void *arg)
         if (now - last_bridge >= 15000000LL) {
             last_bridge = now;
             poll_bridge();
+            if (mqtt && s_bridge_mode == HUB_BRIDGE_LAN &&
+                consultar_status_agentes()) {
+                mqtt = false;
+                last_usage = -999999999LL;
+                proximo_historico_us = 0;
+            }
         }
-        if (now - last_usage >= 30000000LL) {
+        if (!mqtt && !mqtt_assumiu() && now - last_usage >= 30000000LL) {
             last_usage = now;
             poll_usage();
         }
-        if (now >= proximo_historico_us) {
+        if (!mqtt && !mqtt_assumiu() && now >= proximo_historico_us) {
             bool ok = consultar_historico();
             proximo_historico_us = esp_timer_get_time() + (ok ? 300 : espera_historico_s) * 1000000LL;
             espera_historico_s = ok ? 300 : LV_MIN(1800, espera_historico_s * 2);
@@ -943,6 +1155,9 @@ bool hub_usage_snapshot(hub_usage_t *out)
     if (!out || !s_lock) return false;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     *out = s_usage;
+    fonte_t fonte = fonte_locked();
+    if (out->via_mqtt) out->online = fonte == FONTE_MQTT && recebido_mqtt(&s_mqtt, HUB_MQTT_USO);
+    else if (!out->via_relay && fonte != FONTE_LAN) out->online = false;
     xSemaphoreGive(s_lock);
     if (!out->has_data) {
         out->claude_5h_pct = out->claude_5h_min = out->claude_wk_pct = out->claude_wk_min = -1;
@@ -1004,7 +1219,7 @@ static unsigned jobs_ativos(status_job_t *jobs)
 {
     if (!s_lock || !xSemaphoreTake(s_lock, pdMS_TO_TICKS(5))) return 0;
     const status_agentes_t *status = s_preview_status ? &s_status_preview : &s_status_agentes;
-    int64_t idade = s_preview_status ? 0 : (esp_timer_get_time() - status->recebido_us) / 1000;
+    int64_t idade = s_preview_status || fonte_locked() == FONTE_NENHUMA ? 0 : (esp_timer_get_time() - status->recebido_us) / 1000;
     unsigned total = 0;
     for (unsigned i = 0; i < status->total; i++) {
         if (idade + status->jobs[i].idade_ms <= STATUS_VALIDADE_MS) {
@@ -1085,15 +1300,20 @@ lv_obj_t *hub_faixa_agentes(lv_obj_t *pai, int x, int y, int largura)
 
 bool hub_atualizar_faixa(lv_obj_t *faixa)
 {
-    if (!faixa) return false;
+    if (!faixa || !s_lock) return false;
     status_job_t jobs[STATUS_JOBS_MAX];
     unsigned total = jobs_ativos(jobs);
-    if (!total) {
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool antigo = !s_preview_status && s_status_agentes.recebido_us && fonte_locked() == FONTE_NENHUMA;
+    xSemaphoreGive(s_lock);
+    if (!total && !antigo) {
         lv_obj_add_flag(faixa, LV_OBJ_FLAG_HIDDEN);
         return false;
     }
     char texto[80];
-    if (total == 1 && jobs[0].estado == 1) {
+    if (antigo) {
+        snprintf(texto, sizeof(texto), "%u · desatualizado", total);
+    } else if (total == 1 && jobs[0].estado == 1) {
         snprintf(texto, sizeof(texto), "Agora%s%s%s%s",
                  jobs[0].modelo[0] ? " · " : "", jobs[0].modelo,
                  jobs[0].esforco[0] ? " · " : "", jobs[0].esforco);
@@ -1314,7 +1534,8 @@ static void renderizar_uso(hub_usage_t u)
     lv_obj_set_pos(t, 24, 8);
 
     const char *st_txt = !u.has_data ? "Sem dados do PC"
-                         : !u.online ? "Offline · Cache"
+                         : !u.online ? "Dados desatualizados"
+                         : u.via_mqtt ? "Via MQTT"
                          : u.via_relay ? "Via relay"
                                        : "PC na rede";
     lv_obj_t *sub = make_lbl(s_usage_panel, &font_inter_20, u.online ? 0xE99A3D : 0xAAA6A0, st_txt);
@@ -1493,7 +1714,7 @@ static void renderizar_historico(void)
     }
     const provedor_historico_t *prov = &hist.provedores[s_historico_codex];
     lv_obj_set_pos(make_lbl(s_painel_historico, &font_inter_20, 0xAAA6A0,
-                   hist.antigo ? "20 semanas · Último registro" : "20 semanas · Seg a dom"), 20, 103);
+                   hist.antigo ? "20 semanas · desatualizado" : "20 semanas · Seg a dom"), 20, 103);
     desenhar_grade(prov);
     s_imagem_historico = (lv_image_dsc_t){
         .header = {.magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_RGB565,
@@ -1590,9 +1811,10 @@ static void decidir_pedido(lv_event_t *e)
             s_prazo_ui = esp_timer_get_time() + 2500000;
         } else {
             xSemaphoreTake(s_lock, portMAX_DELAY);
-            if (!s_decisao && !strcmp(s_pedido.id, s_exibido.id) &&
-                !strcmp(s_pedido.hash, s_exibido.hash) &&
-                (decisao == TERMINAL || s_pedido.aprovar)) {
+            pedido_t atual = pedido_atual_locked();
+            if (!s_decisao && atual.id[0] && !strcmp(atual.id, s_exibido.id) &&
+                !strcmp(atual.hash, s_exibido.hash) &&
+                (decisao == TERMINAL || atual.aprovar)) {
                 s_envio = s_exibido;
                 s_resultado = 0;
                 s_decisao = decisao;
@@ -1694,7 +1916,7 @@ static void desenhar_pedido(void)
         botao_pedido("Deixar no PC", 24, 390, 432, TERMINAL);
     } else {
         const char *texto = s_etapa == ENVIANDO ? "Enviando…" :
-                            s_resultado < 0 && !s_previa_pedido ? "Confira no PC" : "Feito";
+                            (s_resultado < 0 || s_resultado == 2) && !s_previa_pedido ? "Confira no PC" : "Feito";
         lv_obj_center(make_lbl(s_agent_panel, &font_inter_36, cor, texto));
     }
 }
@@ -1713,7 +1935,7 @@ static void abrir_pedido(pedido_t pedido, bool previa)
 void hub_agent_ui_open(void)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    pedido_t pedido = s_pedido;
+    pedido_t pedido = pedido_atual_locked();
     xSemaphoreGive(s_lock);
     if (pedido.id[0] && pedido.vence > time(NULL)) {
         strlcpy(s_ultimo_id, pedido.id, sizeof(s_ultimo_id));
@@ -1749,7 +1971,8 @@ void hub_agent_ui_close(void)
 bool hub_pedido_pendente(void)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    bool pendente = s_pedido.id[0] && s_pedido.vence > time(NULL);
+    pedido_t pedido = pedido_atual_locked();
+    bool pendente = pedido.id[0] && pedido.vence > time(NULL);
     xSemaphoreGive(s_lock);
     return pendente;
 }
@@ -1775,7 +1998,7 @@ static void atualizar_pedido(void)
     int64_t agora_us = esp_timer_get_time();
     time_t agora = time(NULL);
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    pedido_t pedido = s_pedido;
+    pedido_t pedido = pedido_atual_locked();
     int resultado = s_resultado;
     xSemaphoreGive(s_lock);
     if (!s_agent_panel && pedido.id[0] && pedido.vence > agora &&
@@ -1924,11 +2147,13 @@ static bool uso_igual(const hub_usage_t *a, const hub_usage_t *b)
            ritmo_igual(&a->codex_ritmo, &b->codex_ritmo) &&
            a->claude_stale == b->claude_stale && a->codex_stale == b->codex_stale &&
            a->ag_stale == b->ag_stale && a->has_data == b->has_data &&
-           a->online == b->online && a->via_relay == b->via_relay;
+           a->online == b->online && a->via_mqtt == b->via_mqtt && a->via_relay == b->via_relay;
 }
 
 void hub_tick_lvgl(void)
 {
+    if (!s_lock) return;
+    atualizar_fontes();
     if (s_usage_panel && !s_preview_ritmo && !lv_obj_is_scrolling(s_cartoes_uso) &&
         lv_obj_get_child(lv_layer_top(), -1) == s_usage_panel) {
         hub_usage_t uso = {0};

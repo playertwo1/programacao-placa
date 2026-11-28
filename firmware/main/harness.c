@@ -574,6 +574,14 @@ static void handle_line(const char *line)
         }
         free(env);
         free(out);
+        static const char *const casos[] = {
+            "status", "pedido", "pedido vazio", "uso", "max-tracker",
+            "outra chave rejeitada", "from adulterado rejeitado", "troca de fonte 5 s / 20 s",
+        };
+        unsigned pc = mqtt_link_testar_pc();
+        for (unsigned i = 0; i < sizeof(casos) / sizeof(casos[0]); i++)
+            usj_printf("%s P5 %s\n", pc & (1U << i) ? "OK" : "FAIL", casos[i]);
+        usj_printf("%s mqtt selftest fim\n", pc == 255 ? "OK" : "FAIL");
     } else if (strcmp(line, "hub status") == 0) {
         char u[128] = "", b[128] = "", r[128] = "";
         hub_get_urls(u, sizeof(u), b, sizeof(b), r, sizeof(r));

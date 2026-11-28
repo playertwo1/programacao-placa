@@ -42,3 +42,5 @@ unsigned mqtt_link_testar_hmac_pedido(void);
 #ifdef __cplusplus
 }
 #endif
+
+unsigned mqtt_link_testar_pc(void);
