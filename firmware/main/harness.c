@@ -239,7 +239,13 @@ static void cmd_snap(void)
         return;
     }
 
-    bsp_display_lock(-1);
+    // Com timeout: se a tela travou, o harness responde em vez de travar junto.
+    if (esp_lv_adapter_lock(3000) != ESP_OK) {
+        heap_caps_free(rle);
+        heap_caps_free(raw);
+        usj_printf("ERR lvgl_busy\n");
+        return;
+    }
     s_snap_buf = raw;
     lv_obj_invalidate(lv_screen_active());
     if (lv_layer_top()) lv_obj_invalidate(lv_layer_top());
@@ -288,6 +294,19 @@ static void handle_line(const char *line)
                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     } else if (strcmp(line, "snap") == 0) {
         cmd_snap();
+    } else if (strcmp(line, "lock") == 0) {
+        int64_t t0 = esp_timer_get_time();
+        if (esp_lv_adapter_lock(3000) == ESP_OK) {
+            esp_lv_adapter_unlock();
+            usj_printf("OK lock free wait_ms=%lld\n", (long long)((esp_timer_get_time() - t0) / 1000));
+        } else {
+            usj_printf("ERR lock_busy\n");
+        }
+    } else if (strcmp(line, "lock hold") == 0) {
+        // Teste do vigia da tela: segura a trava e nunca solta.
+        esp_lv_adapter_lock(-1);
+        usj_printf("OK lock hold\n");
+        for (;;) vTaskDelay(portMAX_DELAY);
     } else if (strncmp(line, "sd bin ", 7) == 0) {
         unsigned long lba = 0;
         unsigned cnt = 0;

@@ -71,6 +71,7 @@ Mapa gerado a partir de [`firmware/partitions.csv`](firmware/partitions.csv) par
 | `phy_init` | Dados / PHY | `0xF000` | 4 KiB | Inicialização do rádio |
 | `factory` | Aplicativo / Factory | `0x10000` | 8 MiB | Firmware próprio |
 | `storage` | Dados / FAT | `0x810000` | 7 MiB | Arquivos em `/data` com nivelamento de desgaste |
+| `coredump` | Dados / coredump | `0xF10000` | 512 KiB | Pilha de todas as tarefas no último travamento |
 
 ### Atualizar o aplicativo e preservar `/data`
 
@@ -93,6 +94,24 @@ Para gerar o [build de uso](docs/roadmap/firmware/R3-BUILD-DE-USO.md) em paralel
 ```powershell
 idf.py -B build/uso '-DSDKCONFIG=build/uso/sdkconfig.local' '-DSDKCONFIG_DEFAULTS=sdkconfig;sdkconfig.release' build size
 ```
+
+### Tela travada e coredump
+
+Se a trava do LVGL ficar presa por 30 s, o vigia `vigia_tela` (em `main/main.c`) aborta o firmware de propósito. O ESP-IDF grava a pilha de todas as tarefas na partição `coredump` e a placa reinicia sozinha. Para ver quem travou, leia o coredump antes de gravar outro firmware, porque ele só decodifica com o `build/amoled_base.elf` da mesma versão:
+
+```powershell
+idf.py -p COM7 coredump-info
+```
+
+Na lista de tarefas, procure a que segura a trava: a prioridade aparece herdada (por exemplo `6/2`, onde 6 é a prioridade da tarefa `lvgl` que está esperando). Depois de ler, apague o coredump para que o próximo não se confunda com este:
+
+```powershell
+python -m esptool --chip esp32s3 -p COM7 erase-region 0xf10000 0x80000
+```
+
+No build de teste, `!lock` mostra se a trava está livre sem ficar preso, e `!snap` responde `ERR lvgl_busy` em vez de travar o harness. `!lock hold` segura a trava de propósito para testar o vigia e o coredump.
+
+A partição `coredump` ocupa o espaço livre no fim da flash e não move as outras. Uma placa com a tabela antiga precisa gravar a tabela uma vez (`idf.py -p COM7 partition-table-flash app-flash`). Isso preserva `/data`.
 
 ### Configurar o Wi-Fi
 

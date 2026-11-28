@@ -11,9 +11,11 @@
 #include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "lvgl.h"
 #include "nvs_flash.h"
 #include "audio.h"
@@ -1400,6 +1402,21 @@ static void use_internal_draw_buffers(lv_display_t *disp)
              (unsigned)bytes, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 }
 
+// Ninguém segura a trava do LVGL por 30 s em uso normal. Se acontecer, a tela
+// congelou: o abort grava o coredump com a pilha de todas as tarefas e reinicia.
+static void vigia_tela_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(10000));
+        if (esp_lv_adapter_lock(30000) != ESP_OK) {
+            ESP_LOGE(TAG, "trava do LVGL presa ha 30 s; gravando coredump");
+            esp_system_abort("tela travada: trava do LVGL presa");
+        }
+        esp_lv_adapter_unlock();
+    }
+}
+
 void app_main(void)
 {
     esp_err_t err = nvs_flash_init();
@@ -1485,4 +1502,5 @@ void app_main(void)
 #ifdef CONFIG_APP_DEV_TOOLS
     harness_start(disp);
 #endif
+    xTaskCreate(vigia_tela_task, "vigia_tela", 3072, NULL, 1, NULL);
 }

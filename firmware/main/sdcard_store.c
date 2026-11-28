@@ -532,12 +532,14 @@ static void format_task_fn(void *arg)
     (void)arg;
     sdcard_format_fat32();
     s_fmt_running = false;
-    if (bsp_display_lock(2000)) {
+    // bsp_display_lock() devolve o esp_err_t do adapter convertido em bool
+    // (sucesso vira false); com ele o unlock era pulado e a tela congelava.
+    if (esp_lv_adapter_lock(2000) == ESP_OK) {
         if (s_panel) {
             sdcard_ui_close();
             sdcard_ui_open();
         }
-        bsp_display_unlock();
+        esp_lv_adapter_unlock();
     }
     vTaskDelete(NULL);
 }
