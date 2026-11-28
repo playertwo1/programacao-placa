@@ -1,5 +1,6 @@
 #include "ui_common.h"
 #include "settings_ui.h"
+#include "descanso_eco.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -149,6 +150,12 @@ static void on_bri_delta(lv_event_t *e)
 
 static void av_voltar(void) { close_av_panel(); }
 
+static void on_eco(lv_event_t *e)
+{
+    (void)e;
+    descanso_eco_ajustes_abrir();
+}
+
 static lv_obj_t *av_bloco(lv_obj_t *p, int y_titulo, const char *titulo, lv_event_cb_t cb)
 {
     lv_obj_set_pos(ui_label(p, &font_inter_24, COL_IVORY, titulo), 24, y_titulo);
@@ -170,8 +177,11 @@ static void open_av_panel(void)
 {
     close_av_panel();
     s_av_panel = nova_tela("Som e Brilho", "Ajustes da placa", NULL);
-    s_vol_lbl = av_bloco(s_av_panel, 133, "Volume", on_vol_delta);
-    s_bri_lbl = av_bloco(s_av_panel, 282, "Brilho", on_bri_delta);
+    s_vol_lbl = av_bloco(s_av_panel, 120, "Volume", on_vol_delta);
+    s_bri_lbl = av_bloco(s_av_panel, 238, "Brilho", on_bri_delta);
+    lv_obj_t *eco = ui_button(s_av_panel, 432, 80, 14, COL_SURFACE, COL_DIVIDER, 1,
+                              &font_inter_24, COL_IVORY, "Descanso econômico", on_eco, NULL);
+    lv_obj_set_pos(eco, 24, 364);
     refresh_av_labels();
     nav_push_back(av_voltar);
 }
@@ -333,7 +343,7 @@ void settings_ui_open(void)
     add_grid_btn(s_panel, 1, 0, "Conexões", &font_inter_24, on_con);
     add_grid_btn(s_panel, 0, 1, "Pareamento", &font_inter_24, on_pair);
     add_grid_btn(s_panel, 1, 1, "Personagem", &font_inter_24, on_char);
-    add_grid_btn(s_panel, 0, 2, "Som e Brilho", &font_inter_24, on_av);
+    add_grid_btn(s_panel, 0, 2, "Som, brilho e tela", &font_inter_20, on_av);
     add_grid_btn(s_panel, 1, 2, "Tarefas e Alarmes", &font_inter_20, on_tasks);
     add_grid_btn(s_panel, 0, 3, "Armazenamento", &font_inter_20, on_sd);
     add_grid_btn(s_panel, 1, 3, "Sobre", &font_inter_24, on_sobre);
@@ -342,6 +352,7 @@ void settings_ui_open(void)
 
 void settings_ui_close(void)
 {
+    descanso_eco_ajustes_fechar();
     close_av_panel();
     close_con_panel();
     close_sobre_panel();

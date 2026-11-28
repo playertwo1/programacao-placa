@@ -37,6 +37,7 @@
 #include "sdcard_store.h"
 #include "persist.h"
 #include "settings_ui.h"
+#include "descanso_eco.h"
 #include "tasks_ui.h"
 #include "ui_state.h"
 #include "weather.h"
@@ -230,6 +231,7 @@ static void poll_hold_inputs(void)
             s_btn_down = raw_down;
             if (s_btn_down) {
                 ESP_LOGI(TAG, "GPIO18 pressionado");
+                if (descanso_eco_acordar()) return;
                 if (hub_pedido_pendente()) inicio_panico = esp_timer_get_time();
                 else if (!wifi_ui_is_open()) {
                     ui_close_all_overlays();
@@ -716,31 +718,6 @@ static view_mode_t resolve_view_mode(audio_state_t ast, ai_state_t st)
     return VIEW_IDLE;
 }
 
-// AMOLED ligado o dia todo: apos 5 min sem toque no Descanso sem pendencias, cai a 30% do brilho
-// do usuario (nao persiste). Qualquer toque ou evento que peca atencao restaura na hora.
-#define DIM_APOS_MS 300000
-static bool s_dimmed = false;
-
-static void idle_dim_tick(bool view_idle)
-{
-    // conversa pelo botao lateral, alerta, P2 ou notificacao contam como uso da tela
-    if (!view_idle || s_alert_kind != ALERT_NONE || hub_alert_active() || notif_ui_is_open()) {
-        lv_display_trigger_activity(NULL);
-    }
-    bool quer = view_idle && nav_current() == NAV_DESCANSO && !nav_in_detail() &&
-                s_alert_kind == ALERT_NONE && !hub_alert_active() && !hub_pedido_pendente() &&
-                !notif_ui_is_open() && !settings_ui_is_open() && !wifi_ui_is_open() &&
-                lv_display_get_inactive_time(NULL) >= DIM_APOS_MS;
-    if (quer == s_dimmed) return;
-    s_dimmed = quer;
-    int b = settings_get_brightness();
-    if (quer) {
-        b = b * 30 / 100;
-        if (b < 1) b = 1;
-    }
-    bsp_display_brightness_set(b);
-}
-
 static void refresh_ui(lv_timer_t *t)
 {
     (void)t;
@@ -794,7 +771,14 @@ static void refresh_ui(lv_timer_t *t)
     view_mode_t mode = resolve_view_mode(ast, st);
     bool mode_changed = (mode != s_last_view);
     s_last_view = mode;
-    if (t != NULL) idle_dim_tick(mode == VIEW_IDLE);
+    if (t != NULL) {
+        bool eco_elegivel = mode == VIEW_IDLE && MODO_PREVIA(UI_PREVIEW_NONE) && !nav_in_detail() &&
+                            s_alert_kind == ALERT_NONE && !hub_alert_active() && !hub_pedido_pendente() &&
+                            !notif_ui_is_open() && !settings_ui_is_open() && !wifi_ui_is_open() &&
+                            !bento_showcase_is_open();
+        descanso_eco_tick(eco_elegivel, s_btn_down || any_touch_pressed(), s_has_pmu);
+    }
+    bool economico = descanso_eco_ativo();
 
     bool is_idle = (mode == VIEW_IDLE);
     bool is_err = (mode == VIEW_ERR_WIFI || mode == VIEW_ERR_AI || mode == VIEW_ERR_LIMIT);
@@ -806,18 +790,19 @@ static void refresh_ui(lv_timer_t *t)
         s_chat_expanded = false;
     }
 
-    set_visible(s_idle_view, is_idle);
+    set_visible(s_idle_view, is_idle && !economico);
     set_visible(s_active_view, is_act);
     set_visible(s_task_view, is_task);
     set_visible(s_rem_view, is_rem);
     set_visible(s_err_view, is_err);
-    set_visible(s_face, !is_err && !is_task && !is_rem);
-    set_visible(s_hint_l, is_idle);
-    set_visible(s_hint_r, is_idle);
-    set_visible(s_dots, is_idle);
+    set_visible(s_face, !economico && !is_err && !is_task && !is_rem);
+    set_visible(s_hint_l, is_idle && !economico);
+    set_visible(s_hint_r, is_idle && !economico);
+    set_visible(s_dots, is_idle && !economico);
     set_visible(s_act_back_btn, is_act);
     set_visible(s_act_mic_btn, is_act && s_has_audio);
 
+    if (economico) return;
     if (is_idle) {
         bento_face_set_compact(false);
         lv_obj_set_pos(s_face, 0, 180);
@@ -1489,6 +1474,7 @@ void app_main(void)
     lv_display_t *disp = bsp_display_start_with_config(&disp_cfg);
     if (disp) use_internal_draw_buffers(disp);
     settings_ui_init();
+    descanso_eco_init();
 
     s_has_pmu = battery_init(bsp_i2c_get_handle()) == ESP_OK;
     battery_status_t b;

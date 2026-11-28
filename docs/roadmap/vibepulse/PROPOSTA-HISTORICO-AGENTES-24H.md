@@ -9,6 +9,8 @@ O [snapshot v2](../mqtt/PROTOCOLO.md#agentes-e-cotas-etapa-p-ideias-do-vibepulse
 
 **Não aumentar o tempo de vida de Agora de dois minutos para 24 horas.** Isso misturaria concluído com ativo, poluiria o indicador na tela de descanso e ainda perderia atividades que a placa não viu.
 
+O Descanso econômico desta PR usa somente a contagem dos jobs trabalhando no snapshot atual. A escolha do relógio, o tempo de inatividade e o despertar são locais à placa. O histórico de 24 h depende dos eventos terminais do Lumen descritos abaixo e tem aceite separado.
+
 ## Experiência na placa
 
 Na própria tela **Agentes**, manter **Agora** como visão inicial e acrescentar **Histórico · últimas 24 h**, com toque e retorno claros. Histórico é uma janela móvel a partir do fim da atividade, não “desde meia-noite”. Ordenar do fim mais recente ao mais antigo, manter o item disponível durante todo o período e não exigir que a placa estivesse online no momento da conclusão quando a fonte a registrou.
