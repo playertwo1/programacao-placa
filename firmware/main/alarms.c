@@ -1,3 +1,4 @@
+#include "ui_common.h"
 #include "alarms.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -415,51 +416,31 @@ bool alarms_complete_id(uint32_t id)
 static void build_list_view(void);
 static void build_create_view(void);
 
-static lv_obj_t *make_label(lv_obj_t *parent, const lv_font_t *font, uint32_t hex, const char *text)
-{
-    lv_obj_t *l = lv_label_create(parent);
-    lv_obj_set_style_text_font(l, font, 0);
-    lv_obj_set_style_text_color(l, lv_color_hex(hex), 0);
-    lv_label_set_text(l, text);
-    return l;
-}
-
 static lv_obj_t *make_pill_btn(lv_obj_t *parent, int w, int h, uint32_t bg_hex,
                                uint32_t border_hex, int border_w,
                                const char *text, const lv_font_t *font, uint32_t txt_hex,
                                lv_event_cb_t cb, void *user_data)
 {
-    lv_obj_t *b = lv_button_create(parent);
-    lv_obj_set_size(b, w, h);
-    lv_obj_set_style_bg_color(b, lv_color_hex(bg_hex), 0);
-    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(b, border_w, 0);
-    lv_obj_set_style_border_color(b, lv_color_hex(border_hex), 0);
-    lv_obj_set_style_border_opa(b, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(b, h / 2, 0);
-    lv_obj_set_style_shadow_width(b, 0, 0);
-    if (cb) lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, user_data);
-    lv_obj_t *lbl = make_label(b, font, txt_hex, text);
-    lv_obj_center(lbl);
-    return b;
+    return ui_button(parent, w, h, h / 2, bg_hex, border_hex, border_w,
+                     font, txt_hex, text, cb, user_data);
 }
 
 static void apply_toggle_style(lv_obj_t *btn, lv_obj_t *time_lbl, bool enabled)
 {
     lv_obj_t *lbl = lv_obj_get_child(btn, 0);
     if (enabled) {
-        lv_obj_set_style_bg_color(btn, lv_color_hex(0xE99A3D), 0);
+        lv_obj_set_style_bg_color(btn, lv_color_hex(COL_AMBER), 0);
         lv_obj_set_style_border_width(btn, 0, 0);
         lv_label_set_text(lbl, "On");
         lv_obj_set_style_text_color(lbl, lv_color_black(), 0);
-        if (time_lbl) lv_obj_set_style_text_color(time_lbl, lv_color_hex(0xF3EEE6), 0);
+        if (time_lbl) lv_obj_set_style_text_color(time_lbl, lv_color_hex(COL_IVORY), 0);
     } else {
-        lv_obj_set_style_bg_color(btn, lv_color_hex(0x1C1B19), 0);
+        lv_obj_set_style_bg_color(btn, lv_color_hex(COL_SURFACE), 0);
         lv_obj_set_style_border_width(btn, 1, 0);
-        lv_obj_set_style_border_color(btn, lv_color_hex(0x33312E), 0);
+        lv_obj_set_style_border_color(btn, lv_color_hex(COL_DIVIDER), 0);
         lv_label_set_text(lbl, "Off");
-        lv_obj_set_style_text_color(lbl, lv_color_hex(0xAAA6A0), 0);
-        if (time_lbl) lv_obj_set_style_text_color(time_lbl, lv_color_hex(0xAAA6A0), 0);
+        lv_obj_set_style_text_color(lbl, lv_color_hex(COL_MUTED), 0);
+        if (time_lbl) lv_obj_set_style_text_color(time_lbl, lv_color_hex(COL_MUTED), 0);
     }
 }
 
@@ -535,16 +516,14 @@ static void build_list_view(void)
     s_hour_lbl = s_min_lbl = s_repeat_lbl = NULL;
     for (int d = 0; d < 7; d++) s_day_btns[d] = NULL;
 
-    lv_obj_t *title = make_label(s_panel, &font_inter_36, 0xF3EEE6, "Alarmes");
+    lv_obj_t *title = ui_label(s_panel, &font_inter_36, COL_IVORY, "Alarmes");
     lv_obj_set_pos(title, 24, 24);
 
-    lv_obj_t *btn_new = make_pill_btn(s_panel, 116, 52, 0xE99A3D, 0xE99A3D, 0,
+    lv_obj_t *btn_new = make_pill_btn(s_panel, 116, 52, COL_AMBER, COL_AMBER, 0,
                                       "+ Novo", &font_inter_20, 0x000000, on_new_btn, NULL);
     lv_obj_align(btn_new, LV_ALIGN_TOP_RIGHT, -148, 20);
 
-    lv_obj_t *btn_back = make_pill_btn(s_panel, 116, 52, 0x1C1B19, 0x33312E, 1,
-                                       "Voltar", &font_inter_20, 0xE99A3D, on_back, NULL);
-    lv_obj_align(btn_back, LV_ALIGN_TOP_RIGHT, -20, 20);
+    ui_back_button(s_panel, 116, 52, -20, 20, on_back);
 
     s_list = lv_obj_create(s_panel);
     lv_obj_remove_style_all(s_list);
@@ -559,9 +538,9 @@ static void build_list_view(void)
     if (n == 0) {
         xSemaphoreGive(s_lock);
         lv_obj_set_flex_align(s_list, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        lv_obj_t *e1 = make_label(s_list, &font_inter_24, 0xF3EEE6, "Nenhum alarme");
+        lv_obj_t *e1 = ui_label(s_list, &font_inter_24, COL_IVORY, "Nenhum alarme");
         lv_obj_set_style_pad_bottom(e1, 8, 0);
-        make_label(s_list, &font_inter_20, 0xAAA6A0, "Toque em + Novo para criar");
+        ui_label(s_list, &font_inter_20, COL_MUTED, "Toque em + Novo para criar");
         return;
     }
 
@@ -592,7 +571,7 @@ static void build_list_view(void)
         lv_obj_set_style_pad_right(row, 4, 0);
         lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
         lv_obj_set_style_border_width(row, 1, LV_PART_MAIN);
-        lv_obj_set_style_border_color(row, lv_color_hex(0x33312E), LV_PART_MAIN);
+        lv_obj_set_style_border_color(row, lv_color_hex(COL_DIVIDER), LV_PART_MAIN);
         lv_obj_set_style_border_opa(row, LV_OPA_COVER, LV_PART_MAIN);
         lv_obj_set_style_border_side(row, LV_BORDER_SIDE_BOTTOM, LV_PART_MAIN);
         lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
@@ -608,18 +587,18 @@ static void build_list_view(void)
         lv_obj_set_style_pad_row(info, 2, 0);
         lv_obj_remove_flag(info, LV_OBJ_FLAG_SCROLLABLE);
 
-        lv_obj_t *time_lbl = make_label(info, &font_inter_36, en ? 0xF3EEE6 : 0xAAA6A0, time_str);
-        lv_obj_t *meta_lbl = make_label(info, &font_inter_20, 0xAAA6A0, meta_str);
+        lv_obj_t *time_lbl = ui_label(info, &font_inter_36, en ? COL_IVORY : COL_MUTED, time_str);
+        lv_obj_t *meta_lbl = ui_label(info, &font_inter_20, COL_MUTED, meta_str);
         lv_obj_set_width(meta_lbl, 282);
         lv_label_set_long_mode(meta_lbl, LV_LABEL_LONG_MODE_WRAP);
 
-        lv_obj_t *tgl = make_pill_btn(row, 68, 42, 0x1C1B19, 0x33312E, 1,
-                                      en ? "On" : "Off", &font_inter_20, 0xAAA6A0,
+        lv_obj_t *tgl = make_pill_btn(row, 68, 42, COL_SURFACE, COL_DIVIDER, 1,
+                                      en ? "On" : "Off", &font_inter_20, COL_MUTED,
                                       on_toggle_btn, (void *)(uintptr_t)id);
         apply_toggle_style(tgl, time_lbl, en);
 
-        make_pill_btn(row, 42, 42, 0x1C1B19, 0x33312E, 1,
-                      "X", &font_inter_20, 0xAAA6A0,
+        make_pill_btn(row, 42, 42, COL_SURFACE, COL_DIVIDER, 1,
+                      "X", &font_inter_20, COL_MUTED,
                       on_remove_btn, (void *)(uintptr_t)id);
 
         xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -649,13 +628,13 @@ static void refresh_create_ui(void)
         bool active = (s_new_days & (1u << d)) != 0;
         lv_obj_t *lbl = lv_obj_get_child(s_day_btns[d], 0);
         if (active) {
-            lv_obj_set_style_bg_color(s_day_btns[d], lv_color_hex(0xE99A3D), 0);
-            lv_obj_set_style_border_color(s_day_btns[d], lv_color_hex(0xE99A3D), 0);
+            lv_obj_set_style_bg_color(s_day_btns[d], lv_color_hex(COL_AMBER), 0);
+            lv_obj_set_style_border_color(s_day_btns[d], lv_color_hex(COL_AMBER), 0);
             lv_obj_set_style_text_color(lbl, lv_color_black(), 0);
         } else {
-            lv_obj_set_style_bg_color(s_day_btns[d], lv_color_hex(0x1C1B19), 0);
-            lv_obj_set_style_border_color(s_day_btns[d], lv_color_hex(0x33312E), 0);
-            lv_obj_set_style_text_color(lbl, lv_color_hex(0xF3EEE6), 0);
+            lv_obj_set_style_bg_color(s_day_btns[d], lv_color_hex(COL_SURFACE), 0);
+            lv_obj_set_style_border_color(s_day_btns[d], lv_color_hex(COL_DIVIDER), 0);
+            lv_obj_set_style_text_color(lbl, lv_color_hex(COL_IVORY), 0);
         }
     }
 }
@@ -702,37 +681,37 @@ static void build_create_view(void)
     lv_obj_clean(s_panel);
     s_list = NULL;
 
-    lv_obj_t *title = make_label(s_panel, &font_inter_36, 0xF3EEE6, "Novo alarme");
+    lv_obj_t *title = ui_label(s_panel, &font_inter_36, COL_IVORY, "Novo alarme");
     lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 22);
 
     // Steppers Hora / Minuto
-    lv_obj_t *h_plus = make_pill_btn(s_panel, 68, 48, 0x1C1B19, 0x33312E, 1,
-                                     "+", &font_inter_24, 0xF3EEE6, on_hour_delta, (void *)(intptr_t)1);
+    lv_obj_t *h_plus = make_pill_btn(s_panel, 68, 48, COL_SURFACE, COL_DIVIDER, 1,
+                                     "+", &font_inter_24, COL_IVORY, on_hour_delta, (void *)(intptr_t)1);
     lv_obj_align(h_plus, LV_ALIGN_TOP_MID, -76, 82);
 
-    s_hour_lbl = make_label(s_panel, &font_inter_36, 0xF3EEE6, "07");
+    s_hour_lbl = ui_label(s_panel, &font_inter_36, COL_IVORY, "07");
     lv_obj_align(s_hour_lbl, LV_ALIGN_TOP_MID, -76, 140);
 
-    lv_obj_t *h_minus = make_pill_btn(s_panel, 68, 48, 0x1C1B19, 0x33312E, 1,
-                                      "-", &font_inter_24, 0xF3EEE6, on_hour_delta, (void *)(intptr_t)-1);
+    lv_obj_t *h_minus = make_pill_btn(s_panel, 68, 48, COL_SURFACE, COL_DIVIDER, 1,
+                                      "-", &font_inter_24, COL_IVORY, on_hour_delta, (void *)(intptr_t)-1);
     lv_obj_align(h_minus, LV_ALIGN_TOP_MID, -76, 192);
 
-    lv_obj_t *colon = make_label(s_panel, &font_inter_36, 0xAAA6A0, ":");
+    lv_obj_t *colon = ui_label(s_panel, &font_inter_36, COL_MUTED, ":");
     lv_obj_align(colon, LV_ALIGN_TOP_MID, 0, 140);
 
-    lv_obj_t *m_plus = make_pill_btn(s_panel, 68, 48, 0x1C1B19, 0x33312E, 1,
-                                     "+", &font_inter_24, 0xF3EEE6, on_min_delta, (void *)(intptr_t)1);
+    lv_obj_t *m_plus = make_pill_btn(s_panel, 68, 48, COL_SURFACE, COL_DIVIDER, 1,
+                                     "+", &font_inter_24, COL_IVORY, on_min_delta, (void *)(intptr_t)1);
     lv_obj_align(m_plus, LV_ALIGN_TOP_MID, 76, 82);
 
-    s_min_lbl = make_label(s_panel, &font_inter_36, 0xF3EEE6, "00");
+    s_min_lbl = ui_label(s_panel, &font_inter_36, COL_IVORY, "00");
     lv_obj_align(s_min_lbl, LV_ALIGN_TOP_MID, 76, 140);
 
-    lv_obj_t *m_minus = make_pill_btn(s_panel, 68, 48, 0x1C1B19, 0x33312E, 1,
-                                      "-", &font_inter_24, 0xF3EEE6, on_min_delta, (void *)(intptr_t)-1);
+    lv_obj_t *m_minus = make_pill_btn(s_panel, 68, 48, COL_SURFACE, COL_DIVIDER, 1,
+                                      "-", &font_inter_24, COL_IVORY, on_min_delta, (void *)(intptr_t)-1);
     lv_obj_align(m_minus, LV_ALIGN_TOP_MID, 76, 192);
 
     // Resumo de repeticao + 7 pilulas D S T Q Q S S
-    s_repeat_lbl = make_label(s_panel, &font_inter_20, 0xAAA6A0, "Uma vez");
+    s_repeat_lbl = ui_label(s_panel, &font_inter_20, COL_MUTED, "Uma vez");
     lv_obj_align(s_repeat_lbl, LV_ALIGN_TOP_MID, 0, 258);
 
     lv_obj_t *days_row = lv_obj_create(s_panel);
@@ -746,18 +725,18 @@ static void build_create_view(void)
 
     static const char *const k_letters[7] = {"D", "S", "T", "Q", "Q", "S", "S"};
     for (int d = 0; d < 7; d++) {
-        s_day_btns[d] = make_pill_btn(days_row, 54, 54, 0x1C1B19, 0x33312E, 1,
-                                      k_letters[d], &font_inter_20, 0xF3EEE6,
+        s_day_btns[d] = make_pill_btn(days_row, 54, 54, COL_SURFACE, COL_DIVIDER, 1,
+                                      k_letters[d], &font_inter_20, COL_IVORY,
                                       on_day_pill, (void *)(intptr_t)d);
     }
 
     // Cancelar / Salvar
-    lv_obj_t *btn_cancel = make_pill_btn(s_panel, 180, 56, 0x1C1B19, 0x33312E, 1,
-                                         "Cancelar", &font_inter_24, 0xF3EEE6,
+    lv_obj_t *btn_cancel = make_pill_btn(s_panel, 180, 56, COL_SURFACE, COL_DIVIDER, 1,
+                                         "Cancelar", &font_inter_24, COL_IVORY,
                                          on_create_cancel, NULL);
     lv_obj_align(btn_cancel, LV_ALIGN_BOTTOM_LEFT, 36, -24);
 
-    lv_obj_t *btn_save = make_pill_btn(s_panel, 180, 56, 0xE99A3D, 0xE99A3D, 0,
+    lv_obj_t *btn_save = make_pill_btn(s_panel, 180, 56, COL_AMBER, COL_AMBER, 0,
                                        "Salvar", &font_inter_24, 0x000000,
                                        on_create_save, NULL);
     lv_obj_align(btn_save, LV_ALIGN_BOTTOM_RIGHT, -36, -24);
@@ -769,11 +748,7 @@ void alarms_ui_open(void)
 {
     if (s_panel) return;
 
-    s_panel = lv_obj_create(lv_layer_top());
-    lv_obj_remove_style_all(s_panel);
-    lv_obj_set_size(s_panel, 480, 480);
-    lv_obj_set_style_bg_color(s_panel, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(s_panel, LV_OPA_COVER, 0);
+    s_panel = ui_panel_fullscreen(lv_layer_top());
     lv_obj_add_flag(s_panel, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(s_panel, LV_OBJ_FLAG_SCROLLABLE);
 

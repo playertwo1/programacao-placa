@@ -179,21 +179,23 @@ static esp_err_t handle_post_save(httpd_req_t *req)
     }
     body[received] = '\0';
 
-    char *ssid = heap_caps_calloc(1, 65, MALLOC_CAP_SPIRAM);
-    char *pass = heap_caps_calloc(1, 65, MALLOC_CAP_SPIRAM);
-    char *city = heap_caps_calloc(1, 65, MALLOC_CAP_SPIRAM);
-    char *m_uri = heap_caps_calloc(1, 128, MALLOC_CAP_SPIRAM);
-    char *m_user = heap_caps_calloc(1, 64, MALLOC_CAP_SPIRAM);
-    char *m_pass = heap_caps_calloc(1, 96, MALLOC_CAP_SPIRAM);
-    char *u_url = heap_caps_calloc(1, 128, MALLOC_CAP_SPIRAM);
-    char *b_url = heap_caps_calloc(1, 128, MALLOC_CAP_SPIRAM);
-    char *r_url = heap_caps_calloc(1, 128, MALLOC_CAP_SPIRAM);
-    char *r_key = heap_caps_calloc(1, 128, MALLOC_CAP_SPIRAM);
-    char *ha_url = heap_caps_calloc(1, 128, MALLOC_CAP_SPIRAM);
-    char *ha_tok = heap_caps_calloc(1, 256, MALLOC_CAP_SPIRAM);
+    struct {
+        char ssid[65];
+        char pass[65];
+        char city[65];
+        char m_uri[128];
+        char m_user[64];
+        char m_pass[96];
+        char u_url[128];
+        char b_url[128];
+        char r_url[128];
+        char r_key[128];
+        char ha_url[128];
+        char ha_tok[256];
+    } *campos = heap_caps_calloc(1, sizeof(*campos), MALLOC_CAP_SPIRAM);
     bool has_hub_fields = false, has_ha_fields = false, has_mqtt = false;
 
-    if (ssid && pass && city && m_uri && m_user && m_pass && u_url && b_url && r_url && r_key && ha_url && ha_tok) {
+    if (campos) {
         char *saveptr = NULL;
         for (char *pair = strtok_r(body, "&", &saveptr);
              pair != NULL;
@@ -206,32 +208,32 @@ static esp_err_t handle_post_save(httpd_req_t *req)
             url_decode(pair, key, sizeof(key));
             url_decode(eq + 1, val, sizeof(val));
 
-            if (strcmp(key, "ssid") == 0) strlcpy(ssid, val, 65);
-            else if (strcmp(key, "pass") == 0) strlcpy(pass, val, 65);
-            else if (strcmp(key, "city") == 0) strlcpy(city, val, 65);
-            else if (strcmp(key, "mqtt_uri") == 0) { strlcpy(m_uri, val, 128); has_mqtt = true; }
-            else if (strcmp(key, "mqtt_user") == 0) strlcpy(m_user, val, 64);
-            else if (strcmp(key, "mqtt_pass") == 0) strlcpy(m_pass, val, 96);
-            else if (strcmp(key, "usage_url") == 0) { strlcpy(u_url, val, 128); has_hub_fields = true; }
-            else if (strcmp(key, "bridge_url") == 0) { strlcpy(b_url, val, 128); has_hub_fields = true; }
-            else if (strcmp(key, "relay_url") == 0) { strlcpy(r_url, val, 128); has_hub_fields = true; }
-            else if (strcmp(key, "relay_key") == 0) { strlcpy(r_key, val, 128); has_hub_fields = true; }
-            else if (strcmp(key, "ha_url") == 0) { strlcpy(ha_url, val, 128); has_ha_fields = true; }
-            else if (strcmp(key, "ha_token") == 0) { strlcpy(ha_tok, val, 256); has_ha_fields = true; }
+            if (strcmp(key, "ssid") == 0) strlcpy(campos->ssid, val, sizeof(campos->ssid));
+            else if (strcmp(key, "pass") == 0) strlcpy(campos->pass, val, sizeof(campos->pass));
+            else if (strcmp(key, "city") == 0) strlcpy(campos->city, val, sizeof(campos->city));
+            else if (strcmp(key, "mqtt_uri") == 0) { strlcpy(campos->m_uri, val, sizeof(campos->m_uri)); has_mqtt = true; }
+            else if (strcmp(key, "mqtt_user") == 0) strlcpy(campos->m_user, val, sizeof(campos->m_user));
+            else if (strcmp(key, "mqtt_pass") == 0) strlcpy(campos->m_pass, val, sizeof(campos->m_pass));
+            else if (strcmp(key, "usage_url") == 0) { strlcpy(campos->u_url, val, sizeof(campos->u_url)); has_hub_fields = true; }
+            else if (strcmp(key, "bridge_url") == 0) { strlcpy(campos->b_url, val, sizeof(campos->b_url)); has_hub_fields = true; }
+            else if (strcmp(key, "relay_url") == 0) { strlcpy(campos->r_url, val, sizeof(campos->r_url)); has_hub_fields = true; }
+            else if (strcmp(key, "relay_key") == 0) { strlcpy(campos->r_key, val, sizeof(campos->r_key)); has_hub_fields = true; }
+            else if (strcmp(key, "ha_url") == 0) { strlcpy(campos->ha_url, val, sizeof(campos->ha_url)); has_ha_fields = true; }
+            else if (strcmp(key, "ha_token") == 0) { strlcpy(campos->ha_tok, val, sizeof(campos->ha_tok)); has_ha_fields = true; }
         }
 
-        if (city[0]) weather_request_city(city);
-        if (has_mqtt) mqtt_link_set_broker(m_uri, m_user, m_pass);  // senha vazia mantem a atual
+        if (campos->city[0]) weather_request_city(campos->city);
+        if (has_mqtt) mqtt_link_set_broker(campos->m_uri, campos->m_user, campos->m_pass);  // senha vazia mantem a atual
         if (has_hub_fields) {
-            hub_set_urls(u_url, b_url, r_url, r_key[0] ? r_key : NULL);
+            hub_set_urls(campos->u_url, campos->b_url, campos->r_url, campos->r_key[0] ? campos->r_key : NULL);
         }
         if (has_ha_fields) {
-            extras_set_ha(ha_url, ha_tok[0] ? ha_tok : NULL);
+            extras_set_ha(campos->ha_url, campos->ha_tok[0] ? campos->ha_tok : NULL);
         }
-        if (ssid[0]) net_connect_new(ssid, pass);
+        if (campos->ssid[0]) net_connect_new(campos->ssid, campos->pass);
     }
-    free(body); free(ssid); free(pass); free(city); free(m_uri); free(m_user); free(m_pass);
-    free(u_url); free(b_url); free(r_url); free(r_key); free(ha_url); free(ha_tok);
+    free(body);
+    free(campos);
 
     static const char *resp_html =
         "<!DOCTYPE html><html lang=\"pt-BR\"><head>"

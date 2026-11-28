@@ -1,5 +1,6 @@
 // Detecção, espelho opcional em FAT32 e formatação segura sob confirmação do cartão SD (V11).
 // Nunca formata o cartão automaticamente no boot; a NVS da flash permanece como fallback seguro.
+#include "ui_common.h"
 #include "sdcard_store.h"
 #include "util.h"
 
@@ -510,15 +511,6 @@ int sdcard_store_search_turns(const char *query, char *out, size_t out_len)
     return formatted;
 }
 
-static lv_obj_t *make_lbl(lv_obj_t *parent, const lv_font_t *font, uint32_t hex, const char *txt)
-{
-    lv_obj_t *l = lv_label_create(parent);
-    lv_obj_set_style_text_font(l, font, 0);
-    lv_obj_set_style_text_color(l, lv_color_hex(hex), 0);
-    lv_label_set_text(l, txt);
-    return l;
-}
-
 static void stop_fmt_timer(void)
 {
     if (s_fmt_timer) {
@@ -596,40 +588,25 @@ void sdcard_ui_open(void)
     uint64_t cap_mb = 0;
     sdcard_get_probe_info(fs, sizeof(fs), cname, sizeof(cname), &cap_mb);
 
-    s_panel = lv_obj_create(lv_layer_top());
-    lv_obj_remove_style_all(s_panel);
-    lv_obj_set_size(s_panel, 480, 480);
-    lv_obj_set_style_bg_color(s_panel, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(s_panel, LV_OPA_COVER, 0);
+    s_panel = ui_panel_fullscreen(lv_layer_top());
     lv_obj_add_flag(s_panel, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(s_panel, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t *title = make_lbl(s_panel, &font_inter_36, 0xF3EEE6,
+    lv_obj_t *title = ui_label(s_panel, &font_inter_36, COL_IVORY,
                                present ? "Cartão SD" : "Sem cartão SD");
     lv_obj_set_pos(title, 28, 22);
 
-    lv_obj_t *back = lv_button_create(s_panel);
-    lv_obj_set_size(back, 116, 52);
-    lv_obj_align(back, LV_ALIGN_TOP_RIGHT, -20, 20);
-    lv_obj_set_style_bg_color(back, lv_color_hex(0x1C1B19), 0);
-    lv_obj_set_style_bg_opa(back, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(back, 1, 0);
-    lv_obj_set_style_border_color(back, lv_color_hex(0x33312E), 0);
-    lv_obj_set_style_radius(back, 26, 0);
-    lv_obj_set_style_shadow_width(back, 0, 0);
-    lv_obj_add_event_cb(back, on_back, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *bl = make_lbl(back, &font_inter_20, 0xE99A3D, "Voltar");
-    lv_obj_center(bl);
+    ui_back_button(s_panel, 116, 52, -20, 20, on_back);
 
     lv_obj_t *card = lv_obj_create(s_panel);
     lv_obj_remove_style_all(card);
     lv_obj_set_size(card, 424, present && !mounted ? 216 : 240);
     lv_obj_set_pos(card, 28, 96);
     lv_obj_set_style_radius(card, 20, 0);
-    lv_obj_set_style_bg_color(card, lv_color_hex(0x1C1B19), 0);
+    lv_obj_set_style_bg_color(card, lv_color_hex(COL_SURFACE), 0);
     lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(card, 1, 0);
-    lv_obj_set_style_border_color(card, lv_color_hex(present ? 0xE99A3D : 0x33312E), 0);
+    lv_obj_set_style_border_color(card, lv_color_hex(present ? COL_AMBER : COL_DIVIDER), 0);
     lv_obj_set_style_pad_all(card, 20, 0);
 
     char msg[256];
@@ -642,19 +619,19 @@ void sdcard_ui_open(void)
                  cap_mb / 1024.0, fs,
                  (unsigned long long)(free_b / (1024 * 1024)),
                  (unsigned long long)(tot / (1024 * 1024)));
-        make_lbl(card, &font_inter_20, 0xE99A3D, LV_SYMBOL_SD_CARD " Cartão pronto");
+        ui_label(card, &font_inter_20, COL_AMBER, LV_SYMBOL_SD_CARD " Cartão pronto");
     } else if (present) {
         snprintf(msg, sizeof(msg),
                  "Modelo: %s · %.1f GB\nFormato atual: %s\n\nO assistente precisa de FAT32.\nFormatar apaga os arquivos do SD.",
                  cname[0] ? cname : "microSD", cap_mb / 1024.0, fs);
-        make_lbl(card, &font_inter_20, 0xE99A3D, LV_SYMBOL_SD_CARD " Cartão detectado");
+        ui_label(card, &font_inter_20, COL_AMBER, LV_SYMBOL_SD_CARD " Cartão detectado");
     } else {
         snprintf(msg, sizeof(msg),
                  "Nenhum cartão detectado no slot.\n\nO assistente segue funcionando normalmente pela memória interna (NVS).");
-        make_lbl(card, &font_inter_20, 0xAAA6A0, LV_SYMBOL_SD_CARD " Slot vazio");
+        ui_label(card, &font_inter_20, COL_MUTED, LV_SYMBOL_SD_CARD " Slot vazio");
     }
 
-    lv_obj_t *body = make_lbl(card, &font_inter_20, 0xF3EEE6, msg);
+    lv_obj_t *body = ui_label(card, &font_inter_20, COL_IVORY, msg);
     lv_obj_set_width(body, 384);
     lv_label_set_long_mode(body, LV_LABEL_LONG_MODE_WRAP);
     lv_obj_set_pos(body, 0, 36);
@@ -664,20 +641,20 @@ void sdcard_ui_open(void)
         lv_obj_set_size(s_fmt_btn, 424, 62);
         lv_obj_set_pos(s_fmt_btn, 28, 332);
         lv_obj_set_style_radius(s_fmt_btn, 20, 0);
-        lv_obj_set_style_bg_color(s_fmt_btn, lv_color_hex(0xE99A3D), 0);
+        lv_obj_set_style_bg_color(s_fmt_btn, lv_color_hex(COL_AMBER), 0);
         lv_obj_set_style_bg_opa(s_fmt_btn, LV_OPA_COVER, 0);
         lv_obj_set_style_shadow_width(s_fmt_btn, 0, 0);
         lv_obj_add_event_cb(s_fmt_btn, on_fmt_press, LV_EVENT_PRESSED, NULL);
         lv_obj_add_event_cb(s_fmt_btn, on_fmt_release, LV_EVENT_RELEASED, NULL);
         lv_obj_add_event_cb(s_fmt_btn, on_fmt_release, LV_EVENT_PRESS_LOST, NULL);
-        s_fmt_lbl = make_lbl(s_fmt_btn, &font_inter_24, 0x000000, "Segure 2 s · Formatar FAT32");
+        s_fmt_lbl = ui_label(s_fmt_btn, &font_inter_24, 0x000000, "Segure 2 s · Formatar FAT32");
         lv_obj_center(s_fmt_lbl);
     } else {
         s_fmt_btn = NULL;
         s_fmt_lbl = NULL;
     }
 
-    s_fmt_foot = make_lbl(s_panel, &font_inter_20, 0xAAA6A0,
+    s_fmt_foot = ui_label(s_panel, &font_inter_20, COL_MUTED,
                           mounted ? "Dados salvos também na NVS da placa."
                           : (present ? "Sem formatar, os dados ficam só na flash."
                                      : "Insira um microSD e reabra esta tela."));

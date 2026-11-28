@@ -27,6 +27,7 @@
 // - Pedidos de agentes com decisão assinada (P2)
 // - Voz WAV pelo PC na rede local (V6); tarefas/pareamento agora vivem em mqtt_link.c
 // - Agenda do dia via Relay (V9.4/V9.5)
+#include "ui_common.h"
 #include "hub.h"
 
 #include <ctype.h>
@@ -214,34 +215,29 @@ static lv_obj_t *s_agent_panel = NULL;
 static lv_obj_t *s_pair_panel = NULL;
 static void on_save_timer(void)
 {
-    char *u = heap_caps_malloc(128, MALLOC_CAP_SPIRAM);
-    char *b = heap_caps_malloc(128, MALLOC_CAP_SPIRAM);
-    char *bk = heap_caps_malloc(80, MALLOC_CAP_SPIRAM);
-    char *r = heap_caps_malloc(128, MALLOC_CAP_SPIRAM);
-    char *rk = heap_caps_malloc(128, MALLOC_CAP_SPIRAM);
-    if (!u || !b || !bk || !r || !rk) {
-        free(u); free(b); free(bk); free(r); free(rk);
-        return;
-    }
+    struct {
+        char u[128], b[128], bk[80], r[128], rk[128];
+    } *urls = heap_caps_malloc(sizeof(*urls), MALLOC_CAP_SPIRAM);
+    if (!urls) return;
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    strlcpy(u, s_usage_url, 128);
-    strlcpy(b, s_bridge_url, 128);
-    strlcpy(bk, s_bridge_key, 80);
-    strlcpy(r, s_relay_url, 128);
-    strlcpy(rk, s_relay_key, 128);
+    strlcpy(urls->u, s_usage_url, sizeof(urls->u));
+    strlcpy(urls->b, s_bridge_url, sizeof(urls->b));
+    strlcpy(urls->bk, s_bridge_key, sizeof(urls->bk));
+    strlcpy(urls->r, s_relay_url, sizeof(urls->r));
+    strlcpy(urls->rk, s_relay_key, sizeof(urls->rk));
     xSemaphoreGive(s_lock);
 
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_str(h, "u_url", u);
-        nvs_set_str(h, "b_url", b);
-        nvs_set_str(h, "b_key", bk);
-        nvs_set_str(h, "r_url", r);
-        nvs_set_str(h, "r_key", rk);
+        nvs_set_str(h, "u_url", urls->u);
+        nvs_set_str(h, "b_url", urls->b);
+        nvs_set_str(h, "b_key", urls->bk);
+        nvs_set_str(h, "r_url", urls->r);
+        nvs_set_str(h, "r_key", urls->rk);
         nvs_commit(h);
         nvs_close(h);
     }
-    free(u); free(b); free(bk); free(r); free(rk);
+    free(urls);
 }
 
 static void schedule_save(void)
@@ -1190,31 +1186,6 @@ bool hub_alert_active(void) { return s_agent_panel != NULL; }
 
 // ---------- UI LVGL ----------
 
-static lv_obj_t *make_lbl(lv_obj_t *parent, const lv_font_t *font, uint32_t hex, const char *txt)
-{
-    lv_obj_t *l = lv_label_create(parent);
-    lv_obj_set_style_text_font(l, font, 0);
-    lv_obj_set_style_text_color(l, lv_color_hex(hex), 0);
-    lv_label_set_text(l, txt);
-    return l;
-}
-
-static void add_back_btn(lv_obj_t *parent, lv_event_cb_t cb)
-{
-    lv_obj_t *b = lv_button_create(parent);
-    lv_obj_set_size(b, 108, 42);
-    lv_obj_align(b, LV_ALIGN_TOP_RIGHT, -22, 12);
-    lv_obj_set_style_bg_color(b, lv_color_hex(0x1C1B19), 0);
-    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(b, 1, 0);
-    lv_obj_set_style_border_color(b, lv_color_hex(0x33312E), 0);
-    lv_obj_set_style_radius(b, 21, 0);
-    lv_obj_set_style_shadow_width(b, 0, 0);
-    lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *l = make_lbl(b, &font_inter_20, 0xE99A3D, "Voltar");
-    lv_obj_center(l);
-}
-
 static unsigned jobs_ativos(status_job_t *jobs)
 {
     if (!s_lock || !xSemaphoreTake(s_lock, pdMS_TO_TICKS(5))) return 0;
@@ -1232,7 +1203,7 @@ static unsigned jobs_ativos(status_job_t *jobs)
 
 static uint32_t cor_job(const status_job_t *job)
 {
-    return job->provedor ? 0xBF9AFF : 0xE99A3D;
+    return job->provedor ? 0xBF9AFF : COL_AMBER;
 }
 
 static const char *atividade_job(const status_job_t *job)
@@ -1261,14 +1232,10 @@ static void ao_abrir_jobs(lv_event_t *e)
     unsigned total = jobs_ativos(jobs);
     if (!total || s_lista_jobs) return;
 
-    s_lista_jobs = lv_obj_create(lv_layer_top());
-    lv_obj_remove_style_all(s_lista_jobs);
-    lv_obj_set_size(s_lista_jobs, 480, 480);
-    lv_obj_set_style_bg_color(s_lista_jobs, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(s_lista_jobs, LV_OPA_COVER, 0);
+    s_lista_jobs = ui_panel_fullscreen(lv_layer_top());
     lv_obj_remove_flag(s_lista_jobs, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_pos(make_lbl(s_lista_jobs, &font_inter_36, 0xF3EEE6, "Agentes ativos"), 24, 10);
-    add_back_btn(s_lista_jobs, ao_fechar_jobs);
+    lv_obj_set_pos(ui_label(s_lista_jobs, &font_inter_36, COL_IVORY, "Agentes ativos"), 24, 10);
+    ui_back_button(s_lista_jobs, 108, 42, -22, 12, ao_fechar_jobs);
 
     lv_obj_t *lista = lv_obj_create(s_lista_jobs);
     lv_obj_remove_style_all(lista);
@@ -1278,7 +1245,7 @@ static void ao_abrir_jobs(lv_event_t *e)
     lv_obj_set_flex_flow(lista, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(lista, 12, 0);
     for (unsigned i = 0; i < total; i++) {
-        lv_obj_t *linha = make_lbl(lista, &font_inter_20, cor_job(&jobs[i]), "");
+        lv_obj_t *linha = ui_label(lista, &font_inter_20, cor_job(&jobs[i]), "");
         lv_obj_set_width(linha, 420);
         lv_label_set_long_mode(linha, LV_LABEL_LONG_MODE_DOTS);
         lv_label_set_text_fmt(linha, "%s · %s\n%s", jobs[i].provedor ? "Codex" : "Claude",
@@ -1288,7 +1255,7 @@ static void ao_abrir_jobs(lv_event_t *e)
 
 lv_obj_t *hub_faixa_agentes(lv_obj_t *pai, int x, int y, int largura)
 {
-    lv_obj_t *l = make_lbl(pai, &font_inter_20, 0xE99A3D, "");
+    lv_obj_t *l = ui_label(pai, &font_inter_20, COL_AMBER, "");
     lv_obj_set_size(l, largura, 34);
     lv_obj_set_pos(l, x, y);
     lv_obj_set_style_pad_ver(l, 4, 0);
@@ -1323,7 +1290,7 @@ bool hub_atualizar_faixa(lv_obj_t *faixa)
         snprintf(texto, sizeof(texto), "%u agentes ativos", total);
     }
     if (strcmp(lv_label_get_text(faixa), texto)) lv_label_set_text(faixa, texto);
-    lv_color_t cor = lv_color_hex(total == 1 ? cor_job(&jobs[0]) : 0xE99A3D);
+    lv_color_t cor = lv_color_hex(total == 1 ? cor_job(&jobs[0]) : COL_AMBER);
     if (!lv_color_eq(lv_obj_get_style_text_color(faixa, 0), cor)) {
         lv_obj_set_style_text_color(faixa, cor, 0);
     }
@@ -1371,7 +1338,7 @@ static void add_segmented_bar(lv_obj_t *card, int pct, int y)
         lv_obj_set_style_bg_opa(seg, LV_OPA_COVER, 0);
         lv_obj_set_style_bg_color(
             seg,
-            lv_color_hex(i < filled ? 0xE99A3D : 0x050505),
+            lv_color_hex(i < filled ? COL_AMBER : 0x050505),
             0);
     }
 }
@@ -1384,15 +1351,15 @@ static void add_quota_row(lv_obj_t *card, const char *lbl, int pct, int reset_mi
     else strlcpy(pstr, "—", sizeof(pstr));
     fmt_reset(reset_min, acaba_antes ? "acaba" : "zera", rstr, sizeof(rstr));
 
-    lv_obj_t *l = make_lbl(card, &font_inter_20, 0xF3EEE6, lbl);
+    lv_obj_t *l = ui_label(card, &font_inter_20, COL_IVORY, lbl);
     lv_obj_set_width(l, x_contagem - 20);
     lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_pos(l, 16, y);
 
-    lv_obj_t *r = make_lbl(card, &font_inter_20, 0xAAA6A0, rstr);
+    lv_obj_t *r = ui_label(card, &font_inter_20, COL_MUTED, rstr);
     lv_obj_set_pos(r, x_contagem, y);
 
-    lv_obj_t *pv = make_lbl(card, &font_inter_20, pct >= 0 ? 0xE99A3D : 0xAAA6A0, pstr);
+    lv_obj_t *pv = ui_label(card, &font_inter_20, pct >= 0 ? COL_AMBER : COL_MUTED, pstr);
     lv_obj_align(pv, LV_ALIGN_TOP_RIGHT, -16, y);
 
     add_segmented_bar(card, pct, y + 25);
@@ -1490,12 +1457,12 @@ static int add_provider_card(lv_obj_t *parent, const char *name, bool stale,
     lv_obj_set_style_bg_color(card, lv_color_hex(0x161412), 0);
     lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(card, 1, 0);
-    lv_obj_set_style_border_color(card, lv_color_hex(0x33312E), 0);
+    lv_obj_set_style_border_color(card, lv_color_hex(COL_DIVIDER), 0);
 
-    lv_obj_t *hdr = make_lbl(card, &font_inter_24, 0xF3EEE6, name);
+    lv_obj_t *hdr = ui_label(card, &font_inter_24, COL_IVORY, name);
     lv_obj_set_pos(hdr, 16, 6);
     const char *badge = (p5h < 0 && pwk < 0) ? "SEM DADO" : (stale ? "CACHED" : "AO VIVO");
-    lv_obj_t *sh = make_lbl(card, &font_inter_20, 0x85817B, badge);
+    lv_obj_t *sh = ui_label(card, &font_inter_20, 0x85817B, badge);
     lv_obj_align(sh, LV_ALIGN_TOP_RIGHT, -16, 8);
 
     int ate_acabar = mwk;
@@ -1518,7 +1485,7 @@ static int add_provider_card(lv_obj_t *parent, const char *name, bool stale,
                       modelo->claude_modelo_sem_min, 111, 179, false);
     }
     if (previsao[0]) {
-        lv_obj_t *frase = make_lbl(card, &font_inter_20, 0xE99A3D, previsao);
+        lv_obj_t *frase = ui_label(card, &font_inter_20, COL_AMBER, previsao);
         lv_obj_set_pos(frase, 16, altura - 32);
     }
     return altura + 8;
@@ -1530,7 +1497,7 @@ static void renderizar_uso(hub_usage_t u)
     lv_obj_clean(s_usage_panel);
     s_uso_exibido = u;
 
-    lv_obj_t *t = make_lbl(s_usage_panel, &font_inter_36, 0xF3EEE6, "Uso");
+    lv_obj_t *t = ui_label(s_usage_panel, &font_inter_36, COL_IVORY, "Uso");
     lv_obj_set_pos(t, 24, 8);
 
     const char *st_txt = !u.has_data ? "Sem dados do PC"
@@ -1538,9 +1505,9 @@ static void renderizar_uso(hub_usage_t u)
                          : u.via_mqtt ? "Via MQTT"
                          : u.via_relay ? "Via relay"
                                        : "PC na rede";
-    lv_obj_t *sub = make_lbl(s_usage_panel, &font_inter_20, u.online ? 0xE99A3D : 0xAAA6A0, st_txt);
+    lv_obj_t *sub = ui_label(s_usage_panel, &font_inter_20, u.online ? COL_AMBER : COL_MUTED, st_txt);
     lv_obj_set_pos(sub, 24, 52);
-    add_back_btn(s_usage_panel, on_usage_back);
+    ui_back_button(s_usage_panel, 108, 42, -22, 12, on_usage_back);
     s_faixa_uso = hub_faixa_agentes(s_usage_panel, 126, 14, 215);
     hub_atualizar_faixa(s_faixa_uso);
 
@@ -1570,12 +1537,12 @@ static void renderizar_uso(hub_usage_t u)
     lv_obj_add_event_cb(pbtn, on_open_pair, LV_EVENT_CLICKED, NULL);
     char bbuf[64];
     snprintf(bbuf, sizeof(bbuf), "Ponte: %s · Parear", hub_bridge_mode_label());
-    make_lbl(pbtn, &font_inter_20, 0xAAA6A0, bbuf);
+    ui_label(pbtn, &font_inter_20, COL_MUTED, bbuf);
     lv_obj_t *hist = lv_button_create(s_usage_panel);
     lv_obj_remove_style_all(hist);
     lv_obj_set_size(hist, 128, 36);
     lv_obj_align(hist, LV_ALIGN_BOTTOM_RIGHT, -18, -4);
-    lv_obj_center(make_lbl(hist, &font_inter_20, 0xE99A3D, "Histórico"));
+    lv_obj_center(ui_label(hist, &font_inter_20, COL_AMBER, "Histórico"));
     lv_obj_add_event_cb(hist, toque_historico, LV_EVENT_CLICKED, NULL);
     if (rolagem > 0) {
         lv_obj_update_layout(cartoes);
@@ -1587,11 +1554,7 @@ static void abrir_uso(hub_usage_t uso, bool previa)
 {
     hub_usage_ui_close();
     s_preview_ritmo = previa;
-    s_usage_panel = lv_obj_create(lv_layer_top());
-    lv_obj_remove_style_all(s_usage_panel);
-    lv_obj_set_size(s_usage_panel, 480, 480);
-    lv_obj_set_style_bg_color(s_usage_panel, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(s_usage_panel, LV_OPA_COVER, 0);
+    s_usage_panel = ui_panel_fullscreen(lv_layer_top());
     lv_obj_set_clickable(s_usage_panel, true);
     lv_obj_set_scrollable(s_usage_panel, false);
     lv_obj_set_gesture_bubble(s_usage_panel, false);
@@ -1667,7 +1630,7 @@ static lv_color_t cor_do_dia(dia_historico_t dia, bool codex)
         return lv_color_hex(dia.atividade < 0 ? 0x171718 : cinzas[dia.atividade]);
     }
     if (dia.pico >= 100) return lv_color_hex(0xFA494F);
-    return lv_color_mix(lv_color_hex(codex ? 0x82A9F4 : 0xE99A3D),
+    return lv_color_mix(lv_color_hex(codex ? 0x82A9F4 : COL_AMBER),
                         lv_color_hex(codex ? 0x223658 : 0x543019),
                         (uint8_t)(dia.pico * 255 / 100));
 }
@@ -1694,26 +1657,26 @@ static void renderizar_historico(void)
     xSemaphoreGive(s_lock);
 
     lv_obj_clean(s_painel_historico);
-    uint32_t cor = s_historico_codex ? 0x82A9F4 : 0xE99A3D;
-    lv_obj_set_pos(make_lbl(s_painel_historico, &font_inter_36, 0xF3EEE6, "Histórico"), 20, 12);
-    add_back_btn(s_painel_historico, voltar_historico);
-    lv_obj_set_pos(make_lbl(s_painel_historico, &font_inter_24, cor,
+    uint32_t cor = s_historico_codex ? 0x82A9F4 : COL_AMBER;
+    lv_obj_set_pos(ui_label(s_painel_historico, &font_inter_36, COL_IVORY, "Histórico"), 20, 12);
+    ui_back_button(s_painel_historico, 108, 42, -22, 12, voltar_historico);
+    lv_obj_set_pos(ui_label(s_painel_historico, &font_inter_24, cor,
                            s_historico_codex ? "Codex" : "Claude Code"), 20, 65);
     if (!s_historico_codex) {
         lv_obj_t *botao = lv_button_create(s_painel_historico);
         lv_obj_set_pos(botao, 350, 60);
         lv_obj_set_size(botao, 110, 42);
         lv_obj_set_style_bg_color(botao, lv_color_hex(0x25272B), 0);
-        lv_obj_center(make_lbl(botao, &font_inter_20, 0x82A9F4, "Codex"));
+        lv_obj_center(ui_label(botao, &font_inter_20, 0x82A9F4, "Codex"));
         lv_obj_add_event_cb(botao, proximo_historico, LV_EVENT_CLICKED, NULL);
     }
 
     if (!hist.disponivel) {
-        lv_obj_center(make_lbl(s_painel_historico, &font_inter_24, 0xAAA6A0, "Sem histórico do PC"));
+        lv_obj_center(ui_label(s_painel_historico, &font_inter_24, COL_MUTED, "Sem histórico do PC"));
         return;
     }
     const provedor_historico_t *prov = &hist.provedores[s_historico_codex];
-    lv_obj_set_pos(make_lbl(s_painel_historico, &font_inter_20, 0xAAA6A0,
+    lv_obj_set_pos(ui_label(s_painel_historico, &font_inter_20, COL_MUTED,
                    hist.antigo ? "20 semanas · desatualizado" : "20 semanas · Seg a dom"), 20, 103);
     desenhar_grade(prov);
     s_imagem_historico = (lv_image_dsc_t){
@@ -1726,9 +1689,9 @@ static void renderizar_historico(void)
     lv_image_set_src(grade, &s_imagem_historico);
     lv_obj_set_pos(grade, 20, 137);
 
-    lv_obj_set_pos(make_lbl(s_painel_historico, &font_inter_20, 0x797980, "Atividade"), 20, 299);
-    lv_obj_set_pos(make_lbl(s_painel_historico, &font_inter_20, cor, "Pico de cota"), 164, 299);
-    lv_obj_set_pos(make_lbl(s_painel_historico, &font_inter_20, 0xFA494F, "100%"), 384, 299);
+    lv_obj_set_pos(ui_label(s_painel_historico, &font_inter_20, 0x797980, "Atividade"), 20, 299);
+    lv_obj_set_pos(ui_label(s_painel_historico, &font_inter_20, cor, "Pico de cota"), 164, 299);
+    lv_obj_set_pos(ui_label(s_painel_historico, &font_inter_20, 0xFA494F, "100%"), 384, 299);
 
     static const char *const rotulos[] = {"Dias em sequência", "Semanas no máximo",
                                          "Pico médio", "Dias no máximo"};
@@ -1736,22 +1699,18 @@ static void renderizar_historico(void)
     for (int i = 0; i < 4; i++) {
         int x = 20 + (i % 2) * 224;
         int y = 332 + (i / 2) * 68;
-        lv_obj_t *numero = make_lbl(s_painel_historico, &font_inter_24, 0xF3EEE6, "");
+        lv_obj_t *numero = ui_label(s_painel_historico, &font_inter_24, COL_IVORY, "");
         if (valores[i] < 0) lv_label_set_text(numero, "—");
         else lv_label_set_text_fmt(numero, "%d%s", valores[i], i == 2 ? "%" : "");
         lv_obj_set_pos(numero, x, y);
-        lv_obj_set_pos(make_lbl(s_painel_historico, &font_inter_20, 0xAAA6A0, rotulos[i]), x, y + 29);
+        lv_obj_set_pos(ui_label(s_painel_historico, &font_inter_20, COL_MUTED, rotulos[i]), x, y + 29);
     }
 }
 
 static void abrir_historico(bool codex)
 {
     if (!s_painel_historico) {
-        s_painel_historico = lv_obj_create(lv_layer_top());
-        lv_obj_remove_style_all(s_painel_historico);
-        lv_obj_set_size(s_painel_historico, 480, 480);
-        lv_obj_set_style_bg_color(s_painel_historico, lv_color_black(), 0);
-        lv_obj_set_style_bg_opa(s_painel_historico, LV_OPA_COVER, 0);
+        s_painel_historico = ui_panel_fullscreen(lv_layer_top());
         lv_obj_set_scrollable(s_painel_historico, false);
         lv_obj_set_gesture_bubble(s_painel_historico, false);
         lv_obj_add_event_cb(s_painel_historico, gesto_historico, LV_EVENT_GESTURE, NULL);
@@ -1832,7 +1791,7 @@ static void botao_pedido(const char *texto, int x, int y, int largura, decisao_t
     lv_obj_set_pos(botao, x, y);
     lv_obj_set_size(botao, largura, 56);
     lv_obj_set_style_bg_color(botao, lv_color_hex(decisao == APROVAR ? 0x9A531B : 0x292321), 0);
-    lv_obj_center(make_lbl(botao, &font_inter_20, 0xF3EEE6, texto));
+    lv_obj_center(ui_label(botao, &font_inter_20, COL_IVORY, texto));
     lv_obj_add_event_cb(botao, decidir_pedido, LV_EVENT_CLICKED, (void *)(intptr_t)decisao);
 }
 
@@ -1850,7 +1809,7 @@ static void desenhar_anel(lv_event_t *e)
     lv_layer_t *camada = lv_event_get_layer(e);
     lv_draw_arc(camada, &arco);
     if (s_angulo_pedido > 0) {
-        arco.color = lv_color_hex(s_exibido.codex ? 0x82A9F4 : 0xE99A3D);
+        arco.color = lv_color_hex(s_exibido.codex ? 0x82A9F4 : COL_AMBER);
         arco.start_angle = 270;
         arco.end_angle = 270 + s_angulo_pedido;
         lv_draw_arc(camada, &arco);
@@ -1860,17 +1819,13 @@ static void desenhar_anel(lv_event_t *e)
 static void desenhar_pedido(void)
 {
     if (!s_agent_panel) {
-        s_agent_panel = lv_obj_create(lv_layer_top());
-        lv_obj_remove_style_all(s_agent_panel);
-        lv_obj_set_size(s_agent_panel, 480, 480);
-        lv_obj_set_style_bg_color(s_agent_panel, lv_color_black(), 0);
-        lv_obj_set_style_bg_opa(s_agent_panel, LV_OPA_COVER, 0);
+        s_agent_panel = ui_panel_fullscreen(lv_layer_top());
         lv_obj_set_scrollable(s_agent_panel, false);
     }
     lv_obj_clean(s_agent_panel);
     s_anel_pedido = NULL;
-    uint32_t cor = s_exibido.codex ? 0x82A9F4 : 0xE99A3D;
-    lv_obj_set_pos(make_lbl(s_agent_panel, &font_inter_20, cor,
+    uint32_t cor = s_exibido.codex ? 0x82A9F4 : COL_AMBER;
+    lv_obj_set_pos(ui_label(s_agent_panel, &font_inter_20, cor,
                    s_exibido.codex ? "Codex" : "Claude Code"), 24, 24);
     if (s_etapa == CHAMAR) {
         s_anel_pedido = lv_obj_create(s_agent_panel);
@@ -1890,21 +1845,21 @@ static void desenhar_pedido(void)
         lv_obj_set_style_bg_opa(mochi, LV_OPA_COVER, 0);
         lv_obj_set_scrollable(mochi, false);
         lv_obj_set_clickable(mochi, false);
-        lv_obj_center(make_lbl(mochi, &font_inter_24, 0x37251B, "^_^"));
-        lv_obj_align(make_lbl(s_agent_panel, &font_inter_36, 0xF3EEE6, "Sua vez"), LV_ALIGN_TOP_MID, 0, 270);
-        lv_obj_align(make_lbl(s_agent_panel, &font_inter_24, 0xF3EEE6, s_exibido.projeto),
+        lv_obj_center(ui_label(mochi, &font_inter_24, 0x37251B, "^_^"));
+        lv_obj_align(ui_label(s_agent_panel, &font_inter_36, COL_IVORY, "Sua vez"), LV_ALIGN_TOP_MID, 0, 270);
+        lv_obj_align(ui_label(s_agent_panel, &font_inter_24, COL_IVORY, s_exibido.projeto),
                      LV_ALIGN_TOP_MID, 0, 322);
         botao_pedido("Ver pedido", 24, 390, 432, SEM_DECISAO);
     } else if (s_etapa == DECIDIR) {
-        lv_obj_t *titulo = make_lbl(s_agent_panel, &font_inter_24, 0xF3EEE6, s_exibido.titulo);
+        lv_obj_t *titulo = ui_label(s_agent_panel, &font_inter_24, COL_IVORY, s_exibido.titulo);
         lv_obj_set_width(titulo, 432);
         lv_obj_set_pos(titulo, 24, 78);
-        lv_obj_t *pergunta = make_lbl(s_agent_panel, &font_inter_20, 0xF3EEE6, s_exibido.pergunta);
+        lv_obj_t *pergunta = ui_label(s_agent_panel, &font_inter_20, COL_IVORY, s_exibido.pergunta);
         lv_obj_set_width(pergunta, 432);
         lv_obj_set_pos(pergunta, 24, 168);
         unsigned outras = s_exibido.opcoes - (s_exibido.opcoes && s_exibido.aprovar);
         if (outras > 0) {
-            lv_obj_t *opcoes = make_lbl(s_agent_panel, &font_inter_20, 0xAAA6A0, "");
+            lv_obj_t *opcoes = ui_label(s_agent_panel, &font_inter_20, COL_MUTED, "");
             lv_label_set_text_fmt(opcoes, "%u %s no PC", outras,
                                   outras == 1 ? "opção a mais" : "opções a mais");
             lv_obj_set_pos(opcoes, 24, 288);
@@ -1917,7 +1872,7 @@ static void desenhar_pedido(void)
     } else {
         const char *texto = s_etapa == ENVIANDO ? "Enviando…" :
                             (s_resultado < 0 || s_resultado == 2) && !s_previa_pedido ? "Confira no PC" : "Feito";
-        lv_obj_center(make_lbl(s_agent_panel, &font_inter_36, cor, texto));
+        lv_obj_center(ui_label(s_agent_panel, &font_inter_36, cor, texto));
     }
 }
 
@@ -2056,17 +2011,13 @@ static void on_pair_tick(lv_timer_t *t)
 void hub_pair_ui_open(void)
 {
     if (s_pair_panel) hub_pair_ui_close();
-    s_pair_panel = lv_obj_create(lv_layer_top());
-    lv_obj_remove_style_all(s_pair_panel);
-    lv_obj_set_size(s_pair_panel, 480, 480);
-    lv_obj_set_style_bg_color(s_pair_panel, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(s_pair_panel, LV_OPA_COVER, 0);
+    s_pair_panel = ui_panel_fullscreen(lv_layer_top());
     lv_obj_add_flag(s_pair_panel, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(s_pair_panel, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t *tt = make_lbl(s_pair_panel, &font_inter_36, 0xF3EEE6, "Pareamento");
+    lv_obj_t *tt = ui_label(s_pair_panel, &font_inter_36, COL_IVORY, "Pareamento");
     lv_obj_set_pos(tt, 26, 14);
-    add_back_btn(s_pair_panel, on_pair_close);
+    ui_back_button(s_pair_panel, 108, 42, -22, 12, on_pair_close);
 
     char room[16];
     mqtt_link_room(room, sizeof(room));
@@ -2084,7 +2035,7 @@ void hub_pair_ui_open(void)
         }
         free(pj);
     } else {
-        lv_obj_t *h = make_lbl(s_pair_panel, &font_inter_24, 0xAAA6A0,
+        lv_obj_t *h = ui_label(s_pair_panel, &font_inter_24, COL_MUTED,
                                "Configure o broker no portal em Wi-Fi > Celular");
         lv_obj_set_width(h, 400);
         lv_label_set_long_mode(h, LV_LABEL_LONG_MODE_WRAP);
@@ -2094,9 +2045,9 @@ void hub_pair_ui_open(void)
 
     char rl[32];
     snprintf(rl, sizeof(rl), "Sala %s", room);
-    lv_obj_t *rm = make_lbl(s_pair_panel, &font_inter_20, 0xF3EEE6, rl);
+    lv_obj_t *rm = ui_label(s_pair_panel, &font_inter_20, COL_IVORY, rl);
     lv_obj_align(rm, LV_ALIGN_TOP_MID, 0, 338);
-    s_pair_state = make_lbl(s_pair_panel, &font_inter_20, 0xE99A3D, mqtt_link_state_text());
+    s_pair_state = ui_label(s_pair_panel, &font_inter_20, COL_AMBER, mqtt_link_state_text());
     lv_obj_align(s_pair_state, LV_ALIGN_TOP_MID, 0, 366);
     s_pair_timer = lv_timer_create(on_pair_tick, 1000, NULL);
 
@@ -2104,11 +2055,11 @@ void hub_pair_ui_open(void)
     lv_obj_set_size(br, 206, 56);
     lv_obj_align(br, LV_ALIGN_TOP_MID, 0, 406);
     lv_obj_set_style_radius(br, 18, 0);
-    lv_obj_set_style_bg_color(br, lv_color_hex(0x1C1B19), 0);
+    lv_obj_set_style_bg_color(br, lv_color_hex(COL_SURFACE), 0);
     lv_obj_set_style_bg_opa(br, LV_OPA_COVER, 0);
     lv_obj_set_style_shadow_width(br, 0, 0);
     lv_obj_add_event_cb(br, on_pair_rev, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *brl = make_lbl(br, &font_inter_20, 0xE99A3D, "Revogar");
+    lv_obj_t *brl = ui_label(br, &font_inter_20, COL_AMBER, "Revogar");
     lv_obj_center(brl);
 }
 

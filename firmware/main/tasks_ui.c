@@ -1,3 +1,4 @@
+#include "ui_common.h"
 #include "tasks_ui.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -97,15 +98,6 @@ static void schedule_save(void)
     persist_debounce_kick(&s_save_db);
 }
 
-static lv_obj_t *make_label(lv_obj_t *parent, const lv_font_t *font, uint32_t hex, const char *text)
-{
-    lv_obj_t *l = lv_label_create(parent);
-    lv_obj_set_style_text_font(l, font, 0);
-    lv_obj_set_style_text_color(l, lv_color_hex(hex), 0);
-    lv_label_set_text(l, text);
-    return l;
-}
-
 static void update_subtitle(void)
 {
     if (!s_sub) return;
@@ -124,16 +116,16 @@ static void update_subtitle(void)
 static void apply_row_state(lv_obj_t *box, lv_obj_t *check, lv_obj_t *lbl, bool done)
 {
     if (done) {
-        lv_obj_set_style_bg_color(box, lv_color_hex(0xE99A3D), 0);
-        lv_obj_set_style_border_color(box, lv_color_hex(0xE99A3D), 0);
+        lv_obj_set_style_bg_color(box, lv_color_hex(COL_AMBER), 0);
+        lv_obj_set_style_border_color(box, lv_color_hex(COL_AMBER), 0);
         lv_label_set_text(check, LV_SYMBOL_OK);
         lv_obj_center(check);
-        lv_obj_set_style_text_color(lbl, lv_color_hex(0xAAA6A0), 0);
+        lv_obj_set_style_text_color(lbl, lv_color_hex(COL_MUTED), 0);
     } else {
         lv_obj_set_style_bg_color(box, lv_color_black(), 0);
-        lv_obj_set_style_border_color(box, lv_color_hex(0xAAA6A0), 0);
+        lv_obj_set_style_border_color(box, lv_color_hex(COL_MUTED), 0);
         lv_label_set_text(check, "");
-        lv_obj_set_style_text_color(lbl, lv_color_hex(0xF3EEE6), 0);
+        lv_obj_set_style_text_color(lbl, lv_color_hex(COL_IVORY), 0);
     }
 }
 
@@ -746,34 +738,18 @@ void tasks_ui_open(void)
 {
     if (s_panel) return;
 
-    s_panel = lv_obj_create(lv_layer_top());
-    lv_obj_remove_style_all(s_panel);
-    lv_obj_set_size(s_panel, 480, 480);
-    lv_obj_set_style_bg_color(s_panel, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(s_panel, LV_OPA_COVER, 0);
+    s_panel = ui_panel_fullscreen(lv_layer_top());
     lv_obj_add_flag(s_panel, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(s_panel, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t *title = make_label(s_panel, &font_inter_36, 0xF3EEE6, "Tarefas");
+    lv_obj_t *title = ui_label(s_panel, &font_inter_36, COL_IVORY, "Tarefas");
     lv_obj_set_pos(title, 28, 18);
 
-    s_sub = make_label(s_panel, &font_inter_20, 0xAAA6A0, "");
+    s_sub = ui_label(s_panel, &font_inter_20, COL_MUTED, "");
     lv_obj_set_pos(s_sub, 28, 64);
     update_subtitle();
 
-    lv_obj_t *back = lv_button_create(s_panel);
-    lv_obj_set_size(back, 116, 52);
-    lv_obj_align(back, LV_ALIGN_TOP_RIGHT, -20, 20);
-    lv_obj_set_style_bg_color(back, lv_color_hex(0x1C1B19), 0);
-    lv_obj_set_style_bg_opa(back, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(back, 1, 0);
-    lv_obj_set_style_border_color(back, lv_color_hex(0x33312E), 0);
-    lv_obj_set_style_border_opa(back, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(back, 26, 0);
-    lv_obj_set_style_shadow_width(back, 0, 0);
-    lv_obj_add_event_cb(back, on_back, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *back_lbl = make_label(back, &font_inter_20, 0xE99A3D, "Voltar");
-    lv_obj_center(back_lbl);
+    ui_back_button(s_panel, 116, 52, -20, 20, on_back);
 
     s_list = lv_obj_create(s_panel);
     lv_obj_remove_style_all(s_list);
@@ -788,9 +764,9 @@ void tasks_ui_open(void)
     if (n == 0) {
         xSemaphoreGive(s_lock);
         lv_obj_set_flex_align(s_list, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        lv_obj_t *e1 = make_label(s_list, &font_inter_24, 0xF3EEE6, "Nenhuma tarefa pendente");
+        lv_obj_t *e1 = ui_label(s_list, &font_inter_24, COL_IVORY, "Nenhuma tarefa pendente");
         lv_obj_set_style_pad_bottom(e1, 8, 0);
-        make_label(s_list, &font_inter_20, 0xAAA6A0, "Diga: anota comprar leite");
+        ui_label(s_list, &font_inter_20, COL_MUTED, "Diga: anota comprar leite");
         return;
     }
 
@@ -816,7 +792,7 @@ void tasks_ui_open(void)
         lv_obj_set_style_pad_right(row, 8, 0);
         lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
         lv_obj_set_style_border_width(row, 1, LV_PART_MAIN);
-        lv_obj_set_style_border_color(row, lv_color_hex(0x33312E), LV_PART_MAIN);
+        lv_obj_set_style_border_color(row, lv_color_hex(COL_DIVIDER), LV_PART_MAIN);
         lv_obj_set_style_border_opa(row, LV_OPA_COVER, LV_PART_MAIN);
         lv_obj_set_style_border_side(row, LV_BORDER_SIDE_BOTTOM, LV_PART_MAIN);
         lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
@@ -839,7 +815,7 @@ void tasks_ui_open(void)
         lv_obj_set_style_text_font(check, &font_inter_20, 0);
         lv_obj_set_style_text_color(check, lv_color_black(), 0);
 
-        lv_obj_t *lbl = make_label(row, &font_inter_24, 0xF3EEE6, title_copy);
+        lv_obj_t *lbl = ui_label(row, &font_inter_24, COL_IVORY, title_copy);
         lv_obj_set_width(lbl, 370);
         lv_label_set_long_mode(lbl, LV_LABEL_LONG_MODE_WRAP);
 

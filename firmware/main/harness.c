@@ -1,5 +1,6 @@
 // Ferramentas de teste pela USB (ideia do esp-harness, D20):
 // recebe comandos pela COM7 (!ping, !snap, !tap, !swipe) e mantém buffers/pilha na PSRAM.
+#include "ui_common.h"
 #include "harness.h"
 
 #include <stdbool.h>
@@ -265,19 +266,10 @@ static void cmd_snap(void)
     heap_caps_free(raw);
 }
 
-static void close_all_overlays(void)
+static void fechar_telas_de_previa(void)
 {
-    mochi_showcase_close();
-    tasks_ui_close();
-    alarms_ui_close();
-    sdcard_ui_close();
-    hub_jobs_fechar();
+    ui_close_all_overlays();
     hub_preview_agentes(0);
-    hub_usage_ui_close();
-    hub_agent_ui_close();
-    hub_pair_ui_close();
-    notif_ui_close();
-    extras_ui_close_all();
     settings_ui_close();
 }
 
@@ -817,7 +809,7 @@ static void handle_line(const char *line)
         const char *m = line + 3;
         if (strcmp(m, "tasks") == 0) {
             bsp_display_lock(-1);
-            close_all_overlays();
+            fechar_telas_de_previa();
             tasks_ui_open();
             bsp_display_unlock();
             usj_printf("OK ui tasks\n");
@@ -825,7 +817,7 @@ static void handle_line(const char *line)
         }
         if (strcmp(m, "alarms") == 0) {
             bsp_display_lock(-1);
-            close_all_overlays();
+            fechar_telas_de_previa();
             alarms_ui_open();
             bsp_display_unlock();
             usj_printf("OK ui alarms\n");
@@ -834,7 +826,7 @@ static void handle_line(const char *line)
         if (!strcmp(m, "agents_preview") || !strcmp(m, "agents_multi_preview") ||
             !strcmp(m, "agents_chat_preview") || !strcmp(m, "agents_usage_preview")) {
             bsp_display_lock(-1);
-            close_all_overlays();
+            fechar_telas_de_previa();
             hub_preview_agentes(!strcmp(m, "agents_multi_preview") ? 2 : 1);
             ui_set_preview(!strcmp(m, "agents_chat_preview") ? UI_PREVIEW_SPEAKING : UI_PREVIEW_IDLE);
             if (!strcmp(m, "agents_usage_preview")) hub_usage_ui_open();
@@ -844,7 +836,7 @@ static void handle_line(const char *line)
         }
         if (!strcmp(m, "usage_forecast_preview")) {
             bsp_display_lock(-1);
-            close_all_overlays();
+            fechar_telas_de_previa();
             bool ok = hub_usage_ui_preview_ritmo();
             bsp_display_unlock();
             usj_printf(ok ? "OK ui usage_forecast_preview\n" : "ERR ui usage_forecast_preview\n");
@@ -857,7 +849,7 @@ static void handle_line(const char *line)
             strcmp(m, "music") == 0 || strcmp(m, "home") == 0 ||
             strcmp(m, "web") == 0 || strcmp(m, "settings") == 0) {
             bsp_display_lock(-1);
-            close_all_overlays();
+            fechar_telas_de_previa();
             if (strcmp(m, "sd_info") == 0) sdcard_ui_open();
             else if (strcmp(m, "usage") == 0) hub_usage_ui_open();
             else if (strcmp(m, "history") == 0) {
@@ -896,7 +888,7 @@ static void handle_line(const char *line)
         for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
             if (strcmp(m, modes[i].name) == 0) {
                 bsp_display_lock(-1);
-                close_all_overlays();
+                fechar_telas_de_previa();
                 ui_set_preview(modes[i].mode);
                 bsp_display_unlock();
                 usj_printf("OK ui %s\n", modes[i].name);

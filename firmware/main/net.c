@@ -280,10 +280,10 @@ void net_scan(void)
 
 int net_scan_results(net_ap_t *out, int max)
 {
-    if (s_scan_n < 0) return -1;
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    int n = s_scan_n < max ? s_scan_n : max;
-    memcpy(out, s_scan, n * sizeof(net_ap_t));
+    int n = s_scan_n;
+    if (n > max) n = max;
+    if (n > 0) memcpy(out, s_scan, n * sizeof(net_ap_t));
     xSemaphoreGive(s_lock);
     return n;
 }

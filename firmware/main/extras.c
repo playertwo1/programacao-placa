@@ -1,6 +1,7 @@
 // Extras da V12: pesquisa web (Wikipedia PT / DuckDuckGo), controle de casa
 // (Home Assistant REST API se configurado ou painel demonstrativo) e musica/volume,
 // com telas 480x480 seguindo docs/design/referencias/09..11.
+#include "ui_common.h"
 #include "extras.h"
 
 #include <ctype.h>
@@ -383,15 +384,6 @@ bool extras_music_control(const char *action, char *out_reply, size_t len)
     return true;
 }
 
-static lv_obj_t *make_lbl(lv_obj_t *parent, const lv_font_t *font, uint32_t hex, const char *txt)
-{
-    lv_obj_t *l = lv_label_create(parent);
-    lv_obj_set_style_text_font(l, font, 0);
-    lv_obj_set_style_text_color(l, lv_color_hex(hex), 0);
-    lv_label_set_text(l, txt);
-    return l;
-}
-
 static void on_close(lv_event_t *e)
 {
     (void)e;
@@ -402,29 +394,14 @@ static lv_obj_t *begin_screen(const char *title, int kind)
 {
     extras_ui_close_all();
     s_ui_kind = kind;
-    s_panel = lv_obj_create(lv_layer_top());
-    lv_obj_remove_style_all(s_panel);
-    lv_obj_set_size(s_panel, 480, 480);
-    lv_obj_set_style_bg_color(s_panel, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(s_panel, LV_OPA_COVER, 0);
+    s_panel = ui_panel_fullscreen(lv_layer_top());
     lv_obj_add_flag(s_panel, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(s_panel, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t *t = make_lbl(s_panel, &font_inter_36, 0xF3EEE6, title);
+    lv_obj_t *t = ui_label(s_panel, &font_inter_36, COL_IVORY, title);
     lv_obj_set_pos(t, 28, 22);
 
-    lv_obj_t *back = lv_button_create(s_panel);
-    lv_obj_set_size(back, 116, 52);
-    lv_obj_align(back, LV_ALIGN_TOP_RIGHT, -20, 20);
-    lv_obj_set_style_bg_color(back, lv_color_hex(0x1C1B19), 0);
-    lv_obj_set_style_bg_opa(back, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(back, 1, 0);
-    lv_obj_set_style_border_color(back, lv_color_hex(0x33312E), 0);
-    lv_obj_set_style_radius(back, 26, 0);
-    lv_obj_set_style_shadow_width(back, 0, 0);
-    lv_obj_add_event_cb(back, on_close, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *bl = make_lbl(back, &font_inter_20, 0xE99A3D, "Voltar");
-    lv_obj_center(bl);
+    ui_back_button(s_panel, 116, 52, -20, 20, on_close);
     return s_panel;
 }
 
@@ -440,13 +417,13 @@ void extras_music_ui_open(void)
 {
     lv_obj_t *p = begin_screen("Música", 0);
 
-    lv_obj_t *trk = make_lbl(p, &font_inter_36, 0xF3EEE6, k_tracks[s_music_idx][0]);
+    lv_obj_t *trk = ui_label(p, &font_inter_36, COL_IVORY, k_tracks[s_music_idx][0]);
     lv_obj_set_width(trk, 424);
     lv_label_set_long_mode(trk, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_style_text_align(trk, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(trk, LV_ALIGN_TOP_MID, 0, 108);
 
-    lv_obj_t *art = make_lbl(p, &font_inter_24, 0xAAA6A0, k_tracks[s_music_idx][1]);
+    lv_obj_t *art = ui_label(p, &font_inter_24, COL_MUTED, k_tracks[s_music_idx][1]);
     lv_obj_align(art, LV_ALIGN_TOP_MID, 0, 158);
 
     lv_obj_t *bar = lv_bar_create(p);
@@ -456,8 +433,8 @@ void extras_music_ui_open(void)
     lv_bar_set_value(bar, s_music_playing ? 42 : 18, LV_ANIM_OFF);
     lv_obj_set_style_radius(bar, LV_RADIUS_CIRCLE, LV_PART_MAIN);
     lv_obj_set_style_radius(bar, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
-    lv_obj_set_style_bg_color(bar, lv_color_hex(0x1C1B19), LV_PART_MAIN);
-    lv_obj_set_style_bg_color(bar, lv_color_hex(0xE99A3D), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(bar, lv_color_hex(COL_SURFACE), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(bar, lv_color_hex(COL_AMBER), LV_PART_INDICATOR);
 
     static const struct { const char *lbl; const char *act; int x; bool prim; } btns[3] = {
         {LV_SYMBOL_PREV, "anterior", 92, false},
@@ -469,42 +446,42 @@ void extras_music_ui_open(void)
         lv_obj_set_size(b, 80, 80);
         lv_obj_set_pos(b, btns[i].x, 256);
         lv_obj_set_style_radius(b, 40, 0);
-        lv_obj_set_style_bg_color(b, lv_color_hex(btns[i].prim ? 0xE99A3D : 0x1C1B19), 0);
+        lv_obj_set_style_bg_color(b, lv_color_hex(btns[i].prim ? COL_AMBER : COL_SURFACE), 0);
         lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
         lv_obj_set_style_border_width(b, btns[i].prim ? 0 : 1, 0);
-        lv_obj_set_style_border_color(b, lv_color_hex(0x33312E), 0);
+        lv_obj_set_style_border_color(b, lv_color_hex(COL_DIVIDER), 0);
         lv_obj_set_style_shadow_width(b, 0, 0);
         lv_obj_add_event_cb(b, on_music_btn, LV_EVENT_CLICKED, (void *)btns[i].act);
         const char *txt = btns[i].lbl ? btns[i].lbl : (s_music_playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
-        lv_obj_t *bl = make_lbl(b, &font_inter_24, btns[i].prim ? 0x000000 : 0xF3EEE6, txt);
+        lv_obj_t *bl = ui_label(b, &font_inter_24, btns[i].prim ? 0x000000 : COL_IVORY, txt);
         lv_obj_center(bl);
     }
 
     char vbuf[32];
     snprintf(vbuf, sizeof(vbuf), "Volume %d%%", audio_get_volume());
-    lv_obj_t *vlbl = make_lbl(p, &font_inter_20, 0xAAA6A0, vbuf);
+    lv_obj_t *vlbl = ui_label(p, &font_inter_20, COL_MUTED, vbuf);
     lv_obj_align(vlbl, LV_ALIGN_BOTTOM_MID, 0, -44);
 
     lv_obj_t *bm = lv_button_create(p);
     lv_obj_set_size(bm, 90, 56);
     lv_obj_set_pos(bm, 40, 396);
     lv_obj_set_style_radius(bm, 18, 0);
-    lv_obj_set_style_bg_color(bm, lv_color_hex(0x1C1B19), 0);
+    lv_obj_set_style_bg_color(bm, lv_color_hex(COL_SURFACE), 0);
     lv_obj_set_style_bg_opa(bm, LV_OPA_COVER, 0);
     lv_obj_set_style_shadow_width(bm, 0, 0);
     lv_obj_add_event_cb(bm, on_music_btn, LV_EVENT_CLICKED, "volume_menos");
-    lv_obj_t *lbm = make_lbl(bm, &font_inter_24, 0xF3EEE6, "-");
+    lv_obj_t *lbm = ui_label(bm, &font_inter_24, COL_IVORY, "-");
     lv_obj_center(lbm);
 
     lv_obj_t *bp = lv_button_create(p);
     lv_obj_set_size(bp, 90, 56);
     lv_obj_set_pos(bp, 350, 396);
     lv_obj_set_style_radius(bp, 18, 0);
-    lv_obj_set_style_bg_color(bp, lv_color_hex(0x1C1B19), 0);
+    lv_obj_set_style_bg_color(bp, lv_color_hex(COL_SURFACE), 0);
     lv_obj_set_style_bg_opa(bp, LV_OPA_COVER, 0);
     lv_obj_set_style_shadow_width(bp, 0, 0);
     lv_obj_add_event_cb(bp, on_music_btn, LV_EVENT_CLICKED, "volume_mais");
-    lv_obj_t *lbp = make_lbl(bp, &font_inter_24, 0xF3EEE6, "+");
+    lv_obj_t *lbp = ui_label(bp, &font_inter_24, COL_IVORY, "+");
     lv_obj_center(lbp);
 }
 
@@ -522,7 +499,7 @@ void extras_home_ui_open(void)
 {
     lv_obj_t *p = begin_screen("Casa", 1);
 
-    lv_obj_t *sub = make_lbl(p, &font_inter_20, 0xAAA6A0, s_home_msg);
+    lv_obj_t *sub = ui_label(p, &font_inter_20, COL_MUTED, s_home_msg);
     lv_obj_set_size(sub, 424, 28);
     lv_label_set_long_mode(sub, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_pos(sub, 28, 80);
@@ -532,17 +509,17 @@ void extras_home_ui_open(void)
         lv_obj_set_size(row, 424, 92);
         lv_obj_set_pos(row, 28, 120 + i * 108);
         lv_obj_set_style_radius(row, 20, 0);
-        lv_obj_set_style_bg_color(row, lv_color_hex(0x1C1B19), 0);
+        lv_obj_set_style_bg_color(row, lv_color_hex(COL_SURFACE), 0);
         lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
         lv_obj_set_style_border_width(row, 1, 0);
-        lv_obj_set_style_border_color(row, lv_color_hex(s_devs[i].on ? 0xE99A3D : 0x33312E), 0);
+        lv_obj_set_style_border_color(row, lv_color_hex(s_devs[i].on ? COL_AMBER : COL_DIVIDER), 0);
         lv_obj_set_style_shadow_width(row, 0, 0);
         lv_obj_add_event_cb(row, on_home_row, LV_EVENT_CLICKED, (void *)(intptr_t)i);
 
-        lv_obj_t *nm = make_lbl(row, &font_inter_24, 0xF3EEE6, s_devs[i].name);
+        lv_obj_t *nm = ui_label(row, &font_inter_24, COL_IVORY, s_devs[i].name);
         lv_obj_align(nm, LV_ALIGN_LEFT_MID, 14, 0);
 
-        lv_obj_t *st = make_lbl(row, &font_inter_20, s_devs[i].on ? 0xE99A3D : 0xAAA6A0,
+        lv_obj_t *st = ui_label(row, &font_inter_20, s_devs[i].on ? COL_AMBER : COL_MUTED,
                                 s_devs[i].on ? "Ligado" : "Desligado");
         lv_obj_align(st, LV_ALIGN_RIGHT_MID, -14, 0);
     }
@@ -552,7 +529,7 @@ void extras_web_ui_open(void)
 {
     lv_obj_t *p = begin_screen("Pesquisa", 2);
 
-    lv_obj_t *q = make_lbl(p, &font_inter_24, 0xE99A3D, s_web_query);
+    lv_obj_t *q = ui_label(p, &font_inter_24, COL_AMBER, s_web_query);
     lv_obj_set_width(q, 424);
     lv_label_set_long_mode(q, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_pos(q, 28, 86);
@@ -563,13 +540,13 @@ void extras_web_ui_open(void)
     lv_obj_set_pos(sc, 28, 128);
     lv_obj_set_scroll_dir(sc, LV_DIR_VER);
 
-    lv_obj_t *body = make_lbl(sc, &font_inter_20, 0xF3EEE6, s_web_summary);
+    lv_obj_t *body = ui_label(sc, &font_inter_20, COL_IVORY, s_web_summary);
     lv_obj_set_width(body, 412);
     lv_label_set_long_mode(body, LV_LABEL_LONG_MODE_WRAP);
 
     char src[96];
     snprintf(src, sizeof(src), "Fonte: %s", s_web_source);
-    lv_obj_t *sf = make_lbl(p, &font_inter_20, 0xAAA6A0, src);
+    lv_obj_t *sf = ui_label(p, &font_inter_20, COL_MUTED, src);
     lv_obj_align(sf, LV_ALIGN_BOTTOM_LEFT, 28, -26);
 }
 

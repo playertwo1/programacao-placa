@@ -344,23 +344,19 @@ static char *build_instructions(bool with_tools)
         localtime_r(&now, &tm);
         strftime(when, sizeof(when), " Agora são %H:%M de %d/%m/%Y (horário de Brasília).", &tm);
     }
-    char *tasks_ctx = heap_caps_malloc(640, MALLOC_CAP_SPIRAM);
-    char *alarms_ctx = heap_caps_malloc(512, MALLOC_CAP_SPIRAM);
-    char *weather_ctx = heap_caps_malloc(256, MALLOC_CAP_SPIRAM);
-    char *mem_ctx = heap_caps_malloc(MEMORY_CTX_MAX, MALLOC_CAP_SPIRAM);
+    struct {
+        char tarefas[640], alarmes[512], clima[256], memoria[MEMORY_CTX_MAX];
+    } *ctx = heap_caps_malloc(sizeof(*ctx), MALLOC_CAP_SPIRAM);
     char *instr = heap_caps_malloc(3200, MALLOC_CAP_SPIRAM);
-    if (!tasks_ctx || !alarms_ctx || !weather_ctx || !mem_ctx || !instr) {
-        free(tasks_ctx);
-        free(alarms_ctx);
-        free(weather_ctx);
-        free(mem_ctx);
+    if (!ctx || !instr) {
+        free(ctx);
         free(instr);
         return NULL;
     }
-    tasks_format_for_prompt(tasks_ctx, 640);
-    alarms_format_for_prompt(alarms_ctx, 512);
-    weather_format_for_prompt(weather_ctx, 256);
-    memory_format_for_prompt(mem_ctx, MEMORY_CTX_MAX);
+    tasks_format_for_prompt(ctx->tarefas, 640);
+    alarms_format_for_prompt(ctx->alarmes, 512);
+    weather_format_for_prompt(ctx->clima, 256);
+    memory_format_for_prompt(ctx->memoria, MEMORY_CTX_MAX);
     const char *persona = persona_card_for(mochi_get_character());
     snprintf(instr, 3200,
              "%s Fale sempre em português do Brasil, em 1 a 3 frases curtas (no máximo 6 só quando "
@@ -373,11 +369,8 @@ static char *build_instructions(bool with_tools)
                    "pesquisar_web, controlar_casa, controlar_musica e buscar_memoria quando o usuário pedir "
                    "ou perguntar sobre conversas e fatos antigos."
                  : "",
-             weather_ctx, tasks_ctx, alarms_ctx, mem_ctx);
-    free(tasks_ctx);
-    free(alarms_ctx);
-    free(weather_ctx);
-    free(mem_ctx);
+             ctx->clima, ctx->tarefas, ctx->alarmes, ctx->memoria);
+    free(ctx);
     return instr;
 }
 

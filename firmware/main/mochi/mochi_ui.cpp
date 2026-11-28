@@ -1,3 +1,4 @@
+#include "ui_common.h"
 #include "mochi_ui.h"
 
 #include <algorithm>
@@ -940,9 +941,9 @@ void sync_showcase_ui()
     lv_label_set_text(s_lbl_state, kStates[st_idx].title);
     for (int i = 0; i < 5; ++i) {
         const bool active = (i == st_idx);
-        lv_obj_set_style_bg_color(s_state_btns[i], active ? lv_color_hex(0xE99A3D) : lv_color_hex(0x1C1B19), 0);
-        lv_obj_set_style_border_color(s_state_btns[i], active ? lv_color_hex(0xE99A3D) : lv_color_hex(0x33312E), 0);
-        lv_obj_set_style_text_color(s_state_lbls[i], active ? lv_color_black() : lv_color_hex(0xAAA6A0), 0);
+        lv_obj_set_style_bg_color(s_state_btns[i], active ? lv_color_hex(COL_AMBER) : lv_color_hex(COL_SURFACE), 0);
+        lv_obj_set_style_border_color(s_state_btns[i], active ? lv_color_hex(COL_AMBER) : lv_color_hex(COL_DIVIDER), 0);
+        lv_obj_set_style_text_color(s_state_lbls[i], active ? lv_color_black() : lv_color_hex(COL_MUTED), 0);
     }
 }
 
@@ -972,31 +973,6 @@ void on_state_btn(lv_event_t *e)
 {
     const int idx = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
     mochi_showcase_set(0, static_cast<mochi_face_state_t>(idx));
-}
-
-lv_obj_t *make_button(lv_obj_t *parent, int w, int h, int radius,
-                      lv_color_t bg, lv_color_t border, const lv_font_t *font,
-                      const char *txt, lv_color_t txt_color,
-                      lv_event_cb_t cb, void *user_data, lv_obj_t **out_label = nullptr)
-{
-    lv_obj_t *b = lv_button_create(parent);
-    lv_obj_set_size(b, w, h);
-    lv_obj_set_style_radius(b, radius, 0);
-    lv_obj_set_style_bg_color(b, bg, 0);
-    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(b, 1, 0);
-    lv_obj_set_style_border_color(b, border, 0);
-    lv_obj_set_style_shadow_width(b, 0, 0);
-    lv_obj_set_style_pad_all(b, 0, 0);
-    lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, user_data);
-
-    lv_obj_t *l = lv_label_create(b);
-    lv_obj_set_style_text_font(l, font, 0);
-    lv_obj_set_style_text_color(l, txt_color, 0);
-    lv_label_set_text(l, txt);
-    lv_obj_center(l);
-    if (out_label) *out_label = l;
-    return b;
 }
 
 }  // namespace
@@ -1157,30 +1133,24 @@ void mochi_showcase_open(const lv_font_t *font_title, const lv_font_t *font_smal
     s_dsc.data_size = static_cast<uint32_t>(kShowW) * kShowH * sizeof(uint16_t);
     s_dsc.data = reinterpret_cast<const uint8_t *>(s_fb);
 
-    s_panel = lv_obj_create(lv_layer_top());
-    lv_obj_remove_style_all(s_panel);
-    lv_obj_set_size(s_panel, 480, 480);
-    lv_obj_set_style_bg_color(s_panel, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(s_panel, LV_OPA_COVER, 0);
+    s_panel = ui_panel_fullscreen(lv_layer_top());
     lv_obj_set_clickable(s_panel, true);
     lv_obj_set_scrollable(s_panel, false);
 
     s_lbl_title = lv_label_create(s_panel);
     lv_obj_set_style_text_font(s_lbl_title, f_title, 0);
-    lv_obj_set_style_text_color(s_lbl_title, lv_color_hex(0xF3EEE6), 0);
+    lv_obj_set_style_text_color(s_lbl_title, lv_color_hex(COL_IVORY), 0);
     lv_label_set_text(s_lbl_title, "Mochi");
     lv_obj_set_pos(s_lbl_title, 22, 16);
 
     s_lbl_state = lv_label_create(s_panel);
     lv_obj_set_style_text_font(s_lbl_state, f_small, 0);
-    lv_obj_set_style_text_color(s_lbl_state, lv_color_hex(0xE99A3D), 0);
+    lv_obj_set_style_text_color(s_lbl_state, lv_color_hex(COL_AMBER), 0);
     lv_obj_set_pos(s_lbl_state, 22, 52);
 
-    lv_obj_t *btn_close = make_button(
-        s_panel, 96, 46, 23,
-        lv_color_hex(0x1C1B19), lv_color_hex(0x33312E), f_small,
-        "Voltar", lv_color_hex(0xE99A3D),
+    lv_obj_t *btn_close = ui_button(s_panel, 96, 46, 23, COL_SURFACE, COL_DIVIDER, 1, f_small, COL_AMBER, "Voltar",
         on_close, nullptr);
+    lv_obj_set_style_pad_all(btn_close, 0, 0);
     lv_obj_align(btn_close, LV_ALIGN_TOP_RIGHT, -16, 16);
 
     lv_obj_t *row1 = lv_obj_create(s_panel);
@@ -1191,12 +1161,10 @@ void mochi_showcase_open(const lv_font_t *font_title, const lv_font_t *font_smal
     lv_obj_set_flex_align(row1, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
     for (int i = 0; i < 3; ++i) {
-        s_state_btns[i] = make_button(
-            row1, 140, 46, 14,
-            lv_color_hex(0x1C1B19), lv_color_hex(0x33312E), f_small,
-            kStates[i].button, lv_color_hex(0xAAA6A0),
-            on_state_btn, reinterpret_cast<void *>(static_cast<intptr_t>(i)),
-            &s_state_lbls[i]);
+        s_state_btns[i] = ui_button(row1, 140, 46, 14, COL_SURFACE, COL_DIVIDER, 1, f_small, COL_MUTED, kStates[i].button,
+            on_state_btn, reinterpret_cast<void *>(static_cast<intptr_t>(i)));
+        lv_obj_set_style_pad_all(s_state_btns[i], 0, 0);
+        s_state_lbls[i] = lv_obj_get_child(s_state_btns[i], 0);
     }
 
     lv_obj_t *row2 = lv_obj_create(s_panel);
@@ -1207,12 +1175,10 @@ void mochi_showcase_open(const lv_font_t *font_title, const lv_font_t *font_smal
     lv_obj_set_flex_align(row2, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
     for (int i = 3; i < 5; ++i) {
-        s_state_btns[i] = make_button(
-            row2, 140, 46, 14,
-            lv_color_hex(0x1C1B19), lv_color_hex(0x33312E), f_small,
-            kStates[i].button, lv_color_hex(0xAAA6A0),
-            on_state_btn, reinterpret_cast<void *>(static_cast<intptr_t>(i)),
-            &s_state_lbls[i]);
+        s_state_btns[i] = ui_button(row2, 140, 46, 14, COL_SURFACE, COL_DIVIDER, 1, f_small, COL_MUTED, kStates[i].button,
+            on_state_btn, reinterpret_cast<void *>(static_cast<intptr_t>(i)));
+        lv_obj_set_style_pad_all(s_state_btns[i], 0, 0);
+        s_state_lbls[i] = lv_obj_get_child(s_state_btns[i], 0);
     }
 
     s_img = lv_image_create(s_panel);

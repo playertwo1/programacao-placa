@@ -1,3 +1,4 @@
+#include "ui_common.h"
 #include "settings_ui.h"
 
 #include <stdio.h>
@@ -51,31 +52,6 @@ void settings_ui_init(void)
 
 int settings_get_brightness(void) { return s_brightness; }
 
-static lv_obj_t *make_lbl(lv_obj_t *parent, const lv_font_t *font, uint32_t hex, const char *txt)
-{
-    lv_obj_t *l = lv_label_create(parent);
-    lv_obj_set_style_text_font(l, font, 0);
-    lv_obj_set_style_text_color(l, lv_color_hex(hex), 0);
-    lv_label_set_text(l, txt);
-    return l;
-}
-
-static void add_back_btn(lv_obj_t *parent, lv_event_cb_t cb)
-{
-    lv_obj_t *b = lv_button_create(parent);
-    lv_obj_set_size(b, 108, 42);
-    lv_obj_align(b, LV_ALIGN_TOP_RIGHT, -22, 12);
-    lv_obj_set_style_bg_color(b, lv_color_hex(0x1C1B19), 0);
-    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(b, 1, 0);
-    lv_obj_set_style_border_color(b, lv_color_hex(0x33312E), 0);
-    lv_obj_set_style_radius(b, 21, 0);
-    lv_obj_set_style_shadow_width(b, 0, 0);
-    lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *l = make_lbl(b, &font_inter_20, 0xE99A3D, "Voltar");
-    lv_obj_center(l);
-}
-
 static void close_av_panel(void)
 {
     if (s_av_panel) lv_obj_delete(s_av_panel);
@@ -127,31 +103,27 @@ static void add_step_btn(lv_obj_t *parent, const char *txt, int x, int y, lv_eve
     lv_obj_t *b = lv_button_create(parent);
     lv_obj_set_size(b, 120, 56);
     lv_obj_set_pos(b, x, y);
-    lv_obj_set_style_bg_color(b, lv_color_hex(0x1C1B19), 0);
+    lv_obj_set_style_bg_color(b, lv_color_hex(COL_SURFACE), 0);
     lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(b, 1, 0);
-    lv_obj_set_style_border_color(b, lv_color_hex(0x33312E), 0);
+    lv_obj_set_style_border_color(b, lv_color_hex(COL_DIVIDER), 0);
     lv_obj_set_style_radius(b, 14, 0);
     lv_obj_set_style_shadow_width(b, 0, 0);
     lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, (void *)(intptr_t)delta);
-    lv_obj_t *l = make_lbl(b, &font_inter_24, 0xE99A3D, txt);
+    lv_obj_t *l = ui_label(b, &font_inter_24, COL_AMBER, txt);
     lv_obj_center(l);
 }
 
 static void open_av_panel(void)
 {
     close_av_panel();
-    s_av_panel = lv_obj_create(lv_layer_top());
-    lv_obj_remove_style_all(s_av_panel);
-    lv_obj_set_size(s_av_panel, 480, 480);
-    lv_obj_set_style_bg_color(s_av_panel, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(s_av_panel, LV_OPA_COVER, 0);
+    s_av_panel = ui_panel_fullscreen(lv_layer_top());
     lv_obj_add_flag(s_av_panel, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(s_av_panel, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t *t = make_lbl(s_av_panel, &font_inter_36, 0xF3EEE6, "Som e Brilho");
+    lv_obj_t *t = ui_label(s_av_panel, &font_inter_36, COL_IVORY, "Som e Brilho");
     lv_obj_set_pos(t, 24, 12);
-    add_back_btn(s_av_panel, on_av_back);
+    ui_back_button(s_av_panel, 108, 42, -22, 12, on_av_back);
 
     lv_obj_t *c1 = lv_obj_create(s_av_panel);
     lv_obj_remove_style_all(c1);
@@ -161,8 +133,8 @@ static void open_av_panel(void)
     lv_obj_set_style_bg_color(c1, lv_color_hex(0x161412), 0);
     lv_obj_set_style_bg_opa(c1, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(c1, 1, 0);
-    lv_obj_set_style_border_color(c1, lv_color_hex(0x33312E), 0);
-    s_vol_lbl = make_lbl(c1, &font_inter_24, 0xF3EEE6, "");
+    lv_obj_set_style_border_color(c1, lv_color_hex(COL_DIVIDER), 0);
+    s_vol_lbl = ui_label(c1, &font_inter_24, COL_IVORY, "");
     lv_obj_set_pos(s_vol_lbl, 20, 16);
     add_step_btn(c1, "- 10%", 20, 62, on_vol_delta, -10);
     add_step_btn(c1, "+ 10%", 292, 62, on_vol_delta, 10);
@@ -175,8 +147,8 @@ static void open_av_panel(void)
     lv_obj_set_style_bg_color(c2, lv_color_hex(0x161412), 0);
     lv_obj_set_style_bg_opa(c2, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(c2, 1, 0);
-    lv_obj_set_style_border_color(c2, lv_color_hex(0x33312E), 0);
-    s_bri_lbl = make_lbl(c2, &font_inter_24, 0xF3EEE6, "");
+    lv_obj_set_style_border_color(c2, lv_color_hex(COL_DIVIDER), 0);
+    s_bri_lbl = ui_label(c2, &font_inter_24, COL_IVORY, "");
     lv_obj_set_pos(s_bri_lbl, 20, 16);
     add_step_btn(c2, "- 10%", 20, 62, on_bri_delta, -10);
     add_step_btn(c2, "+ 10%", 292, 62, on_bri_delta, 10);
@@ -208,16 +180,16 @@ static void add_item_card(lv_obj_t *parent, const char *title, const char *sub,
     lv_obj_set_style_bg_color(card, lv_color_hex(0x161412), 0);
     lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(card, 1, 0);
-    lv_obj_set_style_border_color(card, lv_color_hex(0x33312E), 0);
+    lv_obj_set_style_border_color(card, lv_color_hex(COL_DIVIDER), 0);
     lv_obj_add_event_cb(card, cb, LV_EVENT_CLICKED, NULL);
 
-    lv_obj_t *tl = make_lbl(card, &font_inter_24, 0xF3EEE6, title);
+    lv_obj_t *tl = ui_label(card, &font_inter_24, COL_IVORY, title);
     lv_obj_set_pos(tl, 16, 4);
 
-    lv_obj_t *sl = make_lbl(card, &font_inter_20, sub_color, sub);
+    lv_obj_t *sl = ui_label(card, &font_inter_20, sub_color, sub);
     lv_obj_set_pos(sl, 16, 30);
 
-    lv_obj_t *ch = make_lbl(card, &font_inter_24, 0x85817B, ">");
+    lv_obj_t *ch = ui_label(card, &font_inter_24, 0x85817B, ">");
     lv_obj_align(ch, LV_ALIGN_RIGHT_MID, -16, 0);
 }
 
@@ -226,19 +198,15 @@ void settings_ui_open(void)
     if (s_panel) settings_ui_close();
     close_av_panel();
 
-    s_panel = lv_obj_create(lv_layer_top());
-    lv_obj_remove_style_all(s_panel);
-    lv_obj_set_size(s_panel, 480, 480);
-    lv_obj_set_style_bg_color(s_panel, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(s_panel, LV_OPA_COVER, 0);
+    s_panel = ui_panel_fullscreen(lv_layer_top());
     lv_obj_add_flag(s_panel, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(s_panel, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t *t = make_lbl(s_panel, &font_inter_36, 0xF3EEE6, "Configurações");
+    lv_obj_t *t = ui_label(s_panel, &font_inter_36, COL_IVORY, "Configurações");
     lv_obj_set_pos(t, 24, 8);
-    lv_obj_t *sub = make_lbl(s_panel, &font_inter_20, 0xAAA6A0, "Ajustes do sistema e conexões");
+    lv_obj_t *sub = ui_label(s_panel, &font_inter_20, COL_MUTED, "Ajustes do sistema e conexões");
     lv_obj_set_pos(sub, 24, 52);
-    add_back_btn(s_panel, on_back);
+    ui_back_button(s_panel, 108, 42, -22, 12, on_back);
 
     char wifi_sub[64];
     char ssid[33] = "";
@@ -259,8 +227,8 @@ void settings_ui_open(void)
     if (sdcard_is_mounted()) strlcpy(sd_sub, "Cartão montado · OK", sizeof(sd_sub));
     else snprintf(sd_sub, sizeof(sd_sub), "Cartão · %s", sdcard_status_short());
 
-    add_item_card(s_panel, "Wi-Fi e Portal", wifi_sub, w_ok ? 0xE99A3D : 0x85817B, 86, on_wifi);
-    add_item_card(s_panel, "Pareamento (QR)", pair_sub, paired ? 0xE99A3D : 0x85817B, 148, on_pair);
+    add_item_card(s_panel, "Wi-Fi e Portal", wifi_sub, w_ok ? COL_AMBER : 0x85817B, 86, on_wifi);
+    add_item_card(s_panel, "Pareamento (QR)", pair_sub, paired ? COL_AMBER : 0x85817B, 148, on_pair);
     add_item_card(s_panel, "Personagem", "Escolher mascote e reações", 0x85817B, 210, on_char);
     add_item_card(s_panel, "Som e Brilho", av_sub, 0x85817B, 272, on_av);
     add_item_card(s_panel, "Tarefas e Alarmes", "Gerenciar lembretes e sync", 0x85817B, 334, on_tasks);

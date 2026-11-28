@@ -1,5 +1,6 @@
 // Interface principal 480x480 estilo Segunda Mente: descanso, estados do assistente,
 // erros e navegação automática, usando o rosto animado mochi e a lista de tarefas.
+#include "ui_common.h"
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -35,12 +36,6 @@
 #include "weather.h"
 #include "wifi_ui.h"
 
-#define COL_BG      0x000000
-#define COL_SURFACE 0x1C1B19
-#define COL_IVORY   0xF3EEE6
-#define COL_MUTED   0xAAA6A0
-#define COL_DIVIDER 0x33312E
-#define COL_AMBER   0xE99A3D
 
 #define AUTO_DONE_US  10000000LL
 #define AUTO_ERROR_US 15000000LL
@@ -127,34 +122,12 @@ static EXT_RAM_BSS_ATTR char s_heard[512], s_answer[2048], s_last_body[2048];
 
 static void refresh_ui(lv_timer_t *t);
 
-static lv_obj_t *make_label(lv_obj_t *parent, const lv_font_t *font, uint32_t hex)
-{
-    lv_obj_t *l = lv_label_create(parent);
-    lv_obj_set_style_text_font(l, font, 0);
-    lv_obj_set_style_text_color(l, lv_color_hex(hex), 0);
-    return l;
-}
-
 static lv_obj_t *make_view(lv_obj_t *scr)
 {
-    lv_obj_t *v = lv_obj_create(scr);
-    lv_obj_remove_style_all(v);
-    lv_obj_set_size(v, 480, 480);
+    lv_obj_t *v = ui_panel_fullscreen(scr);
     lv_obj_set_pos(v, 0, 0);
-    lv_obj_set_style_bg_color(v, lv_color_hex(COL_BG), 0);
-    lv_obj_set_style_bg_opa(v, LV_OPA_COVER, 0);
     lv_obj_set_scrollable(v, false);
     return v;
-}
-
-static void make_divider(lv_obj_t *parent, int x, int y, int w)
-{
-    lv_obj_t *d = lv_obj_create(parent);
-    lv_obj_remove_style_all(d);
-    lv_obj_set_size(d, w, 1);
-    lv_obj_set_pos(d, x, y);
-    lv_obj_set_style_bg_color(d, lv_color_hex(COL_DIVIDER), 0);
-    lv_obj_set_style_bg_opa(d, LV_OPA_COVER, 0);
 }
 
 static void set_visible(lv_obj_t *obj, bool visible)
@@ -240,16 +213,7 @@ static void poll_hold_inputs(void)
                 ESP_LOGI(TAG, "GPIO18 pressionado");
                 if (hub_pedido_pendente()) inicio_panico = esp_timer_get_time();
                 else if (!wifi_ui_is_open()) {
-                    if (tasks_ui_is_open()) tasks_ui_close();
-                    if (alarms_ui_is_open()) alarms_ui_close();
-                    if (mochi_showcase_is_open()) mochi_showcase_close();
-                    if (sdcard_ui_is_open()) sdcard_ui_close();
-                    hub_jobs_fechar();
-                    if (hub_usage_ui_is_open()) hub_usage_ui_close();
-                    if (hub_agent_ui_is_open()) hub_agent_ui_close();
-                    if (hub_pair_ui_is_open()) hub_pair_ui_close();
-                    if (notif_ui_is_open()) notif_ui_close();
-                    if (extras_ui_is_open()) extras_ui_close_all();
+                    ui_close_all_overlays();
                     begin_hold_talk(HOLD_BTN, NULL);
                 }
             } else {
@@ -596,7 +560,7 @@ static void add_chat_bubble(const char *text, bool is_user)
     lv_obj_set_style_pad_ver(bubble, 11, 0);
     lv_obj_set_style_pad_hor(bubble, 15, 0);
 
-    lv_obj_t *lbl = make_label(bubble, &font_inter_20, COL_IVORY);
+    lv_obj_t *lbl = ui_label(bubble, &font_inter_20, COL_IVORY, NULL);
     lv_label_set_text(lbl, text);
     lv_obj_set_style_max_width(lbl, 336, 0);
     lv_label_set_long_mode(lbl, LV_LABEL_LONG_MODE_WRAP);
@@ -1030,14 +994,14 @@ static void build_idle_view(lv_obj_t *scr)
     lv_obj_set_style_bg_opa(wifi_btn, LV_OPA_TRANSP, 0);
     lv_obj_add_event_cb(wifi_btn, on_wifi, LV_EVENT_CLICKED, NULL);
 
-    s_wifi = make_label(wifi_btn, &font_inter_20, COL_MUTED);
+    s_wifi = ui_label(wifi_btn, &font_inter_20, COL_MUTED, NULL);
     lv_obj_set_width(s_wifi, 246);
     lv_label_set_long_mode(s_wifi, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_align(s_wifi, LV_ALIGN_LEFT_MID, 0, 0);
 
     s_faixa_descanso = hub_faixa_agentes(top, 134, 5, 209);
 
-    s_batt = make_label(top, &font_inter_20, COL_MUTED);
+    s_batt = ui_label(top, &font_inter_20, COL_MUTED, NULL);
     lv_obj_align(s_batt, LV_ALIGN_RIGHT_MID, 0, 0);
 
     lv_obj_add_flag(s_idle_view, LV_OBJ_FLAG_CLICKABLE);
@@ -1054,10 +1018,10 @@ static void build_idle_view(lv_obj_t *scr)
     lv_obj_add_flag(clock_box, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_EVENT_BUBBLE);
     lv_obj_add_event_cb(clock_box, on_clock_click, LV_EVENT_CLICKED, NULL);
 
-    s_clock = make_label(clock_box, &font_inter_80, COL_IVORY);
-    s_date = make_label(clock_box, &font_inter_24, COL_MUTED);
+    s_clock = ui_label(clock_box, &font_inter_80, COL_IVORY, NULL);
+    s_date = ui_label(clock_box, &font_inter_24, COL_MUTED, NULL);
 
-    s_weather_lbl = make_label(s_idle_view, &font_inter_20, COL_MUTED);
+    s_weather_lbl = ui_label(s_idle_view, &font_inter_20, COL_MUTED, NULL);
     lv_obj_set_size(s_weather_lbl, 432, 26);
     lv_label_set_long_mode(s_weather_lbl, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_style_text_align(s_weather_lbl, LV_TEXT_ALIGN_CENTER, 0);
@@ -1069,7 +1033,7 @@ static void build_active_view(lv_obj_t *scr)
     s_active_view = make_view(scr);
 
     s_faixa_conversa = hub_faixa_agentes(s_active_view, 110, 12, 180);
-    s_act_badge = make_label(s_active_view, &font_inter_24, COL_AMBER);
+    s_act_badge = ui_label(s_active_view, &font_inter_24, COL_AMBER, NULL);
     lv_obj_set_pos(s_act_badge, 26, 16);
 
     s_act_show_mochi_btn = lv_button_create(s_active_view);
@@ -1078,7 +1042,7 @@ static void build_active_view(lv_obj_t *scr)
     lv_obj_set_pos(s_act_show_mochi_btn, 292, 12);
     lv_obj_set_style_bg_opa(s_act_show_mochi_btn, LV_OPA_TRANSP, 0);
     lv_obj_add_event_cb(s_act_show_mochi_btn, on_act_show_mochi, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *sm_lbl = make_label(s_act_show_mochi_btn, &font_inter_20, COL_AMBER);
+    lv_obj_t *sm_lbl = ui_label(s_act_show_mochi_btn, &font_inter_20, COL_AMBER, NULL);
     lv_label_set_text(sm_lbl, "Mostrar Mochi");
     lv_obj_align(sm_lbl, LV_ALIGN_RIGHT_MID, 0, 0);
     set_visible(s_act_show_mochi_btn, false);
@@ -1103,7 +1067,7 @@ static void build_active_view(lv_obj_t *scr)
     lv_obj_add_event_cb(s_act_scroll, on_act_scroll, LV_EVENT_SCROLL, NULL);
     lv_obj_add_event_cb(s_act_scroll, on_act_text_click, LV_EVENT_CLICKED, NULL);
 
-    s_act_body = make_label(s_act_scroll, &font_inter_24, COL_IVORY);
+    s_act_body = ui_label(s_act_scroll, &font_inter_24, COL_IVORY, NULL);
     lv_obj_set_width(s_act_body, 424);
     lv_label_set_long_mode(s_act_body, LV_LABEL_LONG_MODE_WRAP);
     lv_obj_set_style_text_align(s_act_body, LV_TEXT_ALIGN_LEFT, 0);
@@ -1136,7 +1100,7 @@ static void build_active_overlay_buttons(lv_obj_t *scr)
     lv_obj_set_style_border_color(s_act_back_btn, lv_color_hex(COL_DIVIDER), 0);
     lv_obj_set_style_shadow_width(s_act_back_btn, 0, 0);
     lv_obj_add_event_cb(s_act_back_btn, on_act_foot, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *back_lbl = make_label(s_act_back_btn, &font_inter_20, COL_IVORY);
+    lv_obj_t *back_lbl = ui_label(s_act_back_btn, &font_inter_20, COL_IVORY, NULL);
     lv_label_set_text(back_lbl, LV_SYMBOL_LEFT);
     lv_obj_center(back_lbl);
 
@@ -1197,19 +1161,19 @@ static void build_err_view(lv_obj_t *scr)
 {
     s_err_view = make_view(scr);
 
-    s_err_icon = make_label(s_err_view, &font_inter_36, COL_AMBER);
+    s_err_icon = ui_label(s_err_view, &font_inter_36, COL_AMBER, NULL);
     lv_obj_align(s_err_icon, LV_ALIGN_TOP_MID, 0, 66);
 
-    s_err_title = make_label(s_err_view, &font_inter_36, COL_IVORY);
+    s_err_title = ui_label(s_err_view, &font_inter_36, COL_IVORY, NULL);
     lv_obj_align(s_err_title, LV_ALIGN_TOP_MID, 0, 124);
 
-    s_err_msg = make_label(s_err_view, &font_inter_24, COL_MUTED);
+    s_err_msg = ui_label(s_err_view, &font_inter_24, COL_MUTED, NULL);
     lv_obj_set_width(s_err_msg, 416);
     lv_label_set_long_mode(s_err_msg, LV_LABEL_LONG_MODE_WRAP);
     lv_obj_set_style_text_align(s_err_msg, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(s_err_msg, LV_ALIGN_TOP_MID, 0, 184);
 
-    make_divider(s_err_view, 50, 342, 380);
+    ui_divider(s_err_view, 50, 342, 380);
 
     s_err_btn1 = lv_button_create(s_err_view);
     lv_obj_set_size(s_err_btn1, 220, 72);
@@ -1221,7 +1185,7 @@ static void build_err_view(lv_obj_t *scr)
     lv_obj_set_style_shadow_width(s_err_btn1, 0, 0);
     lv_obj_add_event_cb(s_err_btn1, on_err_btn1_press, LV_EVENT_PRESSED, NULL);
     lv_obj_add_event_cb(s_err_btn1, on_err_btn1, LV_EVENT_CLICKED, NULL);
-    s_err_btn1_lbl = make_label(s_err_btn1, &font_inter_20, COL_BG);
+    s_err_btn1_lbl = ui_label(s_err_btn1, &font_inter_20, COL_BG, NULL);
     lv_obj_center(s_err_btn1_lbl);
 
     s_err_btn2 = lv_button_create(s_err_view);
@@ -1234,7 +1198,7 @@ static void build_err_view(lv_obj_t *scr)
     lv_obj_set_style_border_color(s_err_btn2, lv_color_hex(COL_DIVIDER), 0);
     lv_obj_set_style_shadow_width(s_err_btn2, 0, 0);
     lv_obj_add_event_cb(s_err_btn2, on_err_btn2, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *btn2_lbl = make_label(s_err_btn2, &font_inter_20, COL_IVORY);
+    lv_obj_t *btn2_lbl = ui_label(s_err_btn2, &font_inter_20, COL_IVORY, NULL);
     lv_label_set_text(btn2_lbl, "Voltar");
     lv_obj_center(btn2_lbl);
 }
@@ -1252,27 +1216,27 @@ static void build_task_view(lv_obj_t *scr)
     lv_obj_set_style_bg_opa(badge, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(badge, 2, 0);
     lv_obj_set_style_border_color(badge, lv_color_hex(COL_AMBER), 0);
-    lv_obj_t *check = make_label(badge, &font_inter_24, COL_AMBER);
+    lv_obj_t *check = ui_label(badge, &font_inter_24, COL_AMBER, NULL);
     lv_label_set_text(check, LV_SYMBOL_OK);
     lv_obj_center(check);
 
-    lv_obj_t *title = make_label(s_task_view, &font_inter_36, COL_IVORY);
+    lv_obj_t *title = ui_label(s_task_view, &font_inter_36, COL_IVORY, NULL);
     lv_label_set_text(title, "Anotado");
     lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 138);
 
-    s_task_added_title = make_label(s_task_view, &font_inter_24, COL_IVORY);
+    s_task_added_title = ui_label(s_task_view, &font_inter_24, COL_IVORY, NULL);
     lv_obj_set_width(s_task_added_title, 420);
     lv_label_set_long_mode(s_task_added_title, LV_LABEL_LONG_MODE_WRAP);
     lv_obj_set_style_text_align(s_task_added_title, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(s_task_added_title, LV_ALIGN_TOP_MID, 0, 194);
 
-    s_task_added_sub = make_label(s_task_view, &font_inter_20, COL_MUTED);
+    s_task_added_sub = ui_label(s_task_view, &font_inter_20, COL_MUTED, NULL);
     lv_obj_set_width(s_task_added_sub, 420);
     lv_label_set_long_mode(s_task_added_sub, LV_LABEL_LONG_MODE_WRAP);
     lv_obj_set_style_text_align(s_task_added_sub, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(s_task_added_sub, LV_ALIGN_TOP_MID, 0, 262);
 
-    make_divider(s_task_view, 28, 398, 424);
+    ui_divider(s_task_view, 28, 398, 424);
 
     lv_obj_t *b_ver = lv_button_create(s_task_view);
     lv_obj_set_size(b_ver, 148, 58);
@@ -1284,7 +1248,7 @@ static void build_task_view(lv_obj_t *scr)
     lv_obj_set_style_border_color(b_ver, lv_color_hex(COL_AMBER), 0);
     lv_obj_set_style_shadow_width(b_ver, 0, 0);
     lv_obj_add_event_cb(b_ver, on_task_added_view, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *l_ver = make_label(b_ver, &font_inter_20, COL_AMBER);
+    lv_obj_t *l_ver = ui_label(b_ver, &font_inter_20, COL_AMBER, NULL);
     lv_label_set_text(l_ver, "Ver tarefas");
     lv_obj_center(l_ver);
 
@@ -1298,7 +1262,7 @@ static void build_task_view(lv_obj_t *scr)
     lv_obj_set_style_border_color(b_talk, lv_color_hex(COL_DIVIDER), 0);
     lv_obj_set_style_shadow_width(b_talk, 0, 0);
     lv_obj_add_event_cb(b_talk, on_talk_press, LV_EVENT_PRESSED, NULL);
-    lv_obj_t *l_talk = make_label(b_talk, &font_inter_20, COL_IVORY);
+    lv_obj_t *l_talk = ui_label(b_talk, &font_inter_20, COL_IVORY, NULL);
     lv_label_set_text(l_talk, "Segure p/ falar");
     lv_obj_center(l_talk);
 
@@ -1309,7 +1273,7 @@ static void build_task_view(lv_obj_t *scr)
     lv_obj_set_style_bg_color(b_close, lv_color_hex(COL_BG), 0);
     lv_obj_set_style_bg_opa(b_close, LV_OPA_COVER, 0);
     lv_obj_add_event_cb(b_close, on_task_added_close, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *l_close = make_label(b_close, &font_inter_20, COL_MUTED);
+    lv_obj_t *l_close = ui_label(b_close, &font_inter_20, COL_MUTED, NULL);
     lv_label_set_text(l_close, "Fechar");
     lv_obj_center(l_close);
 }
@@ -1318,22 +1282,22 @@ static void build_rem_view(lv_obj_t *scr)
 {
     s_rem_view = make_view(scr);
 
-    s_rem_badge = make_label(s_rem_view, &font_inter_20, COL_AMBER);
+    s_rem_badge = ui_label(s_rem_view, &font_inter_20, COL_AMBER, NULL);
     lv_obj_align(s_rem_badge, LV_ALIGN_TOP_MID, 0, 42);
 
-    s_rem_time = make_label(s_rem_view, &font_inter_80, COL_IVORY);
+    s_rem_time = ui_label(s_rem_view, &font_inter_80, COL_IVORY, NULL);
     lv_obj_align(s_rem_time, LV_ALIGN_TOP_MID, 0, 92);
 
-    s_rem_title = make_label(s_rem_view, &font_inter_36, COL_IVORY);
+    s_rem_title = ui_label(s_rem_view, &font_inter_36, COL_IVORY, NULL);
     lv_obj_set_width(s_rem_title, 424);
     lv_label_set_long_mode(s_rem_title, LV_LABEL_LONG_MODE_WRAP);
     lv_obj_set_style_text_align(s_rem_title, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(s_rem_title, LV_ALIGN_TOP_MID, 0, 206);
 
-    s_rem_sub = make_label(s_rem_view, &font_inter_20, COL_MUTED);
+    s_rem_sub = ui_label(s_rem_view, &font_inter_20, COL_MUTED, NULL);
     lv_obj_align(s_rem_sub, LV_ALIGN_TOP_MID, 0, 296);
 
-    make_divider(s_rem_view, 28, 384, 424);
+    ui_divider(s_rem_view, 28, 384, 424);
 
     lv_obj_t *vdiv = lv_obj_create(s_rem_view);
     lv_obj_remove_style_all(vdiv);
@@ -1349,7 +1313,7 @@ static void build_rem_view(lv_obj_t *scr)
     lv_obj_set_style_bg_color(b_snooze, lv_color_hex(COL_BG), 0);
     lv_obj_set_style_bg_opa(b_snooze, LV_OPA_COVER, 0);
     lv_obj_add_event_cb(b_snooze, on_rem_snooze, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *l_snz = make_label(b_snooze, &font_inter_20, COL_MUTED);
+    lv_obj_t *l_snz = ui_label(b_snooze, &font_inter_20, COL_MUTED, NULL);
     lv_label_set_text(l_snz, "Adiar 10 min");
     lv_obj_center(l_snz);
 
@@ -1360,7 +1324,7 @@ static void build_rem_view(lv_obj_t *scr)
     lv_obj_set_style_bg_color(b_done, lv_color_hex(COL_BG), 0);
     lv_obj_set_style_bg_opa(b_done, LV_OPA_COVER, 0);
     lv_obj_add_event_cb(b_done, on_rem_done, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *l_done = make_label(b_done, &font_inter_24, COL_AMBER);
+    lv_obj_t *l_done = ui_label(b_done, &font_inter_24, COL_AMBER, NULL);
     lv_label_set_text(l_done, "Parar");
     lv_obj_center(l_done);
 }

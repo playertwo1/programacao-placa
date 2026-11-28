@@ -1,4 +1,5 @@
 // Popup de notificação do celular (app/título/corpo) com filtro de apps permitidos.
+#include "ui_common.h"
 #include "notif_ui.h"
 
 #include <stdio.h>
@@ -45,15 +46,6 @@ static bool allowed_notif_app(const char *app)
     return false;
 }
 
-static lv_obj_t *make_lbl(lv_obj_t *parent, const lv_font_t *font, uint32_t hex, const char *txt)
-{
-    lv_obj_t *l = lv_label_create(parent);
-    lv_obj_set_style_text_font(l, font, 0);
-    lv_obj_set_style_text_color(l, lv_color_hex(hex), 0);
-    lv_label_set_text(l, txt);
-    return l;
-}
-
 static void on_notif_close(lv_event_t *e) { (void)e; notif_ui_close(); }
 
 static void notif_ui_open(void)
@@ -66,22 +58,18 @@ static void notif_ui_open(void)
     strlcpy(body, s_notif_body, sizeof(body));
     lock_give();
 
-    s_notif_panel = lv_obj_create(lv_layer_top());
-    lv_obj_remove_style_all(s_notif_panel);
-    lv_obj_set_size(s_notif_panel, 480, 480);
-    lv_obj_set_style_bg_color(s_notif_panel, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(s_notif_panel, LV_OPA_COVER, 0);
+    s_notif_panel = ui_panel_fullscreen(lv_layer_top());
     lv_obj_set_style_border_width(s_notif_panel, 2, 0);
-    lv_obj_set_style_border_color(s_notif_panel, lv_color_hex(0xE99A3D), 0);
+    lv_obj_set_style_border_color(s_notif_panel, lv_color_hex(COL_AMBER), 0);
     lv_obj_add_flag(s_notif_panel, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(s_notif_panel, LV_OBJ_FLAG_SCROLLABLE);
 
     char hdr[48];
     snprintf(hdr, sizeof(hdr), LV_SYMBOL_BELL " Celular · %s", app);
-    make_lbl(s_notif_panel, &font_inter_20, 0xE99A3D, hdr);
+    ui_label(s_notif_panel, &font_inter_20, COL_AMBER, hdr);
     lv_obj_set_pos(lv_obj_get_child(s_notif_panel, 0), 28, 28);
 
-    lv_obj_t *tl = make_lbl(s_notif_panel, &font_inter_36, 0xF3EEE6, title);
+    lv_obj_t *tl = ui_label(s_notif_panel, &font_inter_36, COL_IVORY, title);
     lv_obj_set_width(tl, 424);
     lv_label_set_long_mode(tl, LV_LABEL_LONG_MODE_WRAP);
     lv_obj_set_pos(tl, 28, 78);
@@ -91,11 +79,11 @@ static void notif_ui_open(void)
     lv_obj_set_size(card, 424, 210);
     lv_obj_set_pos(card, 28, 152);
     lv_obj_set_style_radius(card, 20, 0);
-    lv_obj_set_style_bg_color(card, lv_color_hex(0x1C1B19), 0);
+    lv_obj_set_style_bg_color(card, lv_color_hex(COL_SURFACE), 0);
     lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
     lv_obj_set_style_pad_all(card, 20, 0);
 
-    lv_obj_t *bl = make_lbl(card, &font_inter_24, 0xF3EEE6, body);
+    lv_obj_t *bl = ui_label(card, &font_inter_24, COL_IVORY, body);
     lv_obj_set_width(bl, 384);
     lv_label_set_long_mode(bl, LV_LABEL_LONG_MODE_WRAP);
 
@@ -103,11 +91,11 @@ static void notif_ui_open(void)
     lv_obj_set_size(btn, 220, 66);
     lv_obj_align(btn, LV_ALIGN_BOTTOM_MID, 0, -28);
     lv_obj_set_style_radius(btn, 20, 0);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(0xE99A3D), 0);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(COL_AMBER), 0);
     lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
     lv_obj_set_style_shadow_width(btn, 0, 0);
     lv_obj_add_event_cb(btn, on_notif_close, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *okl = make_lbl(btn, &font_inter_20, 0x000000, "Dispensar");
+    lv_obj_t *okl = ui_label(btn, &font_inter_20, 0x000000, "Dispensar");
     lv_obj_center(okl);
 }
 
