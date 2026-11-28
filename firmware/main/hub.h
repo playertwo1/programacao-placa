@@ -89,6 +89,7 @@ void hub_jobs_fechar(void);
 
 void hub_usage_ui_open(void);
 bool hub_usage_ui_preview_ritmo(void);
+bool hub_history_preview(void);
 void hub_usage_ui_close(void);
 bool hub_usage_ui_is_open(void);
 

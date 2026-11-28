@@ -842,7 +842,7 @@ static void handle_line(const char *line)
             usj_printf(ok ? "OK ui usage_forecast_preview\n" : "ERR ui usage_forecast_preview\n");
             return;
         }
-        if (strcmp(m, "sd_info") == 0 || strcmp(m, "usage") == 0 ||
+        if (strcmp(m, "sd_info") == 0 || strcmp(m, "usage") == 0 || strcmp(m, "history") == 0 ||
             strcmp(m, "needs_you_question") == 0 || strcmp(m, "needs_you_permission") == 0 ||
             strcmp(m, "needs_you_private") == 0 || strcmp(m, "agent_turn") == 0 || strcmp(m, "agent_approve") == 0 ||
             strcmp(m, "pair") == 0 || strcmp(m, "notif") == 0 ||
@@ -852,6 +852,9 @@ static void handle_line(const char *line)
             close_all_overlays();
             if (strcmp(m, "sd_info") == 0) sdcard_ui_open();
             else if (strcmp(m, "usage") == 0) hub_usage_ui_open();
+            else if (strcmp(m, "history") == 0) {
+                if (!hub_history_preview()) { usj_printf("ERR history\n"); bsp_display_unlock(); return; }
+            }
             else if (strcmp(m, "needs_you_question") == 0) hub_needs_you_preview(0);
             else if (strcmp(m, "needs_you_permission") == 0) hub_needs_you_preview(1);
             else if (strcmp(m, "needs_you_private") == 0) hub_needs_you_preview(2);

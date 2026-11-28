@@ -1,4 +1,4 @@
-/* Política de atividade e apresentação de ritmo adaptadas do VibePulse.
+/* Atividade, ritmo, alerta e histórico adaptados do VibePulse.
  * https://github.com/niclasvestlund-YT/vibepulse
  * MIT License
  *
@@ -104,6 +104,39 @@ typedef struct {
     unsigned total;
     status_job_t jobs[STATUS_JOBS_MAX];
 } status_agentes_t;
+
+#define HIST_SEMANAS 20
+#define HIST_DIAS 7
+#define HIST_TOTAL (HIST_SEMANAS * HIST_DIAS)
+#define HIST_JSON_MAX (16 * 1024)
+#define HIST_LADO 19
+#define HIST_PASSO 22
+#define HIST_LARGURA (HIST_SEMANAS * HIST_PASSO)
+#define HIST_ALTURA (HIST_DIAS * HIST_PASSO)
+
+typedef struct {
+    int8_t pico, atividade;
+} dia_historico_t;
+
+typedef struct {
+    dia_historico_t dias[HIST_TOTAL];
+    uint16_t semanas_max, dias_max;
+    int16_t pico_medio;
+} provedor_historico_t;
+
+typedef struct {
+    provedor_historico_t provedores[2];
+    int16_t sequencia;
+    bool disponivel, antigo;
+} historico_t;
+
+static EXT_RAM_BSS_ATTR historico_t s_historico, s_historico_previa;
+static EXT_RAM_BSS_ATTR uint16_t s_grade_historico[HIST_LARGURA * HIST_ALTURA];
+static EXT_RAM_BSS_ATTR lv_image_dsc_t s_imagem_historico;
+static EXT_RAM_BSS_ATTR char *s_json_historico_salvo;
+static unsigned s_rev_historico, s_rev_historico_ui;
+static lv_obj_t *s_painel_historico;
+static bool s_historico_codex, s_historico_em_previa;
 
 static EXT_RAM_BSS_ATTR status_agentes_t s_status_agentes;
 static EXT_RAM_BSS_ATTR status_agentes_t s_status_preview;
@@ -450,6 +483,92 @@ static bool consultar_status_agentes(void)
     return ok;
 }
 
+static int numero_historico(const cJSON *objeto, const char *campo, int maximo, int padrao)
+{
+    double valor = cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(objeto, campo));
+    return valor >= 0 && valor <= maximo ? (int)round(valor) : padrao;
+}
+
+static bool ler_historico(const char *json, historico_t *saida)
+{
+    cJSON *raiz = cJSON_ParseWithOpts(json, NULL, true);
+    bool ok = cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(raiz, "v")) == 1 &&
+              cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(raiz, "weeks")) == HIST_SEMANAS;
+    *saida = (historico_t){0};
+    saida->sequencia = numero_historico(raiz, "codingStreakDays", INT16_MAX, -1);
+    saida->antigo = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(raiz, "stale"));
+    for (int p = 0; ok && p < 2; p++) {
+        const cJSON *objeto = cJSON_GetObjectItemCaseSensitive(raiz, p ? "codex" : "claude");
+        const cJSON *dias = cJSON_GetObjectItemCaseSensitive(objeto, "days");
+        if (!cJSON_IsArray(dias) || cJSON_GetArraySize(dias) != HIST_TOTAL) {
+            ok = false;
+            break;
+        }
+        provedor_historico_t *prov = &saida->provedores[p];
+        prov->semanas_max = numero_historico(objeto, "maxWeeks", UINT16_MAX, 0);
+        prov->dias_max = numero_historico(objeto, "maxDays", UINT16_MAX, 0);
+        prov->pico_medio = numero_historico(objeto, "avgPeakPct", 100, -1);
+        int i = 0;
+        const cJSON *dia;
+        cJSON_ArrayForEach(dia, dias) {
+            double pico = cJSON_GetNumberValue(cJSON_GetArrayItem(dia, 0));
+            double atividade = cJSON_GetNumberValue(cJSON_GetArrayItem(dia, 1));
+            if (!cJSON_IsArray(dia) || cJSON_GetArraySize(dia) != 2 ||
+                !(pico >= -1 && pico <= 100 && trunc(pico) == pico) ||
+                !(atividade >= -1 && atividade <= 2 && trunc(atividade) == atividade)) {
+                ok = false;
+                break;
+            }
+            prov->dias[i++] = (dia_historico_t){.pico = (int8_t)pico, .atividade = (int8_t)atividade};
+        }
+    }
+    saida->disponivel = ok;
+    cJSON_Delete(raiz);
+    return ok;
+}
+
+static void publicar_historico(const historico_t *dados)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (memcmp(dados, &s_historico, sizeof(*dados)) != 0) {
+        s_historico = *dados;
+        s_rev_historico++;
+    }
+    xSemaphoreGive(s_lock);
+}
+
+static bool consultar_historico(void)
+{
+    char base[128], url[160];
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    strlcpy(base, s_usage_url[0] ? s_usage_url : s_bridge_url, sizeof(base));
+    xSemaphoreGive(s_lock);
+    if (!base[0]) return false;
+    derive_url_from_usage(base, "/api/max-tracker", url, sizeof(url));
+    char *resp = NULL;
+    int status = http_request_psram(url, HTTP_METHOD_GET, NULL, NULL, NULL, 0, 2200, &resp, HIST_JSON_MAX);
+    historico_t dados;
+    bool ok = status == 200 && resp && ler_historico(resp, &dados);
+    if (ok) {
+        publicar_historico(&dados);
+        if ((!s_json_historico_salvo || strcmp(s_json_historico_salvo, resp)) &&
+            persist_save("max-tracker", resp)) {
+            free(s_json_historico_salvo);
+            s_json_historico_salvo = resp;
+            resp = NULL;
+        }
+    } else {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        if (s_historico.disponivel && !s_historico.antigo) {
+            s_historico.antigo = true;
+            s_rev_historico++;
+        }
+        xSemaphoreGive(s_lock);
+    }
+    free(resp);
+    return ok;
+}
+
 static void poll_usage(void)
 {
     char u_url[160], b_url[128], r_url[128], r_key[128];
@@ -594,6 +713,17 @@ static void hub_task(void *arg)
 
     int64_t proximo_status_us = 0;
     int espera_status_s = 1;
+    int64_t proximo_historico_us = 0;
+    int espera_historico_s = 300;
+    char *cache = persist_load("max-tracker", HIST_JSON_MAX, NULL);
+    historico_t historico_cache;
+    if (cache && ler_historico(cache, &historico_cache)) {
+        historico_cache.antigo = true;
+        publicar_historico(&historico_cache);
+        s_json_historico_salvo = cache;
+    } else {
+        free(cache);
+    }
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(100));
         enviar_decisao();
@@ -615,6 +745,11 @@ static void hub_task(void *arg)
         if (now - last_usage >= 30000000LL) {
             last_usage = now;
             poll_usage();
+        }
+        if (now >= proximo_historico_us) {
+            bool ok = consultar_historico();
+            proximo_historico_us = esp_timer_get_time() + (ok ? 300 : espera_historico_s) * 1000000LL;
+            espera_historico_s = ok ? 300 : LV_MIN(1800, espera_historico_s * 2);
         }
         if (now - last_agenda >= 900000000LL) {
             last_agenda = now;
@@ -1043,6 +1178,41 @@ static void add_quota_row(lv_obj_t *card, const char *lbl, int pct, int reset_mi
     add_segmented_bar(card, pct, y + 25);
 }
 
+static void abrir_historico(bool codex);
+static void fechar_historico(void);
+
+static void gesto_uso(lv_event_t *e)
+{
+    (void)e;
+    if (lv_indev_get_gesture_dir(lv_indev_active()) == LV_DIR_LEFT) {
+        s_historico_em_previa = false;
+        abrir_historico(false);
+    }
+}
+
+static void arrastar_uso(lv_event_t *e)
+{
+    static lv_point_t inicio;
+    lv_point_t ponto;
+    lv_indev_get_point(lv_indev_active(), &ponto);
+    if (lv_event_get_code(e) == LV_EVENT_PRESSED) {
+        inicio = ponto;
+        return;
+    }
+    int deslocamento = inicio.x - ponto.x;
+    if (!s_painel_historico && deslocamento >= 72 && deslocamento > 2 * abs(ponto.y - inicio.y)) {
+        s_historico_em_previa = false;
+        abrir_historico(false);
+    }
+}
+
+static void toque_historico(lv_event_t *e)
+{
+    (void)e;
+    s_historico_em_previa = false;
+    abrir_historico(false);
+}
+
 static void on_usage_back(lv_event_t *e) { (void)e; hub_usage_ui_close(); }
 static void on_open_pair(lv_event_t *e) { (void)e; hub_usage_ui_close(); hub_pair_ui_open(); }
 
@@ -1093,6 +1263,8 @@ static int add_provider_card(lv_obj_t *parent, const char *name, bool stale,
     int altura = 114 + (tem_modelo ? 38 : 0) + (previsao[0] ? 30 : 0);
     lv_obj_set_size(card, 432, altura);
     lv_obj_set_scrollable(card, false);
+    lv_obj_add_event_cb(card, arrastar_uso, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(card, arrastar_uso, LV_EVENT_RELEASED, NULL);
     lv_obj_set_pos(card, 24, y);
     lv_obj_set_style_radius(card, 14, 0);
     lv_obj_set_style_bg_color(card, lv_color_hex(0x161412), 0);
@@ -1157,6 +1329,8 @@ static void renderizar_uso(hub_usage_t u)
     lv_obj_set_size(cartoes, 480, 358);
     lv_obj_set_pos(cartoes, 0, 84);
     lv_obj_set_scroll_dir(cartoes, LV_DIR_VER);
+    lv_obj_add_event_cb(cartoes, arrastar_uso, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(cartoes, arrastar_uso, LV_EVENT_RELEASED, NULL);
     lv_obj_set_scrollbar_mode(cartoes, LV_SCROLLBAR_MODE_AUTO);
 
     int y = add_provider_card(cartoes, "Claude", u.claude_stale,
@@ -1170,12 +1344,18 @@ static void renderizar_uso(hub_usage_t u)
 
     lv_obj_t *pbtn = lv_button_create(s_usage_panel);
     lv_obj_remove_style_all(pbtn);
-    lv_obj_set_size(pbtn, 300, 32);
+    lv_obj_set_size(pbtn, 296, 32);
     lv_obj_align(pbtn, LV_ALIGN_BOTTOM_LEFT, 24, -6);
     lv_obj_add_event_cb(pbtn, on_open_pair, LV_EVENT_CLICKED, NULL);
     char bbuf[64];
     snprintf(bbuf, sizeof(bbuf), "Ponte: %s · Parear", hub_bridge_mode_label());
     make_lbl(pbtn, &font_inter_20, 0xAAA6A0, bbuf);
+    lv_obj_t *hist = lv_button_create(s_usage_panel);
+    lv_obj_remove_style_all(hist);
+    lv_obj_set_size(hist, 128, 36);
+    lv_obj_align(hist, LV_ALIGN_BOTTOM_RIGHT, -18, -4);
+    lv_obj_center(make_lbl(hist, &font_inter_20, 0xE99A3D, "Histórico"));
+    lv_obj_add_event_cb(hist, toque_historico, LV_EVENT_CLICKED, NULL);
     if (rolagem > 0) {
         lv_obj_update_layout(cartoes);
         lv_obj_scroll_to_y(cartoes, rolagem, LV_ANIM_OFF);
@@ -1193,6 +1373,8 @@ static void abrir_uso(hub_usage_t uso, bool previa)
     lv_obj_set_style_bg_opa(s_usage_panel, LV_OPA_COVER, 0);
     lv_obj_set_clickable(s_usage_panel, true);
     lv_obj_set_scrollable(s_usage_panel, false);
+    lv_obj_set_gesture_bubble(s_usage_panel, false);
+    lv_obj_add_event_cb(s_usage_panel, gesto_uso, LV_EVENT_GESTURE, NULL);
     renderizar_uso(uso);
 }
 
@@ -1222,6 +1404,7 @@ bool hub_usage_ui_preview_ritmo(void)
 
 void hub_usage_ui_close(void)
 {
+    fechar_historico();
     if (s_usage_panel) lv_obj_delete(s_usage_panel);
     s_usage_panel = NULL;
     s_faixa_uso = NULL;
@@ -1229,6 +1412,170 @@ void hub_usage_ui_close(void)
 }
 
 bool hub_usage_ui_is_open(void) { return s_usage_panel != NULL; }
+
+static void fechar_historico(void)
+{
+    if (s_painel_historico) lv_obj_delete(s_painel_historico);
+    s_painel_historico = NULL;
+}
+
+static void voltar_historico(lv_event_t *e)
+{
+    (void)e;
+    if (s_historico_codex) abrir_historico(false);
+    else fechar_historico();
+}
+
+static void proximo_historico(lv_event_t *e)
+{
+    (void)e;
+    abrir_historico(true);
+}
+
+static void gesto_historico(lv_event_t *e)
+{
+    lv_dir_t gesto = lv_indev_get_gesture_dir(lv_indev_active());
+    if (gesto == LV_DIR_LEFT && !s_historico_codex) abrir_historico(true);
+    if (gesto == LV_DIR_RIGHT) voltar_historico(e);
+}
+
+static lv_color_t cor_do_dia(dia_historico_t dia, bool codex)
+{
+    static const uint32_t cinzas[] = {0x353538, 0x55555A, 0x797980};
+    if (dia.pico < 0) {
+        return lv_color_hex(dia.atividade < 0 ? 0x171718 : cinzas[dia.atividade]);
+    }
+    if (dia.pico >= 100) return lv_color_hex(0xFA494F);
+    return lv_color_mix(lv_color_hex(codex ? 0x82A9F4 : 0xE99A3D),
+                        lv_color_hex(codex ? 0x223658 : 0x543019),
+                        (uint8_t)(dia.pico * 255 / 100));
+}
+
+static void desenhar_grade(const provedor_historico_t *prov)
+{
+    memset(s_grade_historico, 0, sizeof(s_grade_historico));
+    for (int semana = 0; semana < HIST_SEMANAS; semana++) {
+        for (int dia = 0; dia < HIST_DIAS; dia++) {
+            uint16_t cor = lv_color_to_u16(cor_do_dia(prov->dias[semana * HIST_DIAS + dia], s_historico_codex));
+            for (int y = 0; y < HIST_LADO; y++) {
+                uint16_t *linha = s_grade_historico + (dia * HIST_PASSO + y) * HIST_LARGURA;
+                for (int x = 0; x < HIST_LADO; x++) linha[semana * HIST_PASSO + x] = cor;
+            }
+        }
+    }
+}
+
+static void renderizar_historico(void)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    historico_t hist = s_historico_em_previa ? s_historico_previa : s_historico;
+    s_rev_historico_ui = s_rev_historico;
+    xSemaphoreGive(s_lock);
+
+    lv_obj_clean(s_painel_historico);
+    uint32_t cor = s_historico_codex ? 0x82A9F4 : 0xE99A3D;
+    lv_obj_set_pos(make_lbl(s_painel_historico, &font_inter_36, 0xF3EEE6, "Histórico"), 20, 12);
+    add_back_btn(s_painel_historico, voltar_historico);
+    lv_obj_set_pos(make_lbl(s_painel_historico, &font_inter_24, cor,
+                           s_historico_codex ? "Codex" : "Claude Code"), 20, 65);
+    if (!s_historico_codex) {
+        lv_obj_t *botao = lv_button_create(s_painel_historico);
+        lv_obj_set_pos(botao, 350, 60);
+        lv_obj_set_size(botao, 110, 42);
+        lv_obj_set_style_bg_color(botao, lv_color_hex(0x25272B), 0);
+        lv_obj_center(make_lbl(botao, &font_inter_20, 0x82A9F4, "Codex"));
+        lv_obj_add_event_cb(botao, proximo_historico, LV_EVENT_CLICKED, NULL);
+    }
+
+    if (!hist.disponivel) {
+        lv_obj_center(make_lbl(s_painel_historico, &font_inter_24, 0xAAA6A0, "Sem histórico do PC"));
+        return;
+    }
+    const provedor_historico_t *prov = &hist.provedores[s_historico_codex];
+    lv_obj_set_pos(make_lbl(s_painel_historico, &font_inter_20, 0xAAA6A0,
+                   hist.antigo ? "20 semanas · Último registro" : "20 semanas · Seg a dom"), 20, 103);
+    desenhar_grade(prov);
+    s_imagem_historico = (lv_image_dsc_t){
+        .header = {.magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_RGB565,
+                   .w = HIST_LARGURA, .h = HIST_ALTURA, .stride = HIST_LARGURA * 2},
+        .data_size = sizeof(s_grade_historico),
+        .data = (const uint8_t *)s_grade_historico,
+    };
+    lv_obj_t *grade = lv_image_create(s_painel_historico);
+    lv_image_set_src(grade, &s_imagem_historico);
+    lv_obj_set_pos(grade, 20, 137);
+
+    lv_obj_set_pos(make_lbl(s_painel_historico, &font_inter_20, 0x797980, "Atividade"), 20, 299);
+    lv_obj_set_pos(make_lbl(s_painel_historico, &font_inter_20, cor, "Pico de cota"), 164, 299);
+    lv_obj_set_pos(make_lbl(s_painel_historico, &font_inter_20, 0xFA494F, "100%"), 384, 299);
+
+    static const char *const rotulos[] = {"Dias em sequência", "Semanas no máximo",
+                                         "Pico médio", "Dias no máximo"};
+    int valores[] = {hist.sequencia, prov->semanas_max, prov->pico_medio, prov->dias_max};
+    for (int i = 0; i < 4; i++) {
+        int x = 20 + (i % 2) * 224;
+        int y = 332 + (i / 2) * 68;
+        lv_obj_t *numero = make_lbl(s_painel_historico, &font_inter_24, 0xF3EEE6, "");
+        if (valores[i] < 0) lv_label_set_text(numero, "—");
+        else lv_label_set_text_fmt(numero, "%d%s", valores[i], i == 2 ? "%" : "");
+        lv_obj_set_pos(numero, x, y);
+        lv_obj_set_pos(make_lbl(s_painel_historico, &font_inter_20, 0xAAA6A0, rotulos[i]), x, y + 29);
+    }
+}
+
+static void abrir_historico(bool codex)
+{
+    if (!s_painel_historico) {
+        s_painel_historico = lv_obj_create(lv_layer_top());
+        lv_obj_remove_style_all(s_painel_historico);
+        lv_obj_set_size(s_painel_historico, 480, 480);
+        lv_obj_set_style_bg_color(s_painel_historico, lv_color_black(), 0);
+        lv_obj_set_style_bg_opa(s_painel_historico, LV_OPA_COVER, 0);
+        lv_obj_set_scrollable(s_painel_historico, false);
+        lv_obj_set_gesture_bubble(s_painel_historico, false);
+        lv_obj_add_event_cb(s_painel_historico, gesto_historico, LV_EVENT_GESTURE, NULL);
+    }
+    s_historico_codex = codex;
+    renderizar_historico();
+}
+
+bool hub_history_preview(void)
+{
+    // Fixture max-tracker-live-shape.json adaptado do VibePulse, sob MIT.
+    static const char fixture[] =
+        "{\"v\":1,\"weeks\":20,\"stale\":false,\"codingStreakDays\":2,\"claude\":{\"avgPeakPct\":59.1,\"maxWeeks"
+        "\":1,\"maxDays\":1,\"days\":[[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-"
+        "1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,"
+        "-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1"
+        "],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],"
+        "[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-"
+        "1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,"
+        "-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1"
+        "],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],"
+        "[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-"
+        "1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,"
+        "-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1"
+        "],[-1,-1],[-1,-1],[-1,-1],[16,1],[62,1],[99,1],[47,1],[89,1],[1,1],[100,1],[-1,-1],[-1,-1]"
+        ",[-1,-1],[-1,0],[-1,2],[-1,-1],[-1,-1],[-1,-1],[-1,-1]]},\"codex\":{\"avgPeakPct\":68.3,\"maxWe"
+        "eks\":1,\"maxDays\":1,\"days\":[[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1]"
+        ",[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],["
+        "-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1"
+        ",-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-"
+        "1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1]"
+        ",[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],["
+        "-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1"
+        ",-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-"
+        "1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1]"
+        ",[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],["
+        "-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1"
+        ",-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[33,-"
+        "1],[72,-1],[100,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1],[-1,-1]]}}";
+    if (!ler_historico(fixture, &s_historico_previa)) return false;
+    hub_usage_ui_open();
+    s_historico_em_previa = true;
+    abrir_historico(false);
+    return true;
+}
 
 static void desenhar_pedido(void);
 
@@ -1589,6 +1936,12 @@ void hub_tick_lvgl(void)
         if (!uso_igual(&uso, &s_uso_exibido)) renderizar_uso(uso);
     }
     hub_atualizar_faixa(s_faixa_uso);
+    if (s_painel_historico && !s_historico_em_previa) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        bool mudou = s_rev_historico_ui != s_rev_historico;
+        xSemaphoreGive(s_lock);
+        if (mudou) renderizar_historico();
+    }
     atualizar_pedido();
 }
 
