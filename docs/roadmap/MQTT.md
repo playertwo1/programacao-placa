@@ -1,6 +1,6 @@
 # Etapa: Ligação por MQTT (placa, Lumen e Segunda Mente)
 
-**Estado:** Q1 em andamento (firmware); Q0, Q2 e Q3 não iniciadas. Atualizado em 27/11/2026.
+**Estado:** Q1 em andamento (firmware); Q0 não iniciada; Q2 e Q3 implementadas, aguardando broker. Atualizado em 28/11/2026.
 
 **Objetivo:** placa, Lumen (app `coucou`, Rust/Tauri) e Segunda Mente (app `segundamente`, Flutter) conversam ao mesmo tempo por um broker MQTT na nuvem, dentro e fora de casa, com o conteúdo cifrado. Saem o BLE, o pareamento e a sincronização de tarefas pela rede local e a sala `/v1/bridge` do relay.
 
@@ -12,8 +12,8 @@ Este arquivo é só um índice. Para trabalhar numa fase, leia apenas o document
 |---|---|---|---|---|
 | Q0 | Broker criado, uma credencial por aparelho, publicação e assinatura testadas no PC | CPQ0 | Não iniciada | [Q0 — Broker](mqtt/Q0-BROKER.md) |
 | Q1 | Placa sem BLE, com MQTT: pareamento por QR, tarefas, notificações e mídia | CPQ1 | Em andamento | [Q1 — Placa](mqtt/Q1-PLACA.md) |
-| Q2 | Lumen sincroniza tarefas e recebe comandos de mídia por MQTT; pareamento e sala do relay removidos | CPQ2 | Não iniciada | [Q2 — Lumen](mqtt/Q2-LUMEN.md) |
-| Q3 | Segunda Mente sincroniza tarefas e envia notificações por MQTT; BLE removido do app | CPQ3 | Não iniciada | [Q3 — Segunda Mente](mqtt/Q3-SEGUNDA-MENTE.md) |
+| Q2 | Lumen sincroniza tarefas e recebe comandos de mídia por MQTT; pareamento e sala do relay removidos | CPQ2 | Implementada; CPQ2 real aguarda broker | [Q2 — Lumen](mqtt/Q2-LUMEN.md) |
+| Q3 | Segunda Mente sincroniza tarefas e envia notificações por MQTT; BLE removido do app | CPQ3 | Implementada; CPQ3 real aguarda broker | [Q3 — Segunda Mente](mqtt/Q3-SEGUNDA-MENTE.md) |
 | Q4 | Três aparelhos juntos validados de ponta a ponta; sobras do caminho antigo apagadas | CPQ4 | Condicional a CPQ2 e CPQ3 | [Q4 — Ponta a ponta](mqtt/Q4-PONTA-A-PONTA.md) |
 | Q5 | Uso e agentes por MQTT — **movida para a [P5](vibepulse/P5-QUALQUER-REDE.md)** da etapa [VibePulse](VIBEPULSE.md), que amplia o escopo | CPQ5 | Substituída pela P5 (27/11) | [Q5 — Uso e agentes](mqtt/Q5-USO-E-AGENTES.md) |
 
