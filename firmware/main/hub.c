@@ -63,6 +63,8 @@
 #include "lvgl.h"
 #include "mbedtls/base64.h"
 #include "net.h"
+#include "nav.h"
+#include "settings_ui.h"
 #include "nvs.h"
 #include "portal.h"
 #include "sdkconfig.h"
@@ -74,10 +76,7 @@
 
 static const char *TAG = "hub";
 
-typedef struct {
-    char time[16];
-    char title[64];
-} agenda_ev_t;
+typedef hub_agenda_ev_t agenda_ev_t;
 
 static EXT_RAM_BSS_ATTR char s_usage_url[128];
 static EXT_RAM_BSS_ATTR char s_bridge_url[128];
@@ -114,7 +113,10 @@ typedef struct {
 #define HIST_DIAS 7
 #define HIST_TOTAL (HIST_SEMANAS * HIST_DIAS)
 #define HIST_JSON_MAX (16 * 1024)
-#define HIST_LADO 19
+#define HIST_LADO 16
+#define HIST_PASSO_Y 19
+#define HIST_IMG_W 434
+#define HIST_IMG_H 130
 #define HIST_PASSO 22
 #define HIST_LARGURA (HIST_SEMANAS * HIST_PASSO)
 #define HIST_ALTURA (HIST_DIAS * HIST_PASSO)
@@ -150,7 +152,7 @@ static EXT_RAM_BSS_ATTR bool s_preview_status;
 #else
 #define s_preview_status false
 #endif
-static EXT_RAM_BSS_ATTR lv_obj_t *s_lista_jobs;
+static lv_obj_t *s_painel_agentes;
 
 typedef struct {
     char id[33], hash[65], projeto[65], titulo[97], pergunta[97];
@@ -159,7 +161,7 @@ typedef struct {
     bool codex, aprovar;
 } pedido_t;
 
-typedef enum { CHAMAR, DECIDIR, ENVIANDO, FEITO } etapa_pedido_t;
+typedef enum { CHAMAR, DECIDIR, ENVIANDO, FEITO, VENCIDO } etapa_pedido_t;
 typedef enum { SEM_DECISAO, APROVAR, NEGAR, TERMINAL, PANICO } decisao_t;
 static EXT_RAM_BSS_ATTR pedido_t s_pedido, s_exibido, s_envio;
 static EXT_RAM_BSS_ATTR char s_ultimo_id[33];
@@ -1192,10 +1194,21 @@ bool hub_agenda_idle(char *buf, size_t len)
     return has;
 }
 
+int hub_agenda_get(hub_agenda_ev_t *out, int max)
+{
+    if (!out || max <= 0 || !s_lock) return 0;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    int n = s_agenda_count < max ? s_agenda_count : max;
+    for (int i = 0; i < n; i++) out[i] = s_agenda[i];
+    xSemaphoreGive(s_lock);
+    return n;
+}
+
 bool hub_alert_active(void) { return s_agent_panel != NULL; }
 
 // ---------- UI LVGL ----------
 
+// Jobs ainda válidos (120 s). idade_ms de cada cópia já inclui o tempo desde o recebimento.
 static unsigned jobs_ativos(status_job_t *jobs)
 {
     if (!s_lock || !xSemaphoreTake(s_lock, pdMS_TO_TICKS(5))) return 0;
@@ -1207,15 +1220,17 @@ static unsigned jobs_ativos(status_job_t *jobs)
     unsigned total = 0;
     for (unsigned i = 0; i < status->total; i++) {
         if (idade + status->jobs[i].idade_ms <= STATUS_VALIDADE_MS) {
-            jobs[total++] = status->jobs[i];
+            jobs[total] = status->jobs[i];
+            jobs[total].idade_ms += (uint32_t)idade;
+            total++;
         }
     }
     xSemaphoreGive(s_lock);
     return total;
 }
 
-// Claude em âmbar, Codex em violeta, Antigravity em verde-menta.
-static const uint32_t COR_AGENTE[AGENTES] = {COL_AMBER, 0xBF9AFF, 0x6FD8A8};
+// Claude em âmbar, Codex em lilás, Antigravity em cinza quente.
+static const uint32_t COR_AGENTE[AGENTES] = {COL_AMBER, COL_CODEX, COL_ANTIGRAVITY};
 static const char *const NOME_AGENTE[AGENTES] = {"Claude", "Codex", "Antigravity"};
 
 static uint32_t cor_job(const status_job_t *job)
@@ -1223,72 +1238,496 @@ static uint32_t cor_job(const status_job_t *job)
     return COR_AGENTE[job->provedor < AGENTES ? job->provedor : 0];
 }
 
+// Atividade conhecida do job, ou NULL.
 static const char *atividade_job(const status_job_t *job)
 {
-    if (job->estado == 2) return "Aguardando";
-    if (job->estado == 3) return "Com erro";
+    if (job->estado == 2) return "Esperando";
+    if (job->estado == 3) return NULL;
     if (str_contains_ci(job->atividade, "read")) return "Lendo";
-    if (str_contains_ci(job->atividade, "edit")) return "Editando";
+    if (str_contains_ci(job->atividade, "edit") || str_contains_ci(job->atividade, "write")) return "Editando";
+    if (str_contains_ci(job->atividade, "search") || str_contains_ci(job->atividade, "grep") ||
+        str_contains_ci(job->atividade, "glob")) return "Buscando";
     if (str_contains_ci(job->atividade, "test")) return "Testando";
-    if (str_contains_ci(job->atividade, "build")) return "Compilando";
-    return "Trabalhando";
+    if (str_contains_ci(job->atividade, "build") || str_contains_ci(job->atividade, "compil")) return "Compilando";
+    if (str_contains_ci(job->atividade, "bash") || str_contains_ci(job->atividade, "run") ||
+        str_contains_ci(job->atividade, "exec")) return "Rodando";
+    if (str_contains_ci(job->atividade, "wait")) return "Esperando";
+    return NULL;
 }
 
-void hub_jobs_fechar(void)
+static void texto_idade(uint32_t ms, char *out, size_t len)
 {
-    if (s_lista_jobs) lv_obj_delete(s_lista_jobs);
-    s_lista_jobs = NULL;
+    uint32_t s = ms / 1000;
+    if (s < 60) snprintf(out, len, "há %u s", (unsigned)s);
+    else if (s < 3600) snprintf(out, len, "há %u min", (unsigned)(s / 60));
+    else snprintf(out, len, "há %u h", (unsigned)(s / 3600));
 }
 
-static void ao_fechar_jobs(lv_event_t *e) { (void)e; hub_jobs_fechar(); }
+static void texto_prazo(time_t vence, char *out, size_t len)
+{
+    long r = (long)(vence - time(NULL));
+    if (r < 0) r = 0;
+    snprintf(out, len, "%ld:%02ld", r / 60, r % 60);
+}
 
-static void ao_abrir_jobs(lv_event_t *e)
+static uint32_t hash_texto(uint32_t h, const char *s)
+{
+    while (*s) h = (h ^ (uint8_t)*s++) * 16777619u;
+    return (h ^ 0xFF) * 16777619u;
+}
+
+static lv_obj_t *rotulo_dots(lv_obj_t *pai, const lv_font_t *fonte, uint32_t cor, const char *texto,
+                             int x, int y, int largura)
+{
+    lv_obj_t *l = ui_label(pai, fonte, cor, texto);
+    lv_obj_set_width(l, largura);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_height(l, lv_font_get_line_height(fonte));
+    lv_obj_set_pos(l, x, y);
+    return l;
+}
+
+// Título (24,31) 36 px, subtítulo (24,81) 20 px e divisor em y=114.
+static lv_obj_t *cabecalho_v2(lv_obj_t *pai, const char *titulo, const char *sub, uint32_t cor_sub)
+{
+    rotulo_dots(pai, &font_inter_36, COL_IVORY, titulo, 24, 31, 432);
+    lv_obj_t *s = rotulo_dots(pai, &font_inter_20, cor_sub, sub, 24, 81, 432);
+    ui_divider(pai, 24, 114, 432);
+    return s;
+}
+
+static bool pedido_privado(const pedido_t *p) { return !p->aprovar && !p->pergunta[0]; }
+
+// ---- Agentes (página da faixa) ----
+
+typedef struct {
+    status_job_t jobs[STATUS_JOBS_MAX];
+    unsigned total;
+    bool antigo;
+    fonte_t fonte;
+    bool pedido;
+    pedido_t ped;
+} agentes_vista_t;
+
+static EXT_RAM_BSS_ATTR agentes_vista_t s_vista;
+static lv_obj_t *s_lista_agentes;
+static lv_obj_t *s_ag_contagem;
+static uint32_t s_ag_sig;
+static struct { uint8_t provedor; char projeto[48]; } s_ag_linhas[STATUS_JOBS_MAX];
+
+static lv_obj_t *s_detalhe_agente;
+static lv_obj_t *s_det_contagem;
+static uint8_t s_det_prov;
+static char s_det_proj[48];
+static bool s_det_pushed;
+static uint32_t s_det_sig;
+
+static int rank_estado(uint8_t estado) { return estado == 3 ? 0 : estado == 1 ? 1 : 2; }
+
+static void agentes_coletar(agentes_vista_t *v)
+{
+    memset(v, 0, sizeof(*v));
+    v->total = jobs_ativos(v->jobs);
+    // Erro, trabalhando, sua vez (estável).
+    for (unsigned i = 1; i < v->total; i++) {
+        status_job_t chave = v->jobs[i];
+        unsigned j = i;
+        while (j > 0 && rank_estado(v->jobs[j - 1].estado) > rank_estado(chave.estado)) {
+            v->jobs[j] = v->jobs[j - 1];
+            j--;
+        }
+        v->jobs[j] = chave;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    v->antigo = !s_preview_status && s_status_agentes.recebido_us && fonte_locked() == FONTE_NENHUMA;
+    v->fonte = fonte_locked();
+    pedido_t p = pedido_atual_locked();
+    xSemaphoreGive(s_lock);
+    if (p.id[0] && p.vence > time(NULL)) {
+        v->pedido = true;
+        v->ped = p;
+    }
+}
+
+static const char *texto_fonte(const agentes_vista_t *v)
+{
+    return v->fonte == FONTE_LAN ? "Em casa" : v->fonte == FONTE_MQTT ? "Fora de casa" : "PC desligado";
+}
+
+static void anexar_parte(char *out, size_t len, const char *parte)
+{
+    if (out[0]) strlcat(out, " · ", len);
+    strlcat(out, parte, len);
+}
+
+static void resumo_agentes(const agentes_vista_t *v, char *out, size_t len)
+{
+    unsigned trab = 0, vez = 0, erro = 0;
+    for (unsigned i = 0; i < v->total; i++) {
+        if (v->jobs[i].estado == 1) trab++;
+        else if (v->jobs[i].estado == 2) vez++;
+        else if (v->jobs[i].estado == 3) erro++;
+    }
+    char t[40];
+    out[0] = '\0';
+    if (!v->total && !v->pedido) {
+        strlcpy(out, v->fonte == FONTE_NENHUMA ? "PC desligado" : v->fonte == FONTE_LAN ?
+                "Em casa · PC conectado" : "Fora de casa · PC conectado", len);
+        return;
+    }
+    if (trab) { snprintf(t, sizeof(t), "%u trabalhando", trab); anexar_parte(out, len, t); }
+    if (erro) { snprintf(t, sizeof(t), erro == 1 ? "%u erro" : "%u erros", erro); anexar_parte(out, len, t); }
+    if (vez) { snprintf(t, sizeof(t), "%u sua vez", vez); anexar_parte(out, len, t); }
+    if (v->pedido) anexar_parte(out, len, "1 pedido");
+    anexar_parte(out, len, texto_fonte(v));
+}
+
+static uint32_t assinatura_agentes(const agentes_vista_t *v)
+{
+    uint32_t h = 2166136261u;
+    char t[24];
+    h = hash_texto(h, v->antigo ? "a" : "n");
+    h = hash_texto(h, texto_fonte(v));
+    if (v->pedido) {
+        h = hash_texto(h, v->ped.id);
+        h = hash_texto(h, v->ped.hash);
+        h = hash_texto(h, v->ped.pergunta);
+        h = hash_texto(h, v->ped.titulo);
+        h = hash_texto(h, v->ped.aprovar ? "1" : "0");
+    }
+    for (unsigned i = 0; i < v->total; i++) {
+        const status_job_t *j = &v->jobs[i];
+        t[0] = (char)('0' + j->estado);
+        t[1] = (char)('0' + j->provedor);
+        t[2] = '\0';
+        h = hash_texto(h, t);
+        h = hash_texto(h, j->projeto);
+        const char *a = atividade_job(j);
+        if (a) h = hash_texto(h, a);
+        else {
+            texto_idade(j->idade_ms, t, sizeof(t));
+            h = hash_texto(h, t);
+        }
+    }
+    return h;
+}
+
+static void ao_pedido_agentes(lv_event_t *e)
 {
     (void)e;
-    status_job_t jobs[STATUS_JOBS_MAX];
-    unsigned total = jobs_ativos(jobs);
-    if (!total || s_lista_jobs) return;
+    if (nav_gesture_consumed()) return;
+    hub_pedido_abrir();
+}
 
-    s_lista_jobs = ui_panel_fullscreen(lv_layer_top());
-    lv_obj_remove_flag(s_lista_jobs, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_pos(ui_label(s_lista_jobs, &font_inter_36, COL_IVORY, "Agentes ativos"), 24, 10);
-    ui_back_button(s_lista_jobs, 108, 42, -22, 12, ao_fechar_jobs);
+static void abrir_detalhe_agente(unsigned indice);
 
-    lv_obj_t *lista = lv_obj_create(s_lista_jobs);
-    lv_obj_remove_style_all(lista);
-    lv_obj_set_size(lista, 432, 396);
-    lv_obj_set_pos(lista, 24, 68);
-    lv_obj_set_scroll_dir(lista, LV_DIR_VER);
-    lv_obj_set_flex_flow(lista, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_row(lista, 12, 0);
-    for (unsigned i = 0; i < total; i++) {
-        lv_obj_t *linha = ui_label(lista, &font_inter_20, cor_job(&jobs[i]), "");
-        lv_obj_set_width(linha, 420);
-        lv_label_set_long_mode(linha, LV_LABEL_LONG_MODE_DOTS);
-        lv_label_set_text_fmt(linha, "%s · %s\n%s", NOME_AGENTE[jobs[i].provedor < AGENTES ? jobs[i].provedor : 0],
-                              jobs[i].projeto[0] ? jobs[i].projeto : "Projeto", atividade_job(&jobs[i]));
+static void ao_toque_job(lv_event_t *e)
+{
+    if (nav_gesture_consumed()) return;
+    unsigned i = (unsigned)(uintptr_t)lv_event_get_user_data(e);
+    if (i < STATUS_JOBS_MAX) abrir_detalhe_agente(i);
+}
+
+static lv_obj_t *envoltorio_linha(lv_obj_t *lista, int altura)
+{
+    lv_obj_t *w = lv_obj_create(lista);
+    lv_obj_remove_style_all(w);
+    lv_obj_set_size(w, 432, altura);
+    lv_obj_set_scrollable(w, false);
+    lv_obj_set_clickable(w, false);
+    return w;
+}
+
+static lv_obj_t *cartao_base(lv_obj_t *pai, int y, int altura, uint32_t fundo, uint32_t borda, lv_event_cb_t cb, void *dados)
+{
+    lv_obj_t *c = lv_obj_create(pai);
+    lv_obj_remove_style_all(c);
+    lv_obj_set_size(c, 432, altura);
+    lv_obj_set_pos(c, 0, y);
+    lv_obj_set_style_radius(c, 15, 0);
+    lv_obj_set_style_bg_color(c, lv_color_hex(fundo), 0);
+    lv_obj_set_style_bg_opa(c, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(c, 1, 0);
+    lv_obj_set_style_border_color(c, lv_color_hex(borda), 0);
+    lv_obj_set_style_bg_color(c, lv_color_hex(0x2C2A27), LV_STATE_PRESSED);
+    lv_obj_set_scrollable(c, false);
+    lv_obj_set_clickable(c, true);
+    lv_obj_set_ext_click_area(c, 3);
+    lv_obj_add_event_cb(c, cb, LV_EVENT_CLICKED, dados);
+    return c;
+}
+
+static void estado_job(const status_job_t *j, char *texto, size_t len, uint32_t *cor)
+{
+    if (j->estado == 3) { snprintf(texto, len, LV_SYMBOL_WARNING " Erro"); *cor = COL_RED; }
+    else if (j->estado == 2) { snprintf(texto, len, LV_SYMBOL_PAUSE " Sua vez"); *cor = COL_IVORY; }
+    else { snprintf(texto, len, LV_SYMBOL_PLAY " Trabalhando"); *cor = COL_AMBER; }
+}
+
+static void linha_job(lv_obj_t *lista, const status_job_t *j, unsigned indice, bool antigo)
+{
+    lv_obj_t *w = envoltorio_linha(lista, 80);
+    if (antigo) lv_obj_set_style_opa(w, LV_OPA_60, 0);
+    lv_obj_t *c = cartao_base(w, 2, 74, COL_SURFACE, COL_DIVIDER, ao_toque_job, (void *)(uintptr_t)indice);
+    rotulo_dots(c, &font_inter_24, COL_IVORY, j->projeto[0] ? j->projeto : "Projeto", 12, 6, 380);
+    uint32_t cor_estado;
+    char estado[40];
+    estado_job(j, estado, sizeof(estado), &cor_estado);
+    lv_obj_t *prov = ui_label(c, &font_inter_20, cor_job(j), NOME_AGENTE[j->provedor < AGENTES ? j->provedor : 0]);
+    lv_obj_set_pos(prov, 12, 41);
+    const char *ativ = atividade_job(j);
+    char idade[24];
+    texto_idade(j->idade_ms, idade, sizeof(idade));
+    rotulo_dots(c, &font_inter_20, COL_MUTED, ativ ? ativ : idade, j->provedor == 2 ? 124 : 94, 41, 120);
+    lv_obj_t *st = ui_label(c, &font_inter_20, cor_estado, estado);
+    lv_obj_align(st, LV_ALIGN_TOP_RIGHT, -40, 41);
+    lv_obj_t *ch = ui_label(c, &font_inter_20, COL_MUTED, LV_SYMBOL_RIGHT);
+    lv_obj_align(ch, LV_ALIGN_RIGHT_MID, -14, 0);
+    s_ag_linhas[indice].provedor = j->provedor;
+    strlcpy(s_ag_linhas[indice].projeto, j->projeto, sizeof(s_ag_linhas[indice].projeto));
+}
+
+static void cartao_pedido(lv_obj_t *lista, const agentes_vista_t *v)
+{
+    lv_obj_t *w = envoltorio_linha(lista, 104);
+    lv_obj_t *c = cartao_base(w, 0, 96, 0x21190F, 0x604622, ao_pedido_agentes, NULL);
+    lv_obj_set_ext_click_area(c, 0);
+    lv_obj_set_pos(ui_label(c, &font_inter_24, COL_AMBER, "Precisa de você"), 16, 12);
+    char prazo[16];
+    texto_prazo(v->ped.vence, prazo, sizeof(prazo));
+    s_ag_contagem = ui_label(c, &font_inter_24, COL_AMBER, prazo);
+    lv_obj_align(s_ag_contagem, LV_ALIGN_TOP_RIGHT, -16, 12);
+    const char *previa = pedido_privado(&v->ped) ? "Confira o pedido no PC" :
+                         v->ped.pergunta[0] ? v->ped.pergunta : v->ped.titulo;
+    rotulo_dots(c, &font_inter_20, COL_IVORY, previa, 16, 58, 370);
+    lv_obj_t *ch = ui_label(c, &font_inter_20, COL_AMBER, LV_SYMBOL_RIGHT);
+    lv_obj_align(ch, LV_ALIGN_TOP_RIGHT, -14, 58);
+}
+
+static void renderizar_agentes(void)
+{
+    int rolagem = s_lista_agentes ? lv_obj_get_scroll_y(s_lista_agentes) : 0;
+    lv_obj_clean(s_painel_agentes);
+    s_lista_agentes = s_ag_contagem = NULL;
+    const agentes_vista_t *v = &s_vista;
+    char resumo[96];
+    resumo_agentes(v, resumo, sizeof(resumo));
+    cabecalho_v2(s_painel_agentes, "Agentes", resumo, COL_MUTED);
+
+    if (!v->total && !v->pedido) {
+        // O rosto procedural do Mochi é um singleton na raiz; aqui só texto.
+        lv_obj_t *t = ui_label(s_painel_agentes, &font_inter_24, COL_IVORY, "Nenhum agente agora");
+        lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 248);
+        lv_obj_t *s = ui_label(s_painel_agentes, &font_inter_20, COL_MUTED,
+                               v->fonte == FONTE_NENHUMA ? "Ligue o Lumen no PC para acompanhar"
+                                                         : "Eles aparecem aqui quando começarem");
+        lv_obj_align(s, LV_ALIGN_TOP_MID, 0, 290);
+    } else {
+        lv_obj_t *lista = lv_obj_create(s_painel_agentes);
+        s_lista_agentes = lista;
+        lv_obj_remove_style_all(lista);
+        lv_obj_set_size(lista, 432, 314);
+        lv_obj_set_pos(lista, 24, 122);
+        lv_obj_set_scroll_dir(lista, LV_DIR_VER);
+        lv_obj_set_scrollbar_mode(lista, LV_SCROLLBAR_MODE_OFF);
+        lv_obj_set_flex_flow(lista, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_style_pad_row(lista, 0, 0);
+        if (v->pedido) cartao_pedido(lista, v);
+        for (unsigned i = 0; i < v->total; i++) linha_job(lista, &v->jobs[i], i, v->antigo);
+        if (rolagem > 0) {
+            lv_obj_update_layout(lista);
+            lv_obj_scroll_to_y(lista, rolagem, LV_ANIM_OFF);
+        }
+    }
+    nav_dots_create(s_painel_agentes, NAV_AGENTES, false);
+    s_ag_sig = assinatura_agentes(v);
+}
+
+void hub_agentes_ui_close(void);
+
+// ---- Detalhe de um job ----
+
+static void fechar_detalhe_agente(void)
+{
+    if (s_detalhe_agente) lv_obj_delete(s_detalhe_agente);
+    s_detalhe_agente = NULL;
+    s_det_contagem = NULL;
+}
+
+static void voltar_detalhe_agente(void)
+{
+    s_det_pushed = false;
+    fechar_detalhe_agente();
+}
+
+static void descartar_detalhe_agente(void)
+{
+    fechar_detalhe_agente();
+    if (s_det_pushed) {
+        s_det_pushed = false;
+        nav_pop_back(voltar_detalhe_agente);
     }
 }
 
-// Um número por agente com atividades (Claude, Codex, Antigravity), cada um na
-// sua cor. Agente sem atividade não aparece. Toque abre a lista de agentes.
+static const status_job_t *achar_job_detalhe(const agentes_vista_t *v)
+{
+    for (unsigned i = 0; i < v->total; i++) {
+        if (v->jobs[i].provedor == s_det_prov && !strcmp(v->jobs[i].projeto, s_det_proj)) return &v->jobs[i];
+    }
+    return NULL;
+}
+
+static bool pedido_do_job(const agentes_vista_t *v, const status_job_t *j)
+{
+    return v->pedido && v->ped.projeto[0] && j->provedor < 2 &&
+           v->ped.codex == (j->provedor == 1) && !strcmp(v->ped.projeto, j->projeto);
+}
+
+// Usa s_vista já coletado. Se o job sumiu, volta à lista.
+static void renderizar_detalhe_agente(void)
+{
+    const agentes_vista_t *v = &s_vista;
+    const status_job_t *j = achar_job_detalhe(v);
+    if (!j) {
+        descartar_detalhe_agente();
+        return;
+    }
+    bool com_pedido = pedido_do_job(v, j);
+    char sub[48], idade[24], estado[40], atividade[56], modelo[64], prazo[16] = "";
+    snprintf(sub, sizeof(sub), "%s · %s", texto_fonte(v), v->fonte == FONTE_NENHUMA ? "dados antigos" : "PC conectado");
+    texto_idade(j->idade_ms, idade, sizeof(idade));
+    uint32_t cor_estado;
+    estado_job(j, estado, sizeof(estado), &cor_estado);
+    const char *ativ = atividade_job(j);
+    if (com_pedido) {
+        snprintf(estado, sizeof(estado), LV_SYMBOL_WARNING " Precisa de você");
+        cor_estado = COL_AMBER;
+        texto_prazo(v->ped.vence, prazo, sizeof(prazo));
+    }
+    snprintf(atividade, sizeof(atividade), "%s%s%s", ativ ? ativ : "", ativ ? " · " : "", idade);
+    if (j->modelo[0] && j->esforco[0]) snprintf(modelo, sizeof(modelo), "%s · Esforço %s", j->modelo, j->esforco);
+    else if (j->modelo[0]) snprintf(modelo, sizeof(modelo), "%s", j->modelo);
+    else if (j->esforco[0]) snprintf(modelo, sizeof(modelo), "Modelo não informado · Esforço %s", j->esforco);
+    else snprintf(modelo, sizeof(modelo), "Modelo não informado");
+
+    uint32_t sig = hash_texto(hash_texto(hash_texto(hash_texto(2166136261u, sub), estado), atividade), modelo);
+    sig = hash_texto(sig, j->projeto);
+    sig ^= com_pedido ? 0x9E3779B1u : 0;
+    if (s_detalhe_agente && sig == s_det_sig) {
+        if (s_det_contagem && prazo[0] && strcmp(lv_label_get_text(s_det_contagem), prazo)) {
+            char r[40];
+            snprintf(r, sizeof(r), "Ver pedido · %s", prazo);
+            lv_label_set_text(s_det_contagem, r);
+        }
+        return;
+    }
+    s_det_sig = sig;
+    lv_obj_clean(s_detalhe_agente);
+    s_det_contagem = NULL;
+    cabecalho_v2(s_detalhe_agente, "Detalhe", sub, COL_MUTED);
+    rotulo_dots(s_detalhe_agente, &font_inter_36, COL_IVORY, j->projeto[0] ? j->projeto : "Projeto", 24, 138, 432);
+    lv_obj_set_pos(ui_label(s_detalhe_agente, &font_inter_24, cor_job(j),
+                            NOME_AGENTE[j->provedor < AGENTES ? j->provedor : 0]), 24, 204);
+    rotulo_dots(s_detalhe_agente, &font_inter_24, COL_MUTED, modelo, 24, 246, 432);
+    lv_obj_set_pos(ui_label(s_detalhe_agente, &font_inter_24, cor_estado, estado), 24, 291);
+    rotulo_dots(s_detalhe_agente, &font_inter_24, COL_IVORY, atividade, 24, 336, 432);
+    if (com_pedido) {
+        ui_divider(s_detalhe_agente, 24, 376, 432);
+        lv_obj_t *b = lv_obj_create(s_detalhe_agente);
+        lv_obj_remove_style_all(b);
+        lv_obj_set_size(b, 432, 80);
+        lv_obj_set_pos(b, 24, 380);
+        lv_obj_set_clickable(b, true);
+        lv_obj_add_event_cb(b, ao_pedido_agentes, LV_EVENT_CLICKED, NULL);
+        char r[40];
+        snprintf(r, sizeof(r), "Ver pedido · %s", prazo);
+        s_det_contagem = ui_label(b, &font_inter_24, COL_AMBER, r);
+        lv_obj_center(s_det_contagem);
+    }
+}
+
+static void abrir_detalhe_agente(unsigned indice)
+{
+    if (s_detalhe_agente || !s_painel_agentes) return;
+    s_det_prov = s_ag_linhas[indice].provedor;
+    strlcpy(s_det_proj, s_ag_linhas[indice].projeto, sizeof(s_det_proj));
+    s_detalhe_agente = ui_panel_fullscreen(lv_layer_top());
+    lv_obj_set_scrollable(s_detalhe_agente, false);
+    lv_obj_set_clickable(s_detalhe_agente, true);
+    s_det_pushed = true;
+    nav_push_back(voltar_detalhe_agente);
+    agentes_coletar(&s_vista);
+    s_det_sig = 0;
+    renderizar_detalhe_agente();
+}
+
+static void atualizar_agentes(void)
+{
+    if (!s_painel_agentes) return;
+    agentes_coletar(&s_vista);
+    if (s_detalhe_agente) {
+        renderizar_detalhe_agente();
+        return;
+    }
+    uint32_t sig = assinatura_agentes(&s_vista);
+    if (sig != s_ag_sig && !(s_lista_agentes && lv_obj_is_scrolling(s_lista_agentes))) {
+        renderizar_agentes();
+        return;
+    }
+    if (s_ag_contagem && s_vista.pedido) {
+        char prazo[16];
+        texto_prazo(s_vista.ped.vence, prazo, sizeof(prazo));
+        if (strcmp(lv_label_get_text(s_ag_contagem), prazo)) lv_label_set_text(s_ag_contagem, prazo);
+    }
+}
+
+void hub_agentes_ui_open(void)
+{
+    if (s_painel_agentes) hub_agentes_ui_close();
+    s_painel_agentes = ui_panel_fullscreen(lv_layer_top());
+    lv_obj_set_scrollable(s_painel_agentes, false);
+    lv_obj_set_clickable(s_painel_agentes, true);
+    agentes_coletar(&s_vista);
+    renderizar_agentes();
+}
+
+void hub_agentes_ui_close(void)
+{
+    descartar_detalhe_agente();
+    if (s_painel_agentes) lv_obj_delete(s_painel_agentes);
+    s_painel_agentes = NULL;
+    s_lista_agentes = s_ag_contagem = NULL;
+}
+
+bool hub_agentes_ui_is_open(void) { return s_painel_agentes != NULL; }
+
+void hub_jobs_fechar(void) { hub_agentes_ui_close(); }
+
+// ---- Faixa do Descanso ----
+
+static void ao_faixa_agentes(lv_event_t *e)
+{
+    (void)e;
+    if (nav_gesture_consumed()) return;
+    nav_goto(NAV_AGENTES);
+}
+
+// Rótulo âmbar centralizado: "N agentes ativos" ou "Precisa de você". Sem agentes
+// e sem pedido a faixa fica escondida (e sem alvo de toque); Agentes segue
+// acessível pela faixa de páginas.
 lv_obj_t *hub_faixa_agentes(lv_obj_t *pai, int x, int y, int largura)
 {
-    (void)largura;
     lv_obj_t *faixa = lv_obj_create(pai);
     lv_obj_remove_style_all(faixa);
-    lv_obj_set_size(faixa, LV_SIZE_CONTENT, 34);
+    lv_obj_set_size(faixa, largura > 0 ? largura : 224, largura > 0 ? 40 : 80);
     lv_obj_set_pos(faixa, x, y);
-    lv_obj_set_flex_flow(faixa, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(faixa, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(faixa, 10, 0);
-    lv_obj_set_ext_click_area(faixa, 8);
-    for (unsigned p = 0; p < AGENTES; p++) {
-        lv_obj_t *n = ui_label(faixa, &font_inter_20, COR_AGENTE[p], "");
-        lv_obj_add_flag(n, LV_OBJ_FLAG_HIDDEN | LV_OBJ_FLAG_EVENT_BUBBLE);
-    }
-    lv_obj_add_flag(faixa, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_event_cb(faixa, ao_abrir_jobs, LV_EVENT_CLICKED, NULL);
+    lv_obj_set_scrollable(faixa, false);
+    lv_obj_t *n = ui_label(faixa, &font_inter_20, COL_AMBER, "");
+    lv_obj_set_style_text_align(n, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(n, LV_ALIGN_TOP_MID, 0, largura > 0 ? 8 : 22);
+    lv_obj_set_clickable(faixa, true);
+    lv_obj_set_hidden(faixa, true);
+    lv_obj_add_event_cb(faixa, ao_faixa_agentes, LV_EVENT_CLICKED, NULL);
     return faixa;
 }
 
@@ -1299,31 +1738,23 @@ bool hub_atualizar_faixa(lv_obj_t *faixa)
     unsigned total = jobs_ativos(jobs);
     xSemaphoreTake(s_lock, portMAX_DELAY);
     bool antigo = !s_preview_status && s_status_agentes.recebido_us && fonte_locked() == FONTE_NENHUMA;
+    pedido_t p = pedido_atual_locked();
     xSemaphoreGive(s_lock);
-    unsigned por_agente[AGENTES] = {0};
-    for (unsigned i = 0; i < total; i++) {
-        if (jobs[i].provedor < AGENTES) por_agente[jobs[i].provedor]++;
-    }
-    for (unsigned p = 0; p < AGENTES; p++) {
-        lv_obj_t *n = lv_obj_get_child(faixa, p);
-        if (!n) continue;
-        if (!por_agente[p]) {
-            lv_obj_add_flag(n, LV_OBJ_FLAG_HIDDEN);
-            continue;
-        }
-        char texto[12];
-        snprintf(texto, sizeof(texto), "%u", por_agente[p]);
-        if (strcmp(lv_label_get_text(n), texto)) lv_label_set_text(n, texto);
-        // Dado antigo (sem fonte conectada): número apagado em cinza.
-        lv_color_t cor = lv_color_hex(antigo ? COL_MUTED : COR_AGENTE[p]);
-        if (!lv_color_eq(lv_obj_get_style_text_color(n, 0), cor)) lv_obj_set_style_text_color(n, cor, 0);
-        lv_obj_remove_flag(n, LV_OBJ_FLAG_HIDDEN);
-    }
-    if (!total) {
-        lv_obj_add_flag(faixa, LV_OBJ_FLAG_HIDDEN);
+    bool pedido = p.id[0] && p.vence > time(NULL);
+    if (!total && !pedido) {
+        lv_obj_set_hidden(faixa, true);
         return false;
     }
-    lv_obj_remove_flag(faixa, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_t *n = lv_obj_get_child(faixa, 0);
+    if (n) {
+        char texto[32];
+        if (pedido) strlcpy(texto, "Precisa de você", sizeof(texto));
+        else snprintf(texto, sizeof(texto), total == 1 ? "%u agente ativo" : "%u agentes ativos", total);
+        if (strcmp(lv_label_get_text(n), texto)) lv_label_set_text(n, texto);
+        lv_color_t cor = lv_color_hex(antigo && !pedido ? COL_MUTED : COL_AMBER);
+        if (!lv_color_eq(lv_obj_get_style_text_color(n, 0), cor)) lv_obj_set_style_text_color(n, cor, 0);
+    }
+    lv_obj_set_hidden(faixa, false);
     return true;
 }
 
@@ -1357,243 +1788,200 @@ void hub_preview_agente(unsigned agente, const char *modelo, const char *esforco
 }
 #endif
 
-static EXT_RAM_BSS_ATTR lv_obj_t *s_faixa_uso;
-static EXT_RAM_BSS_ATTR lv_obj_t *s_cartoes_uso;
 static EXT_RAM_BSS_ATTR hub_usage_t s_uso_exibido;
 static EXT_RAM_BSS_ATTR bool s_preview_ritmo;
+static lv_obj_t *s_cartao_pressionado;
+static lv_timer_t *s_timer_historico;
+static unsigned s_historico_provedor;
 
-static void fmt_reset(int mins, const char *verbo, char *out, size_t len)
+// "2 h 10", "4 d 6 h", "6 h 20 min", "35 min".
+static void fmt_dur(int mins, char *out, size_t len)
 {
-    if (mins < 0) strlcpy(out, "zera em —", len);
-    else if (mins >= 1440) snprintf(out, len, "%s em %dd %dh", verbo, mins / 1440, (mins % 1440) / 60);
-    else if (mins >= 60) snprintf(out, len, "%s em %dh %02dmin", verbo, mins / 60, mins % 60);
-    else snprintf(out, len, "%s em %dmin", verbo, mins);
+    if (mins < 0) strlcpy(out, "—", len);
+    else if (mins >= 1440) {
+        if ((mins % 1440) / 60) snprintf(out, len, "%d d %d h", mins / 1440, (mins % 1440) / 60);
+        else snprintf(out, len, "%d d", mins / 1440);
+    } else if (mins >= 60) {
+        if (mins % 60) snprintf(out, len, "%d h %d min", mins / 60, mins % 60);
+        else snprintf(out, len, "%d h", mins / 60);
+    } else snprintf(out, len, "%d min", mins);
 }
 
-static void add_segmented_bar(lv_obj_t *card, int pct, int y)
+// Réguas de 40 módulos 8×8 em passo de 10 px; vermelho quando a cota esgota.
+static void barra_modulos(lv_obj_t *card, int pct, int y, uint32_t cor)
 {
-    enum { K_SEGS = 40, K_W = 7, K_GAP = 3 };
-    int clamped = pct < 0 ? 0 : (pct > 100 ? 100 : pct);
-    int filled = (clamped * K_SEGS + 50) / 100;
-    for (int i = 0; i < K_SEGS; i++) {
-        lv_obj_t *seg = lv_obj_create(card);
-        lv_obj_remove_style_all(seg);
-        lv_obj_set_size(seg, K_W, 8);
-        lv_obj_set_pos(seg, 16 + i * (K_W + K_GAP), y);
-        lv_obj_set_style_radius(seg, 2, 0);
-        lv_obj_set_style_bg_opa(seg, LV_OPA_COVER, 0);
-        lv_obj_set_style_bg_color(
-            seg,
-            lv_color_hex(i < filled ? COL_AMBER : 0x050505),
-            0);
+    enum { K_MODULOS = 40 };
+    int p = pct < 0 ? 0 : (pct > 100 ? 100 : pct);
+    int cheios = pct >= 100 ? K_MODULOS : (p * K_MODULOS + 50) / 100;
+    uint32_t preenchido = pct >= 100 ? COL_RED : cor;
+    for (int i = 0; i < K_MODULOS; i++) {
+        lv_obj_t *m = lv_obj_create(card);
+        lv_obj_remove_style_all(m);
+        lv_obj_set_clickable(m, false);
+        lv_obj_set_scrollable(m, false);
+        lv_obj_set_size(m, 8, 8);
+        lv_obj_set_pos(m, 16 + i * 10, y);
+        lv_obj_set_style_radius(m, 2, 0);
+        lv_obj_set_style_bg_opa(m, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(m, lv_color_hex(i < cheios ? preenchido : 0x2B2A28), 0);
     }
 }
 
-static void add_quota_row(lv_obj_t *card, const char *lbl, int pct, int reset_min, int y,
-                          int x_contagem, bool acaba_antes)
+static void linha_cota(lv_obj_t *card, const char *rotulo, const char *meio, uint32_t cor_meio,
+                       int pct, uint32_t cor, int y)
 {
-    char pstr[16], rstr[32];
+    char pstr[16];
     if (pct >= 0) snprintf(pstr, sizeof(pstr), "%d%%", pct > 100 ? 100 : pct);
     else strlcpy(pstr, "—", sizeof(pstr));
-    fmt_reset(reset_min, acaba_antes ? "acaba" : "zera", rstr, sizeof(rstr));
-
-    lv_obj_t *l = ui_label(card, &font_inter_20, COL_IVORY, lbl);
-    lv_obj_set_width(l, x_contagem - 20);
-    lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_pos(l, 16, y);
-
-    lv_obj_t *r = ui_label(card, &font_inter_20, COL_MUTED, rstr);
-    lv_obj_set_pos(r, x_contagem, y);
-
-    lv_obj_t *pv = ui_label(card, &font_inter_20, pct >= 0 ? COL_AMBER : COL_MUTED, pstr);
+    lv_obj_set_pos(ui_label(card, &font_inter_20, COL_IVORY, rotulo), 16, y);
+    rotulo_dots(card, &font_inter_20, cor_meio, meio, 94, y, 262);
+    lv_obj_t *pv = ui_label(card, &font_inter_20, pct >= 100 ? COL_RED : (pct >= 0 ? cor : COL_MUTED), pstr);
     lv_obj_align(pv, LV_ALIGN_TOP_RIGHT, -16, y);
-
-    add_segmented_bar(card, pct, y + 25);
+    barra_modulos(card, pct, y + 22, cor);
 }
 
 static void abrir_historico(bool codex);
 static void fechar_historico(void);
 
-static void gesto_uso(lv_event_t *e)
+static void abrir_historico_atrasado(lv_timer_t *t)
 {
-    (void)e;
-    if (lv_indev_get_gesture_dir(lv_indev_active()) == LV_DIR_LEFT) {
-        s_historico_em_previa = false;
-        abrir_historico(false);
-    }
-}
-
-static void arrastar_uso(lv_event_t *e)
-{
-    static lv_point_t inicio;
-    lv_point_t ponto;
-    lv_indev_get_point(lv_indev_active(), &ponto);
-    if (lv_event_get_code(e) == LV_EVENT_PRESSED) {
-        inicio = ponto;
-        return;
-    }
-    int deslocamento = inicio.x - ponto.x;
-    if (!s_painel_historico && deslocamento >= 72 && deslocamento > 2 * abs(ponto.y - inicio.y)) {
-        s_historico_em_previa = false;
-        abrir_historico(false);
-    }
-}
-
-static void toque_historico(lv_event_t *e)
-{
-    (void)e;
+    (void)t;
+    s_timer_historico = NULL;
+    if (s_cartao_pressionado) lv_obj_remove_state(s_cartao_pressionado, LV_STATE_PRESSED);
+    s_cartao_pressionado = NULL;
+    if (!s_usage_panel || s_painel_historico) return;
     s_historico_em_previa = false;
-    abrir_historico(false);
+    abrir_historico(s_historico_provedor == 1);
 }
 
-static void on_usage_back(lv_event_t *e) { (void)e; hub_usage_ui_close(); }
-static void on_open_pair(lv_event_t *e) { (void)e; hub_usage_ui_close(); hub_pair_ui_open(); }
-
-static void texto_ritmo(const hub_ritmo_t *ritmo, char *texto, size_t capacidade)
+// Realce de ~180 ms (u05) antes de abrir o Histórico do provedor.
+static void ao_toque_cartao_uso(lv_event_t *e)
 {
-    if (!ritmo) return;
+    if (nav_gesture_consumed() || s_timer_historico || s_painel_historico) return;
+    s_historico_provedor = (unsigned)(uintptr_t)lv_event_get_user_data(e);
+    s_cartao_pressionado = lv_event_get_target_obj(e);
+    lv_obj_add_state(s_cartao_pressionado, LV_STATE_PRESSED);
+    s_timer_historico = lv_timer_create(abrir_historico_atrasado, 180, NULL);
+    lv_timer_set_repeat_count(s_timer_historico, 1);
+}
+
+// Texto da linha semanal quando há previsão (só se o dado semanal existe e não está velho).
+static bool texto_previsao(const hub_ritmo_t *ritmo, int mwk, char *texto, size_t capacidade)
+{
+    if (!ritmo) return false;
     if (ritmo->estado == HUB_RITMO_APRENDENDO) {
-        strlcpy(texto, "aprendendo o ritmo", capacidade);
-    } else if (ritmo->estado == HUB_RITMO_ATE_RESET) {
-        int decimos = (int)(ritmo->fator * 10 + 0.5);
-        if (decimos >= 11) {
-            snprintf(texto, capacidade, "dá para acelerar %d,%d×", decimos / 10, decimos % 10);
-        } else if (decimos == 10) {
-            strlcpy(texto, "no ritmo", capacidade);
-        }
-    } else if (ritmo->estado == HUB_RITMO_ACABA) {
-        int64_t antecipacao = -(int64_t)ritmo->deslocamento_min;
-        if (!antecipacao) {
-            strlcpy(texto, "acaba no reset", capacidade);
-            return;
-        }
-        static const char *const dias[] = {"dom", "seg", "ter", "qua", "qui", "sex", "sáb"};
-        time_t instante = ritmo->acaba_em;
-        struct tm local;
-        if (!localtime_r(&instante, &local)) return;
-        char antes[28];
-        if (antecipacao >= 1440) {
-            snprintf(antes, sizeof(antes), "%dd %dh", (int)(antecipacao / 1440), (int)(antecipacao / 60 % 24));
-        } else if (antecipacao >= 60) {
-            snprintf(antes, sizeof(antes), "%dh %02dmin", (int)(antecipacao / 60), (int)(antecipacao % 60));
-        } else {
-            snprintf(antes, sizeof(antes), "%dmin", (int)antecipacao);
-        }
-        snprintf(texto, capacidade, "acaba %s %02d:%02d · %s antes",
-                 dias[local.tm_wday], local.tm_hour, local.tm_min, antes);
+        strlcpy(texto, "coletando o ritmo", capacidade);
+        return true;
     }
+    if (ritmo->estado == HUB_RITMO_ATE_RESET) {
+        snprintf(texto, capacidade, "chega a %d%% no reset", (int)(ritmo->pct_no_reset + 0.5));
+        return true;
+    }
+    if (ritmo->estado == HUB_RITMO_ACABA) {
+        int64_t minutos = (int64_t)mwk + ritmo->deslocamento_min;
+        if (ritmo->deslocamento_min == 0 || minutos <= 0) {
+            strlcpy(texto, "acaba no reset", capacidade);
+        } else {
+            char d[24];
+            fmt_dur((int)minutos, d, sizeof(d));
+            snprintf(texto, capacidade, "acaba em %s", d);
+        }
+        return true;
+    }
+    return false;
 }
 
-static int add_provider_card(lv_obj_t *parent, const char *name, bool stale,
-                             int p5h, int m5h, int pwk, int mwk, int y,
-                             const hub_ritmo_t *ritmo, const hub_usage_t *modelo)
+static void cartao_uso(lv_obj_t *pai, int y, unsigned provedor, bool tocavel, bool stale,
+                       int p5, int m5, int pw, int mw,
+                       const hub_ritmo_t *ritmo, const hub_usage_t *modelo)
 {
-    lv_obj_t *card = lv_obj_create(parent);
+    uint32_t cor = COR_AGENTE[provedor];
+    lv_obj_t *card = lv_obj_create(pai);
     lv_obj_remove_style_all(card);
-    char previsao[80] = "";
-    if (!stale && pwk >= 0) texto_ritmo(ritmo, previsao, sizeof(previsao));
-    bool tem_modelo = modelo && modelo->claude_modelo_sem_pct >= 0;
-    int altura = 114 + (tem_modelo ? 38 : 0) + (previsao[0] ? 30 : 0);
-    lv_obj_set_size(card, 432, altura);
-    lv_obj_set_scrollable(card, false);
-    lv_obj_add_event_cb(card, arrastar_uso, LV_EVENT_PRESSED, NULL);
-    lv_obj_add_event_cb(card, arrastar_uso, LV_EVENT_RELEASED, NULL);
+    lv_obj_set_size(card, 432, 112);
     lv_obj_set_pos(card, 24, y);
-    lv_obj_set_style_radius(card, 14, 0);
-    lv_obj_set_style_bg_color(card, lv_color_hex(0x161412), 0);
+    lv_obj_set_scrollable(card, false);
+    lv_obj_set_style_radius(card, 15, 0);
+    lv_obj_set_style_bg_color(card, lv_color_hex(COL_SURFACE), 0);
     lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(card, 1, 0);
     lv_obj_set_style_border_color(card, lv_color_hex(COL_DIVIDER), 0);
-
-    lv_obj_t *hdr = ui_label(card, &font_inter_24, COL_IVORY, name);
-    lv_obj_set_pos(hdr, 16, 6);
-    const char *badge = (p5h < 0 && pwk < 0) ? "SEM DADO" : (stale ? "CACHED" : "AO VIVO");
-    lv_obj_t *sh = ui_label(card, &font_inter_20, 0x85817B, badge);
-    lv_obj_align(sh, LV_ALIGN_TOP_RIGHT, -16, 8);
-
-    int ate_acabar = mwk;
-    if (ritmo && previsao[0] && ritmo->estado == HUB_RITMO_ACABA) {
-        int64_t minutos = (int64_t)mwk + ritmo->deslocamento_min;
-        if (minutos > 0) ate_acabar = (int)minutos;
+    if (tocavel) {
+        lv_obj_set_style_bg_color(card, lv_color_hex(0x2C2A27), LV_STATE_PRESSED);
+        lv_obj_set_clickable(card, true);
+        lv_obj_add_event_cb(card, ao_toque_cartao_uso, LV_EVENT_CLICKED, (void *)(uintptr_t)provedor);
+        lv_obj_t *ch = ui_label(card, &font_inter_20, cor, LV_SYMBOL_RIGHT);
+        lv_obj_align(ch, LV_ALIGN_TOP_RIGHT, -16, 11);
+    } else {
+        lv_obj_set_clickable(card, false);
     }
-    add_quota_row(card, "5 h", p5h, m5h, 35, 88, false);
-    add_quota_row(card, "Sem.", pwk, ate_acabar, 73, 88, ate_acabar < mwk);
+    lv_obj_set_pos(ui_label(card, &font_inter_24, COL_IVORY, NOME_AGENTE[provedor]), 16, 8);
+
+    if (p5 < 0 && pw < 0) {
+        lv_obj_set_pos(ui_label(card, &font_inter_20, COL_MUTED, "Sem dados · Coletando"), 16, 44);
+        return;
+    }
+    if (stale) {
+        lv_obj_t *s = ui_label(card, &font_inter_20, COL_MUTED, "desatualizado");
+        lv_obj_align(s, LV_ALIGN_TOP_RIGHT, tocavel ? -44 : -16, 11);
+    }
+    char d[24], meio[64];
+
+    // 5 h
+    if (p5 >= 100) strlcpy(meio, "Cota esgotada", sizeof(meio));
+    else { fmt_dur(m5, d, sizeof(d)); snprintf(meio, sizeof(meio), "zera em %s", d); }
+    linha_cota(card, "5 h", meio, p5 >= 100 ? COL_RED : COL_MUTED, p5, cor, 36);
+
+    // Semana: com modelo mais pesado do Claude, ou previsão, ou reset.
+    int pct = pw, minutos = mw;
+    char previsao[48] = "";
+    bool tem_modelo = modelo && modelo->claude_modelo_sem_pct >= 0 && modelo->claude_modelo_sem_pct > pw;
     if (tem_modelo) {
-        char rotulo[36];
         const char *nome = modelo->claude_modelo_sem_rotulo;
-        if (str_contains_ci(nome, "opus")) nome = "OPUS";
-        else if (str_contains_ci(nome, "sonnet")) nome = "SONNET";
-        else if (!nome[0]) nome = "MODELO";
-        const char *sufixo = strstr(nome, " · ");
-        int tamanho = sufixo ? (int)(sufixo - nome) : (int)strlen(nome);
-        snprintf(rotulo, sizeof(rotulo), "%.*s · SEM.", tamanho, nome);
-        add_quota_row(card, rotulo, modelo->claude_modelo_sem_pct,
-                      modelo->claude_modelo_sem_min, 111, 179, false);
+        char rot[20];
+        if (str_contains_ci(nome, "opus")) strlcpy(rot, "opus", sizeof(rot));
+        else if (str_contains_ci(nome, "sonnet")) strlcpy(rot, "sonnet", sizeof(rot));
+        else if (str_contains_ci(nome, "haiku")) strlcpy(rot, "haiku", sizeof(rot));
+        else strlcpy(rot, nome[0] ? nome : "modelo", sizeof(rot));
+        pct = modelo->claude_modelo_sem_pct;
+        minutos = modelo->claude_modelo_sem_min;
+        fmt_dur(minutos, d, sizeof(d));
+        snprintf(meio, sizeof(meio), "%s · zera em %s", rot, d);
+    } else if (pw >= 100) {
+        strlcpy(meio, "Cota esgotada", sizeof(meio));
+    } else if (!stale && pw >= 0 && texto_previsao(ritmo, mw, previsao, sizeof(previsao))) {
+        strlcpy(meio, previsao, sizeof(meio));
+    } else {
+        fmt_dur(mw, d, sizeof(d));
+        snprintf(meio, sizeof(meio), "zera em %s", d);
     }
-    if (previsao[0]) {
-        lv_obj_t *frase = ui_label(card, &font_inter_20, COL_AMBER, previsao);
-        lv_obj_set_pos(frase, 16, altura - 32);
-    }
-    return altura + 8;
+    linha_cota(card, "Sem.", meio, pct >= 100 ? COL_RED : COL_MUTED, pct, cor, 70);
 }
 
 static void renderizar_uso(hub_usage_t u)
 {
-    int rolagem = s_cartoes_uso ? lv_obj_get_scroll_y(s_cartoes_uso) : 0;
     lv_obj_clean(s_usage_panel);
+    s_cartao_pressionado = NULL;
     s_uso_exibido = u;
 
-    lv_obj_t *t = ui_label(s_usage_panel, &font_inter_36, COL_IVORY, "Uso");
-    lv_obj_set_pos(t, 24, 8);
+    lv_obj_set_pos(ui_label(s_usage_panel, &font_inter_36, COL_IVORY, "Uso"), 24, 19);
+    const char *esq = !u.has_data ? (u.online ? "Coletando dados" : "Lumen desligado")
+                      : !u.online ? "Dados desatualizados"
+                      : u.via_mqtt ? "Fora de casa"
+                      : u.via_relay ? "Via relay"
+                                    : "PC na rede";
+    const char *dir = !u.online ? "Sem conexão" : u.via_mqtt ? "MQTT" : u.via_relay ? "Relay" : "Lumen LAN";
+    lv_obj_set_pos(ui_label(s_usage_panel, &font_inter_20, u.online && u.has_data ? COL_AMBER : COL_MUTED, esq), 24, 65);
+    lv_obj_t *origem = ui_label(s_usage_panel, &font_inter_20, COL_MUTED, dir);
+    lv_obj_align(origem, LV_ALIGN_TOP_RIGHT, -24, 64);
 
-    const char *st_txt = !u.has_data ? "Sem dados do PC"
-                         : !u.online ? "Dados desatualizados"
-                         : u.via_mqtt ? "Via MQTT"
-                         : u.via_relay ? "Via relay"
-                                       : "PC na rede";
-    lv_obj_t *sub = ui_label(s_usage_panel, &font_inter_20, u.online ? COL_AMBER : COL_MUTED, st_txt);
-    lv_obj_set_pos(sub, 24, 52);
-    ui_back_button(s_usage_panel, 108, 42, -22, 12, on_usage_back);
-    s_faixa_uso = hub_faixa_agentes(s_usage_panel, 126, 14, 215);
-    hub_atualizar_faixa(s_faixa_uso);
-
-    lv_obj_t *cartoes = lv_obj_create(s_usage_panel);
-    s_cartoes_uso = cartoes;
-    lv_obj_remove_style_all(cartoes);
-    lv_obj_set_size(cartoes, 480, 358);
-    lv_obj_set_pos(cartoes, 0, 84);
-    lv_obj_set_scroll_dir(cartoes, LV_DIR_VER);
-    lv_obj_add_event_cb(cartoes, arrastar_uso, LV_EVENT_PRESSED, NULL);
-    lv_obj_add_event_cb(cartoes, arrastar_uso, LV_EVENT_RELEASED, NULL);
-    lv_obj_set_scrollbar_mode(cartoes, LV_SCROLLBAR_MODE_AUTO);
-
-    int y = add_provider_card(cartoes, "Claude", u.claude_stale,
-                              u.claude_5h_pct, u.claude_5h_min, u.claude_wk_pct, u.claude_wk_min,
-                              0, &u.claude_ritmo, &u);
-    y += add_provider_card(cartoes, "Codex", u.codex_stale,
-                           u.codex_5h_pct, u.codex_5h_min, u.codex_wk_pct, u.codex_wk_min,
-                           y, &u.codex_ritmo, NULL);
-    add_provider_card(cartoes, "Antigravity", u.ag_stale,
-                      u.ag_5h_pct, u.ag_5h_min, u.ag_wk_pct, u.ag_wk_min, y, NULL, NULL);
-
-    lv_obj_t *pbtn = lv_button_create(s_usage_panel);
-    lv_obj_remove_style_all(pbtn);
-    lv_obj_set_size(pbtn, 296, 32);
-    lv_obj_align(pbtn, LV_ALIGN_BOTTOM_LEFT, 24, -6);
-    lv_obj_add_event_cb(pbtn, on_open_pair, LV_EVENT_CLICKED, NULL);
-    char bbuf[64];
-    snprintf(bbuf, sizeof(bbuf), "Ponte: %s · Parear", hub_bridge_mode_label());
-    ui_label(pbtn, &font_inter_20, COL_MUTED, bbuf);
-    lv_obj_t *hist = lv_button_create(s_usage_panel);
-    lv_obj_remove_style_all(hist);
-    lv_obj_set_size(hist, 128, 36);
-    lv_obj_align(hist, LV_ALIGN_BOTTOM_RIGHT, -18, -4);
-    lv_obj_center(ui_label(hist, &font_inter_20, COL_AMBER, "Histórico"));
-    lv_obj_add_event_cb(hist, toque_historico, LV_EVENT_CLICKED, NULL);
-    if (rolagem > 0) {
-        lv_obj_update_layout(cartoes);
-        lv_obj_scroll_to_y(cartoes, rolagem, LV_ANIM_OFF);
-    }
+    cartao_uso(s_usage_panel, 92, 0, true, u.claude_stale,
+               u.claude_5h_pct, u.claude_5h_min, u.claude_wk_pct, u.claude_wk_min, &u.claude_ritmo, &u);
+    cartao_uso(s_usage_panel, 212, 1, true, u.codex_stale,
+               u.codex_5h_pct, u.codex_5h_min, u.codex_wk_pct, u.codex_wk_min, &u.codex_ritmo, NULL);
+    cartao_uso(s_usage_panel, 332, 2, false, u.ag_stale,
+               u.ag_5h_pct, u.ag_5h_min, u.ag_wk_pct, u.ag_wk_min, NULL, NULL);
+    nav_dots_create(s_usage_panel, NAV_USO, false);
 }
 
 static void abrir_uso(hub_usage_t uso, bool previa)
@@ -1601,10 +1989,8 @@ static void abrir_uso(hub_usage_t uso, bool previa)
     hub_usage_ui_close();
     s_preview_ritmo = previa;
     s_usage_panel = ui_panel_fullscreen(lv_layer_top());
-    lv_obj_set_clickable(s_usage_panel, true);
     lv_obj_set_scrollable(s_usage_panel, false);
-    lv_obj_set_gesture_bubble(s_usage_panel, false);
-    lv_obj_add_event_cb(s_usage_panel, gesto_uso, LV_EVENT_GESTURE, NULL);
+    lv_obj_set_clickable(s_usage_panel, true);
     renderizar_uso(uso);
 }
 
@@ -1637,52 +2023,54 @@ bool hub_usage_ui_preview_ritmo(void)
 void hub_usage_ui_close(void)
 {
     fechar_historico();
+    if (s_timer_historico) lv_timer_delete(s_timer_historico);
+    s_timer_historico = NULL;
+    s_cartao_pressionado = NULL;
     if (s_usage_panel) lv_obj_delete(s_usage_panel);
     s_usage_panel = NULL;
-    s_faixa_uso = NULL;
-    s_cartoes_uso = NULL;
 }
 
 bool hub_usage_ui_is_open(void) { return s_usage_panel != NULL; }
+
+// ---- Histórico (detalhe aberto a partir de Uso) ----
+
+static bool s_hist_legenda, s_hist_pushed;
+static void voltar_historico(void);
+static void renderizar_historico(void);
 
 static void fechar_historico(void)
 {
     if (s_painel_historico) lv_obj_delete(s_painel_historico);
     s_painel_historico = NULL;
+    if (s_hist_pushed) {
+        s_hist_pushed = false;
+        nav_pop_back(voltar_historico);
+    }
 }
 
-static void voltar_historico(lv_event_t *e)
+// Volta ao Uso: o painel de Uso continua por baixo.
+static void voltar_historico(void)
 {
-    (void)e;
-    if (s_historico_codex) abrir_historico(false);
-    else fechar_historico();
+    s_hist_pushed = false;
+    fechar_historico();
 }
 
-static void proximo_historico(lv_event_t *e)
-{
-    (void)e;
-    abrir_historico(true);
-}
-
-static void gesto_historico(lv_event_t *e)
-{
-    lv_dir_t gesto = lv_indev_get_gesture_dir(lv_indev_active());
-    if (gesto == LV_DIR_LEFT && !s_historico_codex) abrir_historico(true);
-    if (gesto == LV_DIR_RIGHT) voltar_historico(e);
-}
+static uint32_t cor_provedor_hist(bool codex) { return codex ? COL_CODEX : COL_AMBER; }
 
 static lv_color_t cor_do_dia(dia_historico_t dia, bool codex)
 {
-    static const uint32_t cinzas[] = {0x353538, 0x55555A, 0x797980};
+    const uint32_t base = cor_provedor_hist(codex);
+    const uint32_t fraco = codex ? 0x3C3057 : 0x543019;
     if (dia.pico < 0) {
-        return lv_color_hex(dia.atividade < 0 ? 0x171718 : cinzas[dia.atividade]);
+        if (dia.atividade < 0) return lv_color_hex(0x2B2A28);       // sem dado
+        return lv_color_hex(dia.atividade == 0 ? 0x141413 : fraco);  // sem uso / atividade sem pico
     }
-    if (dia.pico >= 100) return lv_color_hex(0xFA494F);
-    return lv_color_mix(lv_color_hex(codex ? 0x82A9F4 : COL_AMBER),
-                        lv_color_hex(codex ? 0x223658 : 0x543019),
-                        (uint8_t)(dia.pico * 255 / 100));
+    if (dia.pico == 0) return lv_color_hex(0x141413);
+    if (dia.pico >= 100) return lv_color_hex(COL_RED);
+    return lv_color_mix(lv_color_hex(base), lv_color_hex(fraco), (uint8_t)(dia.pico * 255 / 100));
 }
 
+// Células 16×16 com cantos suaves, passo 22×19: imagem 434×130.
 static void desenhar_grade(const provedor_historico_t *prov)
 {
     memset(s_grade_historico, 0, sizeof(s_grade_historico));
@@ -1690,10 +2078,80 @@ static void desenhar_grade(const provedor_historico_t *prov)
         for (int dia = 0; dia < HIST_DIAS; dia++) {
             uint16_t cor = lv_color_to_u16(cor_do_dia(prov->dias[semana * HIST_DIAS + dia], s_historico_codex));
             for (int y = 0; y < HIST_LADO; y++) {
-                uint16_t *linha = s_grade_historico + (dia * HIST_PASSO + y) * HIST_LARGURA;
-                for (int x = 0; x < HIST_LADO; x++) linha[semana * HIST_PASSO + x] = cor;
+                uint16_t *linha = s_grade_historico + (dia * HIST_PASSO_Y + y) * HIST_LARGURA;
+                for (int x = 0; x < HIST_LADO; x++) {
+                    int dx = x < 4 ? 3 - x : (x > HIST_LADO - 5 ? x - (HIST_LADO - 4) : 0);
+                    int dy = y < 4 ? 3 - y : (y > HIST_LADO - 5 ? y - (HIST_LADO - 4) : 0);
+                    if (dx * dx + dy * dy > 9 + 2) continue;
+                    linha[semana * HIST_PASSO + x] = cor;
+                }
             }
         }
+    }
+}
+
+static void ao_aba_historico(lv_event_t *e)
+{
+    if (nav_gesture_consumed()) return;
+    bool codex = lv_event_get_user_data(e) != NULL;
+    if (codex != s_historico_codex) abrir_historico(codex);
+}
+
+static void ao_mapa_historico(lv_event_t *e)
+{
+    (void)e;
+    if (nav_gesture_consumed()) return;
+    s_hist_legenda = !s_hist_legenda;
+    renderizar_historico();
+}
+
+static void aba_historico(bool codex, bool ativa)
+{
+    int x = codex ? 242 : 24;
+    lv_obj_t *alvo = lv_obj_create(s_painel_historico);
+    lv_obj_remove_style_all(alvo);
+    lv_obj_set_size(alvo, 206, 80);
+    lv_obj_set_pos(alvo, x, 117);
+    lv_obj_set_scrollable(alvo, false);
+    lv_obj_set_clickable(alvo, true);
+    lv_obj_add_event_cb(alvo, ao_aba_historico, LV_EVENT_CLICKED, codex ? (void *)1 : NULL);
+    lv_obj_t *t = ui_label(alvo, &font_inter_24, ativa ? cor_provedor_hist(codex) : COL_MUTED, codex ? "Codex" : "Claude");
+    lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 22);
+    lv_obj_t *linha = lv_obj_create(alvo);
+    lv_obj_remove_style_all(linha);
+    lv_obj_set_clickable(linha, false);
+    lv_obj_set_size(linha, 206, ativa ? 2 : 1);
+    lv_obj_set_pos(linha, 0, 58);
+    lv_obj_set_style_bg_opa(linha, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(linha, lv_color_hex(ativa ? cor_provedor_hist(codex) : 0x4A4743), 0);
+}
+
+static void legenda_historico(void)
+{
+    lv_obj_t *alvo = lv_obj_create(s_painel_historico);
+    lv_obj_remove_style_all(alvo);
+    lv_obj_set_size(alvo, 432, 220);
+    lv_obj_set_pos(alvo, 24, 196);
+    lv_obj_set_scrollable(alvo, false);
+    lv_obj_set_clickable(alvo, true);
+    lv_obj_add_event_cb(alvo, ao_mapa_historico, LV_EVENT_CLICKED, NULL);
+    static const char *const textos[] = {"0% · sem uso", "Parcial", "100% · no máximo", "Sem dado"};
+    const uint32_t cores[] = {0x141413, cor_provedor_hist(s_historico_codex), COL_RED, 0x2B2A28};
+    for (int i = 0; i < 4; i++) {
+        int y = 5 + i * 52;
+        lv_obj_t *q = lv_obj_create(alvo);
+        lv_obj_remove_style_all(q);
+        lv_obj_set_clickable(q, false);
+        lv_obj_set_size(q, 22, 22);
+        lv_obj_set_pos(q, 0, y + 2);
+        lv_obj_set_style_radius(q, 4, 0);
+        lv_obj_set_style_bg_opa(q, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(q, lv_color_hex(cores[i]), 0);
+        if (i == 0) {
+            lv_obj_set_style_border_width(q, 1, 0);
+            lv_obj_set_style_border_color(q, lv_color_hex(0x4A4743), 0);
+        }
+        lv_obj_set_pos(ui_label(alvo, &font_inter_24, COL_IVORY, textos[i]), 36, y);
     }
 }
 
@@ -1705,54 +2163,47 @@ static void renderizar_historico(void)
     xSemaphoreGive(s_lock);
 
     lv_obj_clean(s_painel_historico);
-    uint32_t cor = s_historico_codex ? 0x82A9F4 : COL_AMBER;
-    lv_obj_set_pos(ui_label(s_painel_historico, &font_inter_36, COL_IVORY, "Histórico"), 20, 12);
-    ui_back_button(s_painel_historico, 108, 42, -22, 12, voltar_historico);
-    lv_obj_set_pos(ui_label(s_painel_historico, &font_inter_24, cor,
-                           s_historico_codex ? "Codex" : "Claude Code"), 20, 65);
-    if (!s_historico_codex) {
-        lv_obj_t *botao = lv_button_create(s_painel_historico);
-        lv_obj_set_pos(botao, 350, 60);
-        lv_obj_set_size(botao, 110, 42);
-        lv_obj_set_style_bg_color(botao, lv_color_hex(0x25272B), 0);
-        lv_obj_center(ui_label(botao, &font_inter_20, 0x82A9F4, "Codex"));
-        lv_obj_add_event_cb(botao, proximo_historico, LV_EVENT_CLICKED, NULL);
-    }
+    cabecalho_v2(s_painel_historico, "Histórico",
+                 hist.disponivel && hist.antigo ? "Últimas 20 semanas · desatualizado" : "Últimas 20 semanas",
+                 COL_MUTED);
+    aba_historico(false, !s_historico_codex);
+    aba_historico(true, s_historico_codex);
 
     if (!hist.disponivel) {
-        lv_obj_center(ui_label(s_painel_historico, &font_inter_24, COL_MUTED, "Sem histórico do PC"));
+        lv_obj_t *m = ui_label(s_painel_historico, &font_inter_24, COL_MUTED, "Sem histórico do PC");
+        lv_obj_align(m, LV_ALIGN_TOP_MID, 0, 270);
+        return;
+    }
+    if (s_hist_legenda) {
+        legenda_historico();
         return;
     }
     const provedor_historico_t *prov = &hist.provedores[s_historico_codex];
-    lv_obj_set_pos(ui_label(s_painel_historico, &font_inter_20, COL_MUTED,
-                   hist.antigo ? "20 semanas · desatualizado" : "20 semanas · Seg a dom"), 20, 103);
     desenhar_grade(prov);
     s_imagem_historico = (lv_image_dsc_t){
         .header = {.magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_RGB565,
-                   .w = HIST_LARGURA, .h = HIST_ALTURA, .stride = HIST_LARGURA * 2},
+                   .w = HIST_IMG_W, .h = HIST_IMG_H, .stride = HIST_LARGURA * 2},
         .data_size = sizeof(s_grade_historico),
         .data = (const uint8_t *)s_grade_historico,
     };
     lv_obj_t *grade = lv_image_create(s_painel_historico);
     lv_image_set_src(grade, &s_imagem_historico);
-    lv_obj_set_pos(grade, 20, 137);
+    lv_obj_set_pos(grade, 24, 196);
+    lv_obj_set_clickable(grade, true);
+    lv_obj_add_event_cb(grade, ao_mapa_historico, LV_EVENT_CLICKED, NULL);
 
-    lv_obj_set_pos(ui_label(s_painel_historico, &font_inter_20, 0x797980, "Atividade"), 20, 299);
-    lv_obj_set_pos(ui_label(s_painel_historico, &font_inter_20, cor, "Pico de cota"), 164, 299);
-    lv_obj_set_pos(ui_label(s_painel_historico, &font_inter_20, 0xFA494F, "100%"), 384, 299);
-
-    static const char *const rotulos[] = {"Dias em sequência", "Semanas no máximo",
-                                         "Pico médio", "Dias no máximo"};
-    int valores[] = {hist.sequencia, prov->semanas_max, prov->pico_medio, prov->dias_max};
-    for (int i = 0; i < 4; i++) {
-        int x = 20 + (i % 2) * 224;
-        int y = 332 + (i / 2) * 68;
-        lv_obj_t *numero = ui_label(s_painel_historico, &font_inter_24, COL_IVORY, "");
-        if (valores[i] < 0) lv_label_set_text(numero, "—");
-        else lv_label_set_text_fmt(numero, "%d%s", valores[i], i == 2 ? "%" : "");
-        lv_obj_set_pos(numero, x, y);
-        lv_obj_set_pos(ui_label(s_painel_historico, &font_inter_20, COL_MUTED, rotulos[i]), x, y + 29);
-    }
+    char texto[96];
+    if (hist.sequencia < 0) strlcpy(texto, "— dias programando", sizeof(texto));
+    else snprintf(texto, sizeof(texto), hist.sequencia == 1 ? "%d dia programando" : "%d dias programando", hist.sequencia);
+    lv_obj_set_pos(ui_label(s_painel_historico, &font_inter_24, COL_IVORY, texto), 24, 344);
+    char semanas[8], pico[8];
+    snprintf(semanas, sizeof(semanas), "%u", (unsigned)prov->semanas_max % 1000);
+    if (prov->pico_medio < 0) strlcpy(pico, "—", sizeof(pico));
+    else snprintf(pico, sizeof(pico), "%d%%", prov->pico_medio % 1000);
+    snprintf(texto, sizeof(texto), "%s %s no máximo · Pico médio %s", semanas,
+             prov->semanas_max == 1 ? "semana" : "semanas", pico);
+    lv_obj_set_pos(ui_label(s_painel_historico, &font_inter_20, COL_MUTED, texto), 24, 380);
+    lv_obj_set_pos(ui_label(s_painel_historico, &font_inter_20, COL_MUTED, "Toque no mapa para ver a legenda"), 24, 421);
 }
 
 static void abrir_historico(bool codex)
@@ -1760,13 +2211,14 @@ static void abrir_historico(bool codex)
     if (!s_painel_historico) {
         s_painel_historico = ui_panel_fullscreen(lv_layer_top());
         lv_obj_set_scrollable(s_painel_historico, false);
-        lv_obj_set_gesture_bubble(s_painel_historico, false);
-        lv_obj_add_event_cb(s_painel_historico, gesto_historico, LV_EVENT_GESTURE, NULL);
+        lv_obj_set_clickable(s_painel_historico, true);
+        s_hist_legenda = false;
+        s_hist_pushed = true;
+        nav_push_back(voltar_historico);
     }
     s_historico_codex = codex;
     renderizar_historico();
 }
-
 #ifdef CONFIG_APP_DEV_TOOLS
 bool hub_history_preview(void)
 {
@@ -1809,12 +2261,17 @@ bool hub_history_preview(void)
 
 static void desenhar_pedido(void);
 
+static bool s_p2_bloq;             // nav_block(true) ativo (liberado uma única vez)
+static lv_obj_t *s_rotulo_prazo;   // contagem m:ss do P2 em tela cheia (etapa CHAMAR)
+static decisao_t s_decisao_ui;     // decisão escolhida nesta tela
+
 static void decidir_pedido(lv_event_t *e)
 {
     decisao_t decisao = (decisao_t)(intptr_t)lv_event_get_user_data(e);
     if (s_etapa == CHAMAR) {
         s_etapa = DECIDIR;
     } else if (s_etapa == DECIDIR && time(NULL) < s_exibido.vence) {
+        s_decisao_ui = decisao;
         if (s_previa_pedido) {
             s_etapa = FEITO;
             s_prazo_ui = esp_timer_get_time() + 2500000;
@@ -1835,35 +2292,52 @@ static void decidir_pedido(lv_event_t *e)
     desenhar_pedido();
 }
 
-static void botao_pedido(const char *texto, int x, int y, int largura, decisao_t decisao)
+static void fechar_vencido(lv_event_t *e)
 {
-    lv_obj_t *botao = lv_button_create(s_agent_panel);
-    lv_obj_set_pos(botao, x, y);
-    lv_obj_set_size(botao, largura, 56);
-    lv_obj_set_style_bg_color(botao, lv_color_hex(decisao == APROVAR ? 0x9A531B : 0x292321), 0);
-    lv_obj_center(ui_label(botao, &font_inter_20, COL_IVORY, texto));
-    lv_obj_add_event_cb(botao, decidir_pedido, LV_EVENT_CLICKED, (void *)(intptr_t)decisao);
+    (void)e;
+    hub_agent_ui_close();
+}
+
+// Alvo de 80 px de altura (cartão de 64 px com área de toque estendida).
+static void botao_pedido(const char *texto, int x, int y, int largura, decisao_t decisao,
+                         uint32_t cor_texto, lv_event_cb_t cb)
+{
+    lv_obj_t *botao = ui_button(s_agent_panel, largura, 64, 15, COL_SURFACE, COL_DIVIDER, 1,
+                                &font_inter_24, cor_texto, texto, cb ? cb : decidir_pedido,
+                                (void *)(intptr_t)decisao);
+    lv_obj_set_pos(botao, x, y + 8);
+    lv_obj_set_ext_click_area(botao, 8);
 }
 
 static void desenhar_anel(lv_event_t *e)
 {
     lv_area_t area;
     lv_obj_get_coords(lv_event_get_target_obj(e), &area);
+    uint32_t cor = s_exibido.codex ? COL_CODEX : COL_AMBER;
     lv_draw_arc_dsc_t arco;
     lv_draw_arc_dsc_init(&arco);
-    arco.center = (lv_point_t){area.x1 + 88, area.y1 + 88};
-    arco.radius = 87;
-    arco.width = 7;
-    arco.color = lv_color_hex(0x292321);
+    arco.center = (lv_point_t){area.x1 + 83, area.y1 + 83};
+    arco.radius = 80;
+    arco.width = 5;
+    arco.color = lv_color_mix(lv_color_hex(cor), lv_color_black(), 90);
     arco.end_angle = 360;
     lv_layer_t *camada = lv_event_get_layer(e);
     lv_draw_arc(camada, &arco);
     if (s_angulo_pedido > 0) {
-        arco.color = lv_color_hex(s_exibido.codex ? 0x82A9F4 : COL_AMBER);
+        arco.color = lv_color_hex(cor);
         arco.start_angle = 270;
         arco.end_angle = 270 + s_angulo_pedido;
         lv_draw_arc(camada, &arco);
     }
+}
+
+static void texto_corpo(const char *texto, int y)
+{
+    lv_obj_t *corpo = ui_label(s_agent_panel, &font_inter_24, COL_IVORY, texto);
+    lv_obj_set_size(corpo, 432, 74);
+    lv_label_set_long_mode(corpo, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_text_line_space(corpo, 8, 0);
+    lv_obj_set_pos(corpo, 24, y);
 }
 
 static void desenhar_pedido(void)
@@ -1871,66 +2345,99 @@ static void desenhar_pedido(void)
     if (!s_agent_panel) {
         s_agent_panel = ui_panel_fullscreen(lv_layer_top());
         lv_obj_set_scrollable(s_agent_panel, false);
+        lv_obj_set_clickable(s_agent_panel, true);
+        if (!s_p2_bloq) {
+            s_p2_bloq = true;
+            nav_block(true);
+        }
     }
     lv_obj_clean(s_agent_panel);
     s_anel_pedido = NULL;
-    uint32_t cor = s_exibido.codex ? 0x82A9F4 : COL_AMBER;
-    lv_obj_set_pos(ui_label(s_agent_panel, &font_inter_20, cor,
-                   s_exibido.codex ? "Codex" : "Claude Code"), 24, 24);
+    s_rotulo_prazo = NULL;
+    const uint32_t cor = s_exibido.codex ? COL_CODEX : COL_AMBER;
+    const char *nome = s_exibido.codex ? "Codex" : "Claude";
+    char sub[96];
+    snprintf(sub, sizeof(sub), s_exibido.projeto[0] ? "%s · %s" : "%s", nome, s_exibido.projeto);
+
     if (s_etapa == CHAMAR) {
+        rotulo_dots(s_agent_panel, &font_inter_24, cor, sub, 24, 30, 432);
+        lv_obj_set_pos(ui_label(s_agent_panel, &font_inter_36, COL_IVORY, "Precisa de você"), 24, 78);
         s_anel_pedido = lv_obj_create(s_agent_panel);
         lv_obj_remove_style_all(s_anel_pedido);
-        lv_obj_set_size(s_anel_pedido, 176, 176);
-        lv_obj_set_pos(s_anel_pedido, 152, 80);
+        lv_obj_set_size(s_anel_pedido, 167, 167);
+        lv_obj_set_pos(s_anel_pedido, 157, 146);
         lv_obj_set_clickable(s_anel_pedido, false);
         lv_obj_set_scrollable(s_anel_pedido, false);
         s_angulo_pedido = 360;
         lv_obj_add_event_cb(s_anel_pedido, desenhar_anel, LV_EVENT_DRAW_MAIN, NULL);
+        // O rosto procedural do Mochi é um singleton na raiz; aqui só uma mini-carinha.
         lv_obj_t *mochi = lv_obj_create(s_agent_panel);
         lv_obj_remove_style_all(mochi);
-        lv_obj_set_size(mochi, 94, 76);
-        lv_obj_align(mochi, LV_ALIGN_TOP_MID, 0, 130);
-        lv_obj_set_style_radius(mochi, 32, 0);
+        lv_obj_set_size(mochi, 104, 66);
+        lv_obj_set_pos(mochi, 188, 190);
+        lv_obj_set_style_radius(mochi, 30, 0);
         lv_obj_set_style_bg_color(mochi, lv_color_hex(0xF3DDCA), 0);
         lv_obj_set_style_bg_opa(mochi, LV_OPA_COVER, 0);
-        lv_obj_set_scrollable(mochi, false);
         lv_obj_set_clickable(mochi, false);
+        lv_obj_set_scrollable(mochi, false);
         lv_obj_center(ui_label(mochi, &font_inter_24, 0x37251B, "^_^"));
-        lv_obj_align(ui_label(s_agent_panel, &font_inter_36, COL_IVORY, "Sua vez"), LV_ALIGN_TOP_MID, 0, 270);
-        lv_obj_align(ui_label(s_agent_panel, &font_inter_24, COL_IVORY, s_exibido.projeto),
-                     LV_ALIGN_TOP_MID, 0, 322);
-        botao_pedido("Ver pedido", 24, 390, 432, SEM_DECISAO);
+        char prazo[16];
+        texto_prazo(s_exibido.vence, prazo, sizeof(prazo));
+        s_rotulo_prazo = ui_label(s_agent_panel, &font_inter_36, cor, prazo);
+        lv_obj_align(s_rotulo_prazo, LV_ALIGN_TOP_MID, 0, 322);
+        botao_pedido("Toque para ver", 24, 376, 432, SEM_DECISAO, cor, NULL);
     } else if (s_etapa == DECIDIR) {
-        lv_obj_t *titulo = ui_label(s_agent_panel, &font_inter_24, COL_IVORY, s_exibido.titulo);
-        lv_obj_set_width(titulo, 432);
-        lv_obj_set_pos(titulo, 24, 78);
-        lv_obj_t *pergunta = ui_label(s_agent_panel, &font_inter_20, COL_IVORY, s_exibido.pergunta);
-        lv_obj_set_width(pergunta, 432);
-        lv_obj_set_pos(pergunta, 24, 168);
+        bool privado = pedido_privado(&s_exibido);
+        bool so_pc = !s_exibido.aprovar;
+        const char *titulo = privado ? "Pedido privado" : s_exibido.opcoes ? "Pergunta" : "Permissão";
+        if (privado) snprintf(sub, sizeof(sub), "%s · Conteúdo oculto", nome);
+        else if (so_pc) snprintf(sub, sizeof(sub), "%s · Aprovação no PC", nome);
+        cabecalho_v2(s_agent_panel, titulo, sub, COL_MUTED);
+        if (privado) {
+            texto_corpo("Confira o pedido no PC.", 142);
+        } else if (so_pc) {
+            texto_corpo(s_exibido.pergunta[0] ? s_exibido.pergunta : "Este pedido precisa ser revisado no terminal.", 142);
+        } else {
+            texto_corpo(s_exibido.pergunta[0] ? s_exibido.pergunta : s_exibido.titulo, 142);
+        }
         unsigned outras = s_exibido.opcoes - (s_exibido.opcoes && s_exibido.aprovar);
-        if (outras > 0) {
+        if (outras > 0 && !so_pc) {
             lv_obj_t *opcoes = ui_label(s_agent_panel, &font_inter_20, COL_MUTED, "");
-            lv_label_set_text_fmt(opcoes, "%u %s no PC", outras,
-                                  outras == 1 ? "opção a mais" : "opções a mais");
-            lv_obj_set_pos(opcoes, 24, 288);
+            lv_label_set_text_fmt(opcoes, "+%u %s no PC", outras, outras == 1 ? "opção" : "opções");
+            lv_obj_set_pos(opcoes, 24, 231);
         }
-        if (s_exibido.aprovar) {
-            botao_pedido("Aprovar", 24, 326, 208, APROVAR);
-            botao_pedido("Negar", 248, 326, 208, NEGAR);
+        if (so_pc) {
+            botao_pedido("Deixar no PC", 24, 376, 432, TERMINAL, COL_IVORY, NULL);
+        } else {
+            botao_pedido(s_exibido.opcoes ? "Aprovar (recomendada)" : "Aprovar", 24, 266, 432, APROVAR, COL_AMBER, NULL);
+            botao_pedido("Negar", 24, 361, 208, NEGAR, COL_IVORY, NULL);
+            botao_pedido("Deixar no PC", 248, 361, 208, TERMINAL, COL_IVORY, NULL);
         }
-        botao_pedido("Deixar no PC", 24, 390, 432, TERMINAL);
+    } else if (s_etapa == VENCIDO) {
+        cabecalho_v2(s_agent_panel, "Prazo encerrado", "Pedido vencido", COL_MUTED);
+        texto_corpo("Voltou para o terminal.", 142);
+        botao_pedido("Fechar", 24, 376, 432, SEM_DECISAO, COL_IVORY, fechar_vencido);
+    } else if (s_etapa == ENVIANDO) {
+        cabecalho_v2(s_agent_panel, "Enviando…", sub, COL_MUTED);
+        texto_corpo("Aguardando a confirmação.", 142);
     } else {
-        const char *texto = s_etapa == ENVIANDO ? "Enviando…" :
-                            (s_resultado < 0 || s_resultado == 2) && !s_previa_pedido ? "Confira no PC" : "Feito";
-        lv_obj_center(ui_label(s_agent_panel, &font_inter_36, cor, texto));
+        bool confira = (s_resultado < 0 || s_resultado == 2) && !s_previa_pedido;
+        char titulo[40];
+        if (confira) strlcpy(titulo, "Confira no PC", sizeof(titulo));
+        else if (s_decisao_ui == TERMINAL) strlcpy(titulo, "Deixado no PC", sizeof(titulo));
+        else if (s_decisao_ui == PANICO) strlcpy(titulo, "Pedido negado", sizeof(titulo));
+        else snprintf(titulo, sizeof(titulo), "Enviado ao %s", nome);
+        cabecalho_v2(s_agent_panel, titulo, confira ? "Resposta não confirmada" : "Decisão enviada", COL_MUTED);
+        texto_corpo("Voltando à tela anterior.", 142);
     }
 }
 
-static void abrir_pedido(pedido_t pedido, bool previa)
+static void abrir_pedido(pedido_t pedido, bool previa, etapa_pedido_t etapa)
 {
     s_exibido = pedido;
     s_previa_pedido = previa;
-    s_etapa = CHAMAR;
+    s_etapa = etapa;
+    s_decisao_ui = SEM_DECISAO;
     s_inicio_alerta = time(NULL);
     s_toques = 0;
     s_proximo_toque = 0;
@@ -1944,7 +2451,23 @@ void hub_agent_ui_open(void)
     xSemaphoreGive(s_lock);
     if (pedido.id[0] && pedido.vence > time(NULL)) {
         strlcpy(s_ultimo_id, pedido.id, sizeof(s_ultimo_id));
-        abrir_pedido(pedido, false);
+        abrir_pedido(pedido, false, CHAMAR);
+    }
+}
+
+// Abre o P2 direto na decisão (cartão de pedido em Agentes, "Ver pedido").
+void hub_pedido_abrir(void)
+{
+    if (s_agent_panel) {
+        lv_obj_move_foreground(s_agent_panel);
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    pedido_t pedido = pedido_atual_locked();
+    xSemaphoreGive(s_lock);
+    if (pedido.id[0] && pedido.vence > time(NULL)) {
+        strlcpy(s_ultimo_id, pedido.id, sizeof(s_ultimo_id));
+        abrir_pedido(pedido, false, DECIDIR);
     }
 }
 
@@ -1952,14 +2475,16 @@ void hub_agent_ui_open(void)
 void hub_needs_you_preview(unsigned modo)
 {
     pedido_t pedido = {
-        .vence = time(NULL) + 118, .codex = modo == 1, .aprovar = modo != 2,
+        .vence = time(NULL) + 118, .codex = modo == 1, .aprovar = modo != 2 && modo != 3,
         .opcoes = modo == 0 ? 2 : 0, .projeto = "Segunda Mente",
     };
     strlcpy(pedido.titulo, modo == 0 ? "Autenticação" : "Permissão de execução", sizeof(pedido.titulo));
-    strlcpy(pedido.pergunta, modo == 0 ? "Qual abordagem de autenticação usar?" :
-            modo == 1 ? "Executar cargo test?" : "A solicitação está disponível no terminal.",
-            sizeof(pedido.pergunta));
-    abrir_pedido(pedido, true);
+    if (modo != 3) {
+        strlcpy(pedido.pergunta, modo == 0 ? "Qual abordagem de autenticação usar?" :
+                modo == 1 ? "Executar cargo test?" : "A solicitação está disponível no terminal.",
+                sizeof(pedido.pergunta));
+    }
+    abrir_pedido(pedido, true, CHAMAR);
 }
 #endif
 
@@ -1970,11 +2495,17 @@ void hub_agent_ui_preview(bool approval, bool dangerous)
 }
 #endif
 
+// Libera o bloqueio de gestos exatamente uma vez, por qualquer caminho de fechamento.
 void hub_agent_ui_close(void)
 {
     if (s_agent_panel) lv_obj_delete(s_agent_panel);
     s_agent_panel = NULL;
     s_anel_pedido = NULL;
+    s_rotulo_prazo = NULL;
+    if (s_p2_bloq) {
+        s_p2_bloq = false;
+        nav_block(false);
+    }
 }
 
 bool hub_pedido_pendente(void)
@@ -1997,6 +2528,7 @@ void hub_panico(void)
     }
     xSemaphoreGive(s_lock);
     if (s_agent_panel && !s_previa_pedido) {
+        s_decisao_ui = PANICO;
         s_etapa = ENVIANDO;
         desenhar_pedido();
     }
@@ -2013,25 +2545,37 @@ static void atualizar_pedido(void)
     if (!s_agent_panel && pedido.id[0] && pedido.vence > agora &&
         strcmp(s_ultimo_id, pedido.id)) {
         strlcpy(s_ultimo_id, pedido.id, sizeof(s_ultimo_id));
-        abrir_pedido(pedido, false);
+        abrir_pedido(pedido, false, CHAMAR);
     }
     if (!s_agent_panel) return;
+    // O P2 fica acima de qualquer coisa aberta (sem fechar nada por baixo).
     if (lv_obj_get_child(lv_layer_top(), -1) != s_agent_panel) lv_obj_move_foreground(s_agent_panel);
     if (s_etapa == ENVIANDO && resultado) {
         s_etapa = FEITO;
         s_prazo_ui = agora_us + 2500000;
         desenhar_pedido();
     }
-    if (s_etapa == FEITO) {
+    if (s_etapa == FEITO || s_etapa == VENCIDO) {
         if (agora_us >= s_prazo_ui) hub_agent_ui_close();
         return;
     }
     if (s_etapa == ENVIANDO) return;
-    if (agora >= s_exibido.vence ||
-        (!s_previa_pedido && (strcmp(s_exibido.id, pedido.id) ||
-                              strcmp(s_exibido.hash, pedido.hash)))) {
+    if (agora >= s_exibido.vence) {
+        // Prazo acabou: avisa brevemente que voltou ao terminal.
+        s_etapa = VENCIDO;
+        s_prazo_ui = agora_us + 2500000;
+        desenhar_pedido();
+        return;
+    }
+    if (!s_previa_pedido && (strcmp(s_exibido.id, pedido.id) ||
+                             strcmp(s_exibido.hash, pedido.hash))) {
         hub_agent_ui_close();
         return;
+    }
+    if (s_rotulo_prazo) {
+        char prazo[16];
+        texto_prazo(s_exibido.vence, prazo, sizeof(prazo));
+        if (strcmp(lv_label_get_text(s_rotulo_prazo), prazo)) lv_label_set_text(s_rotulo_prazo, prazo);
     }
     if (s_anel_pedido) {
         int angulo = 360 * (s_exibido.vence - agora) /
@@ -2050,42 +2594,106 @@ static void atualizar_pedido(void)
 
 bool hub_agent_ui_is_open(void) { return s_agent_panel != NULL; }
 
+// ---- Pareamento (detalhe de Configurações) ----
+
 static lv_timer_t *s_pair_timer = NULL;
 static lv_obj_t *s_pair_state = NULL;
+static lv_obj_t *s_pair_conf = NULL;
+static bool s_pair_pushed, s_pair_conf_bloq;
+static char s_pair_sala[16];
 
-static void on_pair_close(lv_event_t *e) { (void)e; hub_pair_ui_close(); }
-static void on_pair_rev(lv_event_t *e) { (void)e; mqtt_link_revoke(); hub_pair_ui_open(); }
+static void fechar_confirmacao_revogar(void)
+{
+    if (s_pair_conf) lv_obj_delete(s_pair_conf);
+    s_pair_conf = NULL;
+    if (s_pair_conf_bloq) {
+        s_pair_conf_bloq = false;
+        nav_block(false);
+    }
+}
+
+static void ao_cancelar_revogar(lv_event_t *e) { (void)e; fechar_confirmacao_revogar(); }
+
+static void ao_confirmar_revogar(lv_event_t *e)
+{
+    (void)e;
+    fechar_confirmacao_revogar();
+    mqtt_link_revoke();
+    hub_pair_ui_close();
+    hub_pair_ui_open();
+}
+
+// c04: confirmação séria; só o botão da direita revoga.
+static void ao_pedir_revogar(lv_event_t *e)
+{
+    (void)e;
+    if (nav_gesture_consumed() || s_pair_conf || !s_pair_panel) return;
+    s_pair_conf = ui_panel_fullscreen(lv_layer_top());
+    lv_obj_set_scrollable(s_pair_conf, false);
+    lv_obj_set_clickable(s_pair_conf, true);
+    s_pair_conf_bloq = true;
+    nav_block(true);
+    cabecalho_v2(s_pair_conf, "Revogar chave?", "Pareamento atual", COL_MUTED);
+    lv_obj_t *corpo = ui_label(s_pair_conf, &font_inter_24, COL_IVORY,
+                               "O Lumen e o celular perderão a conexão até lerem o novo QR.");
+    lv_obj_set_size(corpo, 432, 110);
+    lv_label_set_long_mode(corpo, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_line_space(corpo, 8, 0);
+    lv_obj_set_pos(corpo, 24, 142);
+    lv_obj_t *cancelar = ui_button(s_pair_conf, 208, 64, 15, COL_SURFACE, COL_DIVIDER, 1,
+                                   &font_inter_24, COL_IVORY, "Cancelar", ao_cancelar_revogar, NULL);
+    lv_obj_set_pos(cancelar, 24, 384);
+    lv_obj_set_ext_click_area(cancelar, 8);
+    lv_obj_t *revogar = ui_button(s_pair_conf, 208, 64, 15, COL_SURFACE, COL_RED, 1,
+                                  &font_inter_24, COL_RED, "Revogar", ao_confirmar_revogar, NULL);
+    lv_obj_set_pos(revogar, 248, 384);
+    lv_obj_set_ext_click_area(revogar, 8);
+}
 
 static void on_pair_tick(lv_timer_t *t)
 {
     (void)t;
-    if (s_pair_state) lv_label_set_text(s_pair_state, mqtt_link_state_text());
+    if (s_pair_state) {
+        char s[96];
+        snprintf(s, sizeof(s), "Sala %s · %s", s_pair_sala, mqtt_link_state_text());
+        if (strcmp(lv_label_get_text(s_pair_state), s)) lv_label_set_text(s_pair_state, s);
+    }
+}
+
+static void voltar_pareamento(void)
+{
+    s_pair_pushed = false;
+    hub_pair_ui_close();
+    settings_ui_open();
 }
 
 void hub_pair_ui_open(void)
 {
     if (s_pair_panel) hub_pair_ui_close();
     s_pair_panel = ui_panel_fullscreen(lv_layer_top());
-    lv_obj_add_flag(s_pair_panel, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_remove_flag(s_pair_panel, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_clickable(s_pair_panel, true);
+    lv_obj_set_scrollable(s_pair_panel, false);
+    s_pair_pushed = true;
+    nav_push_back(voltar_pareamento);
 
-    lv_obj_t *tt = ui_label(s_pair_panel, &font_inter_36, COL_IVORY, "Pareamento");
-    lv_obj_set_pos(tt, 26, 14);
-    ui_back_button(s_pair_panel, 108, 42, -22, 12, on_pair_close);
+    mqtt_link_room(s_pair_sala, sizeof(s_pair_sala));
+    char sub[96];
+    snprintf(sub, sizeof(sub), "Sala %s · %s", s_pair_sala, mqtt_link_state_text());
+    s_pair_state = cabecalho_v2(s_pair_panel, "Pareamento", sub, COL_MUTED);
 
-    char room[16];
-    mqtt_link_room(room, sizeof(room));
     if (mqtt_link_has_broker()) {
         char *pj = heap_caps_malloc(512, MALLOC_CAP_SPIRAM);
         if (pj && mqtt_link_get_pair_json(pj, 512)) {
             lv_obj_t *qr = lv_qrcode_create(s_pair_panel);
-            lv_qrcode_set_size(qr, 250);
+            lv_qrcode_set_size(qr, 232);
             lv_qrcode_set_dark_color(qr, lv_color_black());
-            lv_qrcode_set_light_color(qr, lv_color_white());
+            lv_qrcode_set_light_color(qr, lv_color_hex(COL_IVORY));
             lv_qrcode_update(qr, pj, strlen(pj));
-            lv_obj_set_style_border_color(qr, lv_color_white(), 0);  // margem clara para a leitura
-            lv_obj_set_style_border_width(qr, 8, 0);
-            lv_obj_align(qr, LV_ALIGN_TOP_MID, 0, 62);
+            lv_obj_set_style_border_color(qr, lv_color_hex(COL_IVORY), 0);  // margem clara para a leitura
+            lv_obj_set_style_border_width(qr, 6, 0);
+            lv_obj_align(qr, LV_ALIGN_TOP_MID, 0, 120);
+            lv_obj_t *dica = ui_label(s_pair_panel, &font_inter_20, COL_MUTED, "Leia no Lumen e no celular");
+            lv_obj_align(dica, LV_ALIGN_TOP_MID, 0, 366);
         }
         free(pj);
     } else {
@@ -2094,36 +2702,29 @@ void hub_pair_ui_open(void)
         lv_obj_set_width(h, 400);
         lv_label_set_long_mode(h, LV_LABEL_LONG_MODE_WRAP);
         lv_obj_set_style_text_align(h, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_align(h, LV_ALIGN_TOP_MID, 0, 160);
+        lv_obj_align(h, LV_ALIGN_TOP_MID, 0, 200);
     }
-
-    char rl[32];
-    snprintf(rl, sizeof(rl), "Sala %s", room);
-    lv_obj_t *rm = ui_label(s_pair_panel, &font_inter_20, COL_IVORY, rl);
-    lv_obj_align(rm, LV_ALIGN_TOP_MID, 0, 338);
-    s_pair_state = ui_label(s_pair_panel, &font_inter_20, COL_AMBER, mqtt_link_state_text());
-    lv_obj_align(s_pair_state, LV_ALIGN_TOP_MID, 0, 366);
     s_pair_timer = lv_timer_create(on_pair_tick, 1000, NULL);
 
-    lv_obj_t *br = lv_button_create(s_pair_panel);
-    lv_obj_set_size(br, 206, 56);
-    lv_obj_align(br, LV_ALIGN_TOP_MID, 0, 406);
-    lv_obj_set_style_radius(br, 18, 0);
-    lv_obj_set_style_bg_color(br, lv_color_hex(COL_SURFACE), 0);
-    lv_obj_set_style_bg_opa(br, LV_OPA_COVER, 0);
-    lv_obj_set_style_shadow_width(br, 0, 0);
-    lv_obj_add_event_cb(br, on_pair_rev, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *brl = ui_label(br, &font_inter_20, COL_AMBER, "Revogar");
-    lv_obj_center(brl);
+    // Revogar: discreto, no canto, longe do QR.
+    lv_obj_t *br = ui_button(s_pair_panel, 158, 56, 15, COL_SURFACE, COL_DIVIDER, 1,
+                             &font_inter_24, COL_MUTED, "Revogar", ao_pedir_revogar, NULL);
+    lv_obj_set_pos(br, 24, 400);
+    lv_obj_set_ext_click_area(br, 8);
 }
 
 void hub_pair_ui_close(void)
 {
+    fechar_confirmacao_revogar();
     if (s_pair_timer) lv_timer_delete(s_pair_timer);
     s_pair_timer = NULL;
     s_pair_state = NULL;
     if (s_pair_panel) lv_obj_delete(s_pair_panel);
     s_pair_panel = NULL;
+    if (s_pair_pushed) {
+        s_pair_pushed = false;
+        nav_pop_back(voltar_pareamento);
+    }
 }
 
 bool hub_pair_ui_is_open(void) { return s_pair_panel != NULL; }
@@ -2159,19 +2760,19 @@ void hub_tick_lvgl(void)
 {
     if (!s_lock) return;
     atualizar_fontes();
-    if (s_usage_panel && !s_preview_ritmo && !lv_obj_is_scrolling(s_cartoes_uso) &&
-        lv_obj_get_child(lv_layer_top(), -1) == s_usage_panel) {
+    if (s_usage_panel && !s_preview_ritmo && !s_painel_historico && !s_timer_historico &&
+        !s_agent_panel && !s_pair_panel) {
         hub_usage_t uso = {0};
         hub_usage_snapshot(&uso);
         if (!uso_igual(&uso, &s_uso_exibido)) renderizar_uso(uso);
     }
-    hub_atualizar_faixa(s_faixa_uso);
     if (s_painel_historico && !s_historico_em_previa) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
         bool mudou = s_rev_historico_ui != s_rev_historico;
         xSemaphoreGive(s_lock);
         if (mudou) renderizar_historico();
     }
+    atualizar_agentes();
     atualizar_pedido();
 }
 

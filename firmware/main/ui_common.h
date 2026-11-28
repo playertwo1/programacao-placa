@@ -12,6 +12,9 @@ extern "C" {
 #define COL_MUTED    0xAAA6A0
 #define COL_DIVIDER  0x33312E
 #define COL_AMBER    0xE99A3D
+#define COL_CODEX    0xBF9AFF
+#define COL_RED      0xFA494F
+#define COL_ANTIGRAVITY 0xAAA6A0
 
 lv_obj_t *ui_label(lv_obj_t *pai, const lv_font_t *fonte, uint32_t cor, const char *texto);
 lv_obj_t *ui_panel_fullscreen(lv_obj_t *pai);

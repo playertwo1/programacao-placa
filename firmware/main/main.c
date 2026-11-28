@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include "agenda_ui.h"
 #include "ai.h"
 #include "alarms.h"
 #include "bsp/esp-bsp.h"
@@ -28,6 +29,7 @@
 #include "mqtt_link.h"
 #include "memory.h"
 #include "mochi_ui.h"
+#include "nav.h"
 #include "net.h"
 #include "portal.h"
 #include "sdcard_store.h"
@@ -108,9 +110,7 @@ static lv_obj_t *s_err_icon, *s_err_title, *s_err_msg, *s_err_btn1, *s_err_btn1_
 static bool s_chat_expanded = false;
 static bool s_chat_dirty = true;
 static bool s_chat_manual_open = false;
-static lv_point_t s_swipe_start;
-static bool s_swipe_valid = false;
-static bool s_swipe_consumed = false;
+static lv_obj_t *s_dots, *s_hint_l, *s_hint_r;
 static bool s_face_hold_active = false;
 static int64_t s_face_hold_start_us = 0;
 static lv_point_t s_face_hold_pt;
@@ -268,8 +268,7 @@ static void poll_hold_inputs(void)
             if (s_face_hold_active && (esp_timer_get_time() - s_face_hold_start_us) >= 2000000LL) {
                 s_face_hold_active = false;
                 s_face_hold_indev = NULL;
-                s_swipe_valid = false;
-                s_swipe_consumed = true;
+                nav_mark_consumed();
                 s_chat_manual_open = true;
                 s_chat_expanded = false;
                 s_chat_dirty = true;
@@ -286,40 +285,25 @@ static void poll_hold_inputs(void)
 static void on_wifi(lv_event_t *e)
 {
     (void)e;
+    if (nav_gesture_consumed()) return;
     wifi_ui_open();
 }
 
+// So o rosto trata o toque aqui: pressao de 2 s abre a Conversa. Os gestos de
+// deslize da v2 sao detectados em nav.c.
 static void on_idle_touch(lv_event_t *e)
 {
     if (s_last_view != VIEW_IDLE) return;
     lv_indev_t *indev = lv_indev_active();
     if (!indev) return;
-    lv_point_t pt;
-    lv_indev_get_point(indev, &pt);
     lv_event_code_t code = lv_event_get_code(e);
     if (code == LV_EVENT_PRESSED) {
-        s_swipe_start = pt;
-        s_swipe_valid = true;
-        s_swipe_consumed = false;
-        if (lv_event_get_target(e) == s_face) {
-            s_face_hold_active = true;
-            s_face_hold_start_us = esp_timer_get_time();
-            s_face_hold_pt = pt;
-            s_face_hold_indev = indev;
-        }
-    } else if (code == LV_EVENT_RELEASED && s_swipe_valid) {
-        s_face_hold_active = false;
-        s_face_hold_indev = NULL;
-        s_swipe_valid = false;
-        int dx = pt.x - s_swipe_start.x;
-        int dy = pt.y - s_swipe_start.y;
-        if (dx <= -90 && abs(dy) <= 80) {
-            s_swipe_consumed = true;
-            hub_usage_ui_open();
-        } else if (dy >= 90 && abs(dx) <= 80) {
-            s_swipe_consumed = true;
-            settings_ui_open();
-        }
+        lv_point_t pt;
+        lv_indev_get_point(indev, &pt);
+        s_face_hold_active = true;
+        s_face_hold_start_us = esp_timer_get_time();
+        s_face_hold_pt = pt;
+        s_face_hold_indev = indev;
     } else if (code == LV_EVENT_RELEASED) {
         s_face_hold_active = false;
         s_face_hold_indev = NULL;
@@ -335,10 +319,7 @@ static void on_talk_press(lv_event_t *e)
 static void on_face_click(lv_event_t *e)
 {
     (void)e;
-    if (s_swipe_consumed) {
-        s_swipe_consumed = false;
-        return;
-    }
+    if (nav_gesture_consumed()) return;
     if (s_last_view == VIEW_IDLE) {
         mochi_showcase_open(&font_inter_24, &font_inter_20);
     } else if (s_chat_expanded) {
@@ -437,15 +418,14 @@ static void on_task_added_close(lv_event_t *e)
     refresh_ui(NULL);
 }
 
-static void on_clock_click(lv_event_t *e)
+static void on_agentes_tap(lv_event_t *e)
 {
     (void)e;
-    if (s_swipe_consumed) {
-        s_swipe_consumed = false;
-        return;
-    }
-    alarms_ui_open();
+    if (nav_gesture_consumed()) return;
+    nav_goto(NAV_AGENTES);
 }
+
+static bool nav_idle_provider(void) { return s_last_view == VIEW_IDLE; }
 
 static void on_rem_snooze(lv_event_t *e)
 {
@@ -521,6 +501,7 @@ static void poll_alerts_1s(int64_t now_us)
         if (tasks_ui_is_open()) tasks_ui_close();
         if (alarms_ui_is_open()) alarms_ui_close();
         if (mochi_showcase_is_open()) mochi_showcase_close();
+        nav_reset();
         audio_chime();
         return;
     }
@@ -542,6 +523,7 @@ static void poll_alerts_1s(int64_t now_us)
         if (tasks_ui_is_open()) tasks_ui_close();
         if (alarms_ui_is_open()) alarms_ui_close();
         if (mochi_showcase_is_open()) mochi_showcase_close();
+        nav_reset();
         audio_chime();
     }
 }
@@ -616,7 +598,7 @@ static void update_idle_widgets(bool preview_idle)
         lv_label_set_text(s_date, "sex, 27 de nov");
         lv_obj_set_style_text_color(s_weather_lbl, lv_color_hex(COL_MUTED), 0);
         lv_label_set_text(s_weather_lbl, "São Paulo · 22° Limpo");
-        lv_label_set_text(s_wifi, LV_SYMBOL_WIFI " Casa");
+        lv_label_set_text(s_wifi, "Wi-Fi · SD");
         s_short_hint_shown = false;
     } else {
         time_t now = time(NULL);
@@ -646,21 +628,10 @@ static void update_idle_widgets(bool preview_idle)
             lv_label_set_text(s_weather_lbl, wsum);
         }
 
-        char ip[16], ssid[33];
+        char ip[16];
         net_ip(ip, sizeof(ip));
-        net_ssid(ssid, sizeof(ssid));
-        if (net_new_state() == NET_NEW_FAILED && !ip[0]) {
-            lv_label_set_text(s_wifi, LV_SYMBOL_WARNING " Falha Wi-Fi");
-        } else if (ip[0]) {
-            lv_label_set_text_fmt(s_wifi, LV_SYMBOL_WIFI " %s", ssid[0] ? ssid : "Conectado");
-        } else if (ssid[0]) {
-            lv_label_set_text_fmt(s_wifi, LV_SYMBOL_WIFI " %s...", ssid);
-        } else if (!net_configured()) {
-            lv_label_set_text(s_wifi, LV_SYMBOL_WIFI " Sem rede");
-        } else {
-            lv_label_set_text(s_wifi, LV_SYMBOL_WIFI " Procurando...");
-        }
         s_has_sd = sdcard_is_mounted();
+        lv_label_set_text_fmt(s_wifi, "%s%s", ip[0] ? "Wi-Fi" : "Sem Wi-Fi", s_has_sd ? " · SD" : "");
     }
 
     battery_status_t b;
@@ -807,12 +778,17 @@ static void refresh_ui(lv_timer_t *t)
     set_visible(s_rem_view, is_rem);
     set_visible(s_err_view, is_err);
     set_visible(s_face, !is_err && !is_task && !is_rem);
+    set_visible(s_hint_l, is_idle);
+    set_visible(s_hint_r, is_idle);
+    set_visible(s_dots, is_idle);
     set_visible(s_act_back_btn, is_act);
     set_visible(s_act_mic_btn, is_act && s_has_audio);
 
     if (is_idle) {
         mochi_face_set_compact(false);
         lv_obj_set_pos(s_face, 0, 180);
+        // d02: pedido pendente (P2) acende a dica da esquerda em ambar.
+        lv_obj_set_style_bg_color(s_hint_l, lv_color_hex(hub_pedido_pendente() ? COL_AMBER : COL_MUTED), 0);
         bool holding_face = (s_face_hold_active && (now_us - s_face_hold_start_us) >= 300000LL);
         mochi_face_set_state(holding_face ? MOCHI_FACE_LISTENING : MOCHI_FACE_CALM, holding_face ? 40 : 0);
 
@@ -991,60 +967,61 @@ static void build_idle_view(lv_obj_t *scr)
 {
     s_idle_view = make_view(scr);
 
-    lv_obj_t *top = lv_obj_create(s_idle_view);
-    lv_obj_remove_style_all(top);
-    lv_obj_set_size(top, 436, 42);
-    lv_obj_set_pos(top, 22, 12);
+    // Esquerda: "Wi-Fi · SD" (toque abre as redes).
+    s_wifi_btn = lv_button_create(s_idle_view);
+    lv_obj_remove_style_all(s_wifi_btn);
+    lv_obj_set_size(s_wifi_btn, 128, 80);
+    lv_obj_set_pos(s_wifi_btn, 0, 0);
+    lv_obj_add_event_cb(s_wifi_btn, on_wifi, LV_EVENT_CLICKED, NULL);
+    s_wifi = ui_label(s_wifi_btn, &font_inter_20, COL_MUTED, NULL);
+    lv_obj_set_pos(s_wifi, 24, 24);
 
-    lv_obj_t *wifi_btn = lv_button_create(top);
-    s_wifi_btn = wifi_btn;
-    lv_obj_remove_style_all(wifi_btn);
-    lv_obj_set_size(wifi_btn, 250, 42);
-    lv_obj_align(wifi_btn, LV_ALIGN_LEFT_MID, 0, 0);
-    lv_obj_set_style_bg_opa(wifi_btn, LV_OPA_TRANSP, 0);
-    lv_obj_add_event_cb(wifi_btn, on_wifi, LV_EVENT_CLICKED, NULL);
+    // Centro: faixa de agentes na caixa (128,0,224,80); toque abre Agentes.
+    // A faixa do hub fica sem clique proprio para nao abrir duas coisas.
+    lv_obj_t *caixa = lv_obj_create(s_idle_view);
+    lv_obj_remove_style_all(caixa);
+    lv_obj_set_size(caixa, 224, 80);
+    lv_obj_set_pos(caixa, 128, 0);
+    lv_obj_add_flag(caixa, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(caixa, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(caixa, on_agentes_tap, LV_EVENT_CLICKED, NULL);
+    s_faixa_descanso = hub_faixa_agentes(caixa, 0, 0, 224);
+    lv_obj_remove_flag(s_faixa_descanso, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_align(s_faixa_descanso, LV_ALIGN_TOP_MID, 0, 21);
 
-    s_wifi = ui_label(wifi_btn, &font_inter_20, COL_MUTED, NULL);
-    lv_obj_set_width(s_wifi, 246);
-    lv_label_set_long_mode(s_wifi, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_align(s_wifi, LV_ALIGN_LEFT_MID, 0, 0);
+    // Direita: bateria alinhada a x=456.
+    s_batt = ui_label(s_idle_view, &font_inter_20, COL_MUTED, NULL);
+    lv_obj_align(s_batt, LV_ALIGN_TOP_RIGHT, -24, 24);
 
-    // Direita do topo: contadores de agentes e, ao lado, a bateria.
-    lv_obj_t *direita = lv_obj_create(top);
-    lv_obj_remove_style_all(direita);
-    lv_obj_set_size(direita, LV_SIZE_CONTENT, 42);
-    lv_obj_align(direita, LV_ALIGN_RIGHT_MID, 0, 0);
-    lv_obj_set_flex_flow(direita, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(direita, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(direita, 14, 0);
-    lv_obj_add_flag(direita, LV_OBJ_FLAG_EVENT_BUBBLE);
+    // Hora sem alvo de toque.
+    s_clock = ui_label(s_idle_view, &font_inter_80, COL_IVORY, NULL);
+    lv_obj_set_size(s_clock, 480, 70);
+    lv_obj_set_style_text_align(s_clock, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(s_clock, 0, 54);
 
-    s_faixa_descanso = hub_faixa_agentes(direita, 0, 0, 0);
-
-    s_batt = ui_label(direita, &font_inter_20, COL_MUTED, NULL);
-
-    lv_obj_add_flag(s_idle_view, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(s_idle_view, on_idle_touch, LV_EVENT_PRESSED, NULL);
-    lv_obj_add_event_cb(s_idle_view, on_idle_touch, LV_EVENT_RELEASED, NULL);
-
-    lv_obj_t *clock_box = lv_obj_create(s_idle_view);
-    lv_obj_remove_style_all(clock_box);
-    lv_obj_set_size(clock_box, 360, 114);
-    lv_obj_set_pos(clock_box, 60, 44);
-    lv_obj_set_flex_flow(clock_box, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_flex_align(clock_box, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_row(clock_box, 2, 0);
-    lv_obj_add_flag(clock_box, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_EVENT_BUBBLE);
-    lv_obj_add_event_cb(clock_box, on_clock_click, LV_EVENT_CLICKED, NULL);
-
-    s_clock = ui_label(clock_box, &font_inter_80, COL_IVORY, NULL);
-    s_date = ui_label(clock_box, &font_inter_24, COL_MUTED, NULL);
+    s_date = ui_label(s_idle_view, &font_inter_20, COL_MUTED, NULL);
+    lv_obj_set_size(s_date, 480, 26);
+    lv_obj_set_style_text_align(s_date, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(s_date, 0, 132);
 
     s_weather_lbl = ui_label(s_idle_view, &font_inter_20, COL_MUTED, NULL);
     lv_obj_set_size(s_weather_lbl, 432, 26);
     lv_label_set_long_mode(s_weather_lbl, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_style_text_align(s_weather_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_pos(s_weather_lbl, 24, 160);
+}
+
+static lv_obj_t *make_hint(lv_obj_t *scr, int x)
+{
+    lv_obj_t *h = lv_obj_create(scr);
+    lv_obj_remove_style_all(h);
+    lv_obj_set_size(h, 4, 32);
+    lv_obj_set_pos(h, x, 232);
+    lv_obj_set_style_radius(h, 2, 0);
+    lv_obj_set_style_bg_color(h, lv_color_hex(COL_MUTED), 0);
+    lv_obj_set_style_bg_opa(h, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(h, LV_OBJ_FLAG_CLICKABLE);
+    return h;
 }
 
 static void build_active_view(lv_obj_t *scr)
@@ -1355,6 +1332,20 @@ static void build_ui(void)
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
     lv_obj_set_scrollable(scr, false);
 
+    nav_init(bsp_display_get_input_dev());
+    nav_set_idle_provider(nav_idle_provider);
+    nav_set_swipe_down(settings_ui_open);
+    static const nav_page_ops_t k_uso = {hub_usage_ui_open, hub_usage_ui_close};
+    static const nav_page_ops_t k_agentes = {hub_agentes_ui_open, hub_agentes_ui_close};
+    static const nav_page_ops_t k_tarefas = {tasks_ui_open, tasks_ui_close};
+    static const nav_page_ops_t k_alarmes = {alarms_ui_open, alarms_ui_close};
+    static const nav_page_ops_t k_agenda = {agenda_ui_open, agenda_ui_close};
+    nav_register_page(NAV_USO, &k_uso);
+    nav_register_page(NAV_AGENTES, &k_agentes);
+    nav_register_page(NAV_TAREFAS, &k_tarefas);
+    nav_register_page(NAV_ALARMES, &k_alarmes);
+    nav_register_page(NAV_AGENDA, &k_agenda);
+
     build_idle_view(scr);
     build_active_view(scr);
 
@@ -1366,6 +1357,11 @@ static void build_ui(void)
         lv_obj_add_event_cb(s_face, on_idle_touch, LV_EVENT_RELEASED, NULL);
         lv_obj_add_event_cb(s_face, on_face_click, LV_EVENT_CLICKED, NULL);
     }
+
+    // Dicas de borda e pontos da faixa ficam acima do rosto (z-order).
+    s_hint_l = make_hint(scr, 24);
+    s_hint_r = make_hint(scr, 452);
+    s_dots = nav_dots_create(scr, NAV_DESCANSO, true);
 
     build_active_overlay_buttons(scr);
     build_task_view(scr);

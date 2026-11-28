@@ -1,10 +1,12 @@
 #include "ui_common.h"
 
+#include "agenda_ui.h"
 #include "alarms.h"
 #include "extras.h"
 #include "fonts.h"
 #include "hub.h"
 #include "mochi_ui.h"
+#include "nav.h"
 #include "notif_ui.h"
 #include "sdcard_store.h"
 #include "tasks_ui.h"
@@ -64,10 +66,12 @@ void ui_back_button(lv_obj_t *pai, int largura, int altura, int x, int y, lv_eve
     lv_obj_align(botao, LV_ALIGN_TOP_RIGHT, x, y);
 }
 
+
 void ui_close_all_overlays(void)
 {
     if (tasks_ui_is_open()) tasks_ui_close();
     if (alarms_ui_is_open()) alarms_ui_close();
+    if (agenda_ui_is_open()) agenda_ui_close();
     if (mochi_showcase_is_open()) mochi_showcase_close();
     if (sdcard_ui_is_open()) sdcard_ui_close();
     hub_jobs_fechar();
@@ -76,4 +80,5 @@ void ui_close_all_overlays(void)
     if (hub_pair_ui_is_open()) hub_pair_ui_close();
     if (notif_ui_is_open()) notif_ui_close();
     if (extras_ui_is_open()) extras_ui_close_all();
+    nav_reset();
 }

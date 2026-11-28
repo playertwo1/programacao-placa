@@ -29,6 +29,8 @@
 #include "extras.h"
 #include "fonts.h"
 #include "hub.h"
+#include "nav.h"
+#include "agenda_ui.h"
 #include "crypto_box.h"
 #include "memory.h"
 #include "mqtt_link.h"
@@ -648,17 +650,16 @@ static void handle_line(const char *line)
                    (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
     } else if (strcmp(line, "extras test") == 0) {
         char *w = heap_caps_calloc(1, 512, MALLOC_CAP_SPIRAM);
-        char hrep[160] = "", mrep[128] = "";
+        char hrep[160] = "";
         bool wok = w && extras_web_search("Brasil", w, 512);
         bool hok = extras_home_control("ligar", "Luz da sala", hrep, sizeof(hrep));
-        bool mok = extras_music_control("tocar", mrep, sizeof(mrep));
         int prev_c = mochi_get_character();
         mochi_set_character(1);
         bool cok = (mochi_get_character() == 1);
         mochi_set_character(prev_c);
-        usj_printf("%s extras test web=%d home=%d music=%d char=%d web_len=%d min_int=%u\n",
-                   (wok && hok && mok && cok) ? "OK" : "ERR",
-                   wok ? 1 : 0, hok ? 1 : 0, mok ? 1 : 0, cok ? 1 : 0,
+        usj_printf("%s extras test web=%d home=%d char=%d web_len=%d min_int=%u\n",
+                   (wok && hok && cok) ? "OK" : "ERR",
+                   wok ? 1 : 0, hok ? 1 : 0, cok ? 1 : 0,
                    w ? (int)strlen(w) : 0,
                    (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
         free(w);
@@ -855,6 +856,18 @@ static void handle_line(const char *line)
             usj_printf("OK ui agent\n");
             return;
         }
+        if (strncmp(m, "page ", 5) == 0) {
+            // ui page <0-5>: Uso, Agentes, Descanso, Tarefas, Alarmes, Agenda (navegacao v2)
+            int pg = atoi(m + 5);
+            if (pg < 0 || pg >= NAV_PAGINAS) { usj_printf("ERR ui page\n"); return; }
+            bsp_display_lock(-1);
+            fechar_telas_de_previa();
+            ui_set_preview(UI_PREVIEW_IDLE);
+            nav_goto((nav_page_t)pg);
+            bsp_display_unlock();
+            usj_printf("OK ui page %d\n", pg);
+            return;
+        }
         if (strcmp(m, "tasks") == 0) {
             bsp_display_lock(-1);
             fechar_telas_de_previa();
@@ -892,9 +905,10 @@ static void handle_line(const char *line)
         }
         if (strcmp(m, "sd_info") == 0 || strcmp(m, "usage") == 0 || strcmp(m, "history") == 0 ||
             strcmp(m, "needs_you_question") == 0 || strcmp(m, "needs_you_permission") == 0 ||
-            strcmp(m, "needs_you_private") == 0 || strcmp(m, "agent_turn") == 0 || strcmp(m, "agent_approve") == 0 ||
+            strcmp(m, "needs_you_private") == 0 || strcmp(m, "needs_you_pc_only") == 0 ||
+            strcmp(m, "agentes") == 0 || strcmp(m, "agenda") == 0 || strcmp(m, "agent_turn") == 0 || strcmp(m, "agent_approve") == 0 ||
             strcmp(m, "pair") == 0 || strcmp(m, "notif") == 0 ||
-            strcmp(m, "music") == 0 || strcmp(m, "home") == 0 ||
+            strcmp(m, "home") == 0 ||
             strcmp(m, "web") == 0 || strcmp(m, "settings") == 0) {
             bsp_display_lock(-1);
             fechar_telas_de_previa();
@@ -905,12 +919,14 @@ static void handle_line(const char *line)
             }
             else if (strcmp(m, "needs_you_question") == 0) hub_needs_you_preview(0);
             else if (strcmp(m, "needs_you_permission") == 0) hub_needs_you_preview(1);
-            else if (strcmp(m, "needs_you_private") == 0) hub_needs_you_preview(2);
+            else if (strcmp(m, "needs_you_pc_only") == 0) hub_needs_you_preview(2);
+            else if (strcmp(m, "needs_you_private") == 0) hub_needs_you_preview(3);
+            else if (strcmp(m, "agentes") == 0) hub_agentes_ui_open();
+            else if (strcmp(m, "agenda") == 0) agenda_ui_open();
             else if (strcmp(m, "agent_turn") == 0) hub_agent_ui_preview(false, false);
             else if (strcmp(m, "agent_approve") == 0) hub_agent_ui_preview(true, true);
             else if (strcmp(m, "pair") == 0) hub_pair_ui_open();
             else if (strcmp(m, "notif") == 0) notif_ui_set_preview();
-            else if (strcmp(m, "music") == 0) extras_set_preview(0);
             else if (strcmp(m, "home") == 0) extras_set_preview(1);
             else if (strcmp(m, "web") == 0) extras_set_preview(2);
             else if (strcmp(m, "settings") == 0) settings_ui_open();
@@ -1024,6 +1040,7 @@ void harness_start(lv_display_t *disp)
     lv_indev_set_type(s_indev, LV_INDEV_TYPE_POINTER);
     lv_indev_set_display(s_indev, disp);
     lv_indev_set_read_cb(s_indev, indev_read_cb);
+    nav_init(s_indev);  // gestos da navegacao v2 tambem pelo touch virtual
     bsp_display_unlock();
 
     BaseType_t ok = xTaskCreateWithCaps(harness_task, "harness", 16384, NULL, 2, NULL,

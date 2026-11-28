@@ -33,6 +33,7 @@ int tasks_tombstone_count(void);
 void tasks_format_for_prompt(char *buf, size_t len);
 int tasks_dump_lines(char *buf, size_t len);
 void tasks_clear_all(void);
+bool tasks_delete_id(uint32_t id);  // apaga uma tarefa criando a lapide (UI de Tarefas)
 
 void tasks_ui_open(void);
 void tasks_ui_close(void);

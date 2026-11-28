@@ -20,6 +20,8 @@ static EXT_RAM_BSS_ATTR char s_notif_title[64];
 static EXT_RAM_BSS_ATTR char s_notif_body[160];
 static SemaphoreHandle_t s_lock = NULL;
 static lv_obj_t *s_notif_panel = NULL;
+static lv_timer_t *s_notif_timer = NULL;
+static bool s_notif_silent = false;
 
 static portMUX_TYPE s_init_mux = portMUX_INITIALIZER_UNLOCKED;
 static StaticSemaphore_t s_lock_buf;
@@ -48,59 +50,68 @@ static bool allowed_notif_app(const char *app)
 
 static void on_notif_close(lv_event_t *e) { (void)e; notif_ui_close(); }
 
+static void on_notif_timeout(lv_timer_t *t)
+{
+    (void)t;
+    notif_ui_close();   // apaga a faixa e o proprio timer
+}
+
+// Faixa na parte de baixo (v2 no01/no02): cartao de 432 px acima dos pontos da
+// faixa de navegacao, y=343 (normal) ou 361 (silenciosa), termina em y=430.
+// Fica em lv_layer_top() e some sozinha (4 s; 2 s se silenciosa). Toque a fecha.
 static void notif_ui_open(void)
 {
     if (s_notif_panel) notif_ui_close();
     char app[32], title[64], body[160];
+    bool silent;
     lock_take();
     strlcpy(app, s_notif_app, sizeof(app));
     strlcpy(title, s_notif_title, sizeof(title));
     strlcpy(body, s_notif_body, sizeof(body));
+    silent = s_notif_silent;
     lock_give();
+    if (app[0] >= 'a' && app[0] <= 'z') app[0] = (char)(app[0] - 'a' + 'A');
 
-    s_notif_panel = ui_panel_fullscreen(lv_layer_top());
-    lv_obj_set_style_border_width(s_notif_panel, 2, 0);
-    lv_obj_set_style_border_color(s_notif_panel, lv_color_hex(COL_AMBER), 0);
+    int y = silent ? 361 : 343;
+    s_notif_panel = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(s_notif_panel);
+    lv_obj_set_size(s_notif_panel, 432, 430 - y);
+    lv_obj_set_pos(s_notif_panel, 24, y);
+    lv_obj_set_style_radius(s_notif_panel, 16, 0);
+    lv_obj_set_style_bg_color(s_notif_panel, lv_color_hex(COL_SURFACE), 0);
+    lv_obj_set_style_bg_opa(s_notif_panel, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_notif_panel, 1, 0);
+    lv_obj_set_style_border_color(s_notif_panel, lv_color_hex(COL_DIVIDER), 0);
+    lv_obj_set_style_pad_hor(s_notif_panel, 16, 0);
+    lv_obj_set_style_pad_ver(s_notif_panel, 8, 0);
     lv_obj_add_flag(s_notif_panel, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(s_notif_panel, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(s_notif_panel, on_notif_close, LV_EVENT_CLICKED, NULL);
 
-    char hdr[48];
-    snprintf(hdr, sizeof(hdr), LV_SYMBOL_BELL " Celular · %s", app);
-    ui_label(s_notif_panel, &font_inter_20, COL_AMBER, hdr);
-    lv_obj_set_pos(lv_obj_get_child(s_notif_panel, 0), 28, 28);
+    char hdr[112];
+    snprintf(hdr, sizeof(hdr), "%s · %s", app, title);
+    lv_obj_t *h = ui_label(s_notif_panel, &font_inter_20, COL_MUTED, hdr);
+    lv_obj_set_width(h, 398);
+    lv_label_set_long_mode(h, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_pos(h, 0, 0);
 
-    lv_obj_t *tl = ui_label(s_notif_panel, &font_inter_36, COL_IVORY, title);
-    lv_obj_set_width(tl, 424);
-    lv_label_set_long_mode(tl, LV_LABEL_LONG_MODE_WRAP);
-    lv_obj_set_pos(tl, 28, 78);
+    if (body[0]) {
+        lv_obj_t *bl = ui_label(s_notif_panel, silent ? &font_inter_20 : &font_inter_24,
+                                COL_IVORY, body);
+        lv_obj_set_width(bl, 398);
+        lv_label_set_long_mode(bl, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_set_height(bl, silent ? 26 : 30);
+        lv_obj_set_pos(bl, 0, 28);
+    }
 
-    lv_obj_t *card = lv_obj_create(s_notif_panel);
-    lv_obj_remove_style_all(card);
-    lv_obj_set_size(card, 424, 210);
-    lv_obj_set_pos(card, 28, 152);
-    lv_obj_set_style_radius(card, 20, 0);
-    lv_obj_set_style_bg_color(card, lv_color_hex(COL_SURFACE), 0);
-    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
-    lv_obj_set_style_pad_all(card, 20, 0);
-
-    lv_obj_t *bl = ui_label(card, &font_inter_24, COL_IVORY, body);
-    lv_obj_set_width(bl, 384);
-    lv_label_set_long_mode(bl, LV_LABEL_LONG_MODE_WRAP);
-
-    lv_obj_t *btn = lv_button_create(s_notif_panel);
-    lv_obj_set_size(btn, 220, 66);
-    lv_obj_align(btn, LV_ALIGN_BOTTOM_MID, 0, -28);
-    lv_obj_set_style_radius(btn, 20, 0);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(COL_AMBER), 0);
-    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
-    lv_obj_set_style_shadow_width(btn, 0, 0);
-    lv_obj_add_event_cb(btn, on_notif_close, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *okl = ui_label(btn, &font_inter_20, 0x000000, "Dispensar");
-    lv_obj_center(okl);
+    s_notif_timer = lv_timer_create(on_notif_timeout, silent ? 2000 : 4000, NULL);
+    lv_timer_set_repeat_count(s_notif_timer, 1);
 }
 
 void notif_ui_close(void)
 {
+    if (s_notif_timer) lv_timer_delete(s_notif_timer);
+    s_notif_timer = NULL;
     if (s_notif_panel) lv_obj_delete(s_notif_panel);
     s_notif_panel = NULL;
 }
@@ -114,6 +125,7 @@ void notif_ui_set_preview(void)
     strlcpy(s_notif_app, "whatsapp", sizeof(s_notif_app));
     strlcpy(s_notif_title, "Rafael", sizeof(s_notif_title));
     strlcpy(s_notif_body, "Me avisa quando chegar em casa!", sizeof(s_notif_body));
+    s_notif_silent = false;
     lock_give();
     notif_ui_open();
 }
@@ -126,6 +138,7 @@ void notif_ui_post(const char *app, const char *title, const char *body, bool si
     strlcpy(s_notif_app, app, sizeof(s_notif_app));
     strlcpy(s_notif_title, (title && title[0]) ? title : "Notificação", sizeof(s_notif_title));
     strlcpy(s_notif_body, body ? body : "", sizeof(s_notif_body));
+    s_notif_silent = silent;
     lock_give();
     s_open_notif_req = true;
     if (!silent) audio_chime();

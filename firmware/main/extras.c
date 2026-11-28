@@ -1,5 +1,5 @@
 // Extras da V12: pesquisa web (Wikipedia PT / DuckDuckGo), controle de casa
-// (Home Assistant REST API se configurado ou painel demonstrativo) e musica/volume,
+// (Home Assistant REST API se configurado ou painel demonstrativo),
 // com telas 480x480 seguindo docs/design/referencias/09..11.
 #include "ui_common.h"
 #include "extras.h"
@@ -9,7 +9,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "audio.h"
 #include "cJSON.h"
 #include "esp_attr.h"
 #include "esp_crt_bundle.h"
@@ -23,8 +22,6 @@
 #include "fonts.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
-#include "hub.h"
-#include "mqtt_link.h"
 #include "lvgl.h"
 #include "nvs.h"
 
@@ -53,18 +50,10 @@ static EXT_RAM_BSS_ATTR home_dev_t s_devs[3] = {
 };
 static EXT_RAM_BSS_ATTR char s_home_msg[128] = "Home Assistant nao configurado";
 
-static const char *const k_tracks[3][2] = {
-    {"Lo-fi da Mesa", "Segunda Mente"},
-    {"Chuva na Janela", "Foco Calmo"},
-    {"Café da Manhã", "Acústico BR"},
-};
-static bool s_music_playing = false;
-static int s_music_idx = 0;
-
 static SemaphoreHandle_t s_lock;
 static persist_debounce_t s_save_db;
 static lv_obj_t *s_panel = NULL;
-static int s_ui_kind = -1;  // 0=music, 1=home, 2=web
+static int s_ui_kind = -1;  // 1=home, 2=web
 
 static void on_save_timer(void)
 {
@@ -313,77 +302,6 @@ bool extras_home_control(const char *action, const char *device, char *out_reply
     return true;
 }
 
-static bool send_pc_media(const char *act)
-{
-    char burl[128] = "", bkey[80] = "";
-    hub_get_bridge_url(burl, sizeof(burl));
-    hub_get_bridge_key(bkey, sizeof(bkey));
-    if (!burl[0] || !bkey[0]) return false;
-
-    char url[160], body[64], auth[96];
-    snprintf(url, sizeof(url), "%s/v1/media", burl);
-    snprintf(body, sizeof(body), "{\"action\":\"%s\"}", act);
-    snprintf(auth, sizeof(auth), "Bearer %s", bkey);
-
-    esp_http_client_config_t cfg = {
-        .url = url,
-        .method = HTTP_METHOD_POST,
-        .timeout_ms = 1200,
-        .keep_alive_enable = false,
-    };
-    esp_http_client_handle_t c = esp_http_client_init(&cfg);
-    if (!c) return false;
-    esp_http_client_set_header(c, "Authorization", auth);
-    esp_http_client_set_header(c, "Content-Type", "application/json");
-    bool ok = (esp_http_client_open(c, strlen(body)) == ESP_OK &&
-               esp_http_client_write(c, body, strlen(body)) == (int)strlen(body) &&
-               esp_http_client_fetch_headers(c) >= 0 &&
-               esp_http_client_get_status_code(c) == 200);
-    esp_http_client_cleanup(c);
-    return ok;
-}
-
-bool extras_music_control(const char *action, char *out_reply, size_t len)
-{
-    if (!action || !action[0]) action = "alternar";
-    const char *pc_act = "play_pause";
-    if (strcmp(action, "tocar") == 0) {
-        s_music_playing = true;
-    } else if (strcmp(action, "pausar") == 0) {
-        s_music_playing = false;
-    } else if (strcmp(action, "proxima") == 0) {
-        s_music_idx = (s_music_idx + 1) % 3;
-        s_music_playing = true;
-        pc_act = "next";
-    } else if (strcmp(action, "anterior") == 0) {
-        s_music_idx = (s_music_idx + 2) % 3;
-        s_music_playing = true;
-        pc_act = "prev";
-    } else if (strcmp(action, "volume_mais") == 0) {
-        audio_set_volume(audio_get_volume() + 10);
-        pc_act = "vol_up";
-    } else if (strcmp(action, "volume_menos") == 0) {
-        audio_set_volume(audio_get_volume() - 10);
-        pc_act = "vol_down";
-    } else {
-        s_music_playing = !s_music_playing;
-    }
-
-    bool pc = false;
-    if (mqtt_link_connected()) {
-        char body[48];
-        snprintf(body, sizeof(body), "{\"action\":\"%s\"}", pc_act);
-        pc = mqtt_link_publish_sealed("pc/midia", body, false);
-    }
-    if (!pc) pc = send_pc_media(pc_act);
-    if (out_reply && len) {
-        snprintf(out_reply, len, "%s (%s), volume %d%%.",
-                 s_music_playing ? k_tracks[s_music_idx][0] : "Pausado",
-                 pc ? "PC" : "local", audio_get_volume());
-    }
-    return true;
-}
-
 static void on_close(lv_event_t *e)
 {
     (void)e;
@@ -403,86 +321,6 @@ static lv_obj_t *begin_screen(const char *title, int kind)
 
     ui_back_button(s_panel, 116, 52, -20, 20, on_close);
     return s_panel;
-}
-
-static void on_music_btn(lv_event_t *e)
-{
-    const char *act = (const char *)lv_event_get_user_data(e);
-    char unused[64];
-    extras_music_control(act, unused, sizeof(unused));
-    extras_music_ui_open();
-}
-
-void extras_music_ui_open(void)
-{
-    lv_obj_t *p = begin_screen("Música", 0);
-
-    lv_obj_t *trk = ui_label(p, &font_inter_36, COL_IVORY, k_tracks[s_music_idx][0]);
-    lv_obj_set_width(trk, 424);
-    lv_label_set_long_mode(trk, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_style_text_align(trk, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(trk, LV_ALIGN_TOP_MID, 0, 108);
-
-    lv_obj_t *art = ui_label(p, &font_inter_24, COL_MUTED, k_tracks[s_music_idx][1]);
-    lv_obj_align(art, LV_ALIGN_TOP_MID, 0, 158);
-
-    lv_obj_t *bar = lv_bar_create(p);
-    lv_obj_set_size(bar, 380, 10);
-    lv_obj_align(bar, LV_ALIGN_TOP_MID, 0, 214);
-    lv_bar_set_range(bar, 0, 100);
-    lv_bar_set_value(bar, s_music_playing ? 42 : 18, LV_ANIM_OFF);
-    lv_obj_set_style_radius(bar, LV_RADIUS_CIRCLE, LV_PART_MAIN);
-    lv_obj_set_style_radius(bar, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
-    lv_obj_set_style_bg_color(bar, lv_color_hex(COL_SURFACE), LV_PART_MAIN);
-    lv_obj_set_style_bg_color(bar, lv_color_hex(COL_AMBER), LV_PART_INDICATOR);
-
-    static const struct { const char *lbl; const char *act; int x; bool prim; } btns[3] = {
-        {LV_SYMBOL_PREV, "anterior", 92, false},
-        {NULL, "alternar", 200, true},
-        {LV_SYMBOL_NEXT, "proxima", 308, false},
-    };
-    for (int i = 0; i < 3; i++) {
-        lv_obj_t *b = lv_button_create(p);
-        lv_obj_set_size(b, 80, 80);
-        lv_obj_set_pos(b, btns[i].x, 256);
-        lv_obj_set_style_radius(b, 40, 0);
-        lv_obj_set_style_bg_color(b, lv_color_hex(btns[i].prim ? COL_AMBER : COL_SURFACE), 0);
-        lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(b, btns[i].prim ? 0 : 1, 0);
-        lv_obj_set_style_border_color(b, lv_color_hex(COL_DIVIDER), 0);
-        lv_obj_set_style_shadow_width(b, 0, 0);
-        lv_obj_add_event_cb(b, on_music_btn, LV_EVENT_CLICKED, (void *)btns[i].act);
-        const char *txt = btns[i].lbl ? btns[i].lbl : (s_music_playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
-        lv_obj_t *bl = ui_label(b, &font_inter_24, btns[i].prim ? 0x000000 : COL_IVORY, txt);
-        lv_obj_center(bl);
-    }
-
-    char vbuf[32];
-    snprintf(vbuf, sizeof(vbuf), "Volume %d%%", audio_get_volume());
-    lv_obj_t *vlbl = ui_label(p, &font_inter_20, COL_MUTED, vbuf);
-    lv_obj_align(vlbl, LV_ALIGN_BOTTOM_MID, 0, -44);
-
-    lv_obj_t *bm = lv_button_create(p);
-    lv_obj_set_size(bm, 90, 56);
-    lv_obj_set_pos(bm, 40, 396);
-    lv_obj_set_style_radius(bm, 18, 0);
-    lv_obj_set_style_bg_color(bm, lv_color_hex(COL_SURFACE), 0);
-    lv_obj_set_style_bg_opa(bm, LV_OPA_COVER, 0);
-    lv_obj_set_style_shadow_width(bm, 0, 0);
-    lv_obj_add_event_cb(bm, on_music_btn, LV_EVENT_CLICKED, "volume_menos");
-    lv_obj_t *lbm = ui_label(bm, &font_inter_24, COL_IVORY, "-");
-    lv_obj_center(lbm);
-
-    lv_obj_t *bp = lv_button_create(p);
-    lv_obj_set_size(bp, 90, 56);
-    lv_obj_set_pos(bp, 350, 396);
-    lv_obj_set_style_radius(bp, 18, 0);
-    lv_obj_set_style_bg_color(bp, lv_color_hex(COL_SURFACE), 0);
-    lv_obj_set_style_bg_opa(bp, LV_OPA_COVER, 0);
-    lv_obj_set_style_shadow_width(bp, 0, 0);
-    lv_obj_add_event_cb(bp, on_music_btn, LV_EVENT_CLICKED, "volume_mais");
-    lv_obj_t *lbp = ui_label(bp, &font_inter_24, COL_IVORY, "+");
-    lv_obj_center(lbp);
 }
 
 static void on_home_row(lv_event_t *e)
@@ -565,8 +403,7 @@ bool extras_ui_is_open(void)
 #ifdef CONFIG_APP_DEV_TOOLS
 void extras_set_preview(int kind)
 {
-    if (kind == 0) extras_music_ui_open();
-    else if (kind == 1) extras_home_ui_open();
+    if (kind == 1) extras_home_ui_open();
     else extras_web_ui_open();
 }
 #endif

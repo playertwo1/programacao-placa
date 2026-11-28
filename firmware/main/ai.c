@@ -5,6 +5,7 @@
 #include <string.h>
 #include <time.h>
 #include "alarms.h"
+#include "audio.h"
 #include "cJSON.h"
 #include "esp_attr.h"
 #include "esp_crt_bundle.h"
@@ -366,7 +367,7 @@ static char *build_instructions(bool with_tools)
              with_tools
                  ? " Use sempre as ferramentas anotar_tarefa, listar_tarefas, concluir_tarefa, "
                    "agendar_lembrete, configurar_alarme, clima_cidade, "
-                   "pesquisar_web, controlar_casa, controlar_musica e buscar_memoria quando o usuário pedir "
+                   "pesquisar_web, controlar_casa, ajustar_volume e buscar_memoria quando o usuário pedir "
                    "ou perguntar sobre conversas e fatos antigos."
                  : "",
              ctx->clima, ctx->tarefas, ctx->alarmes, ctx->memoria);
@@ -434,8 +435,8 @@ static char *build_request_json(cJSON *input_arr, bool with_tools, const char *o
             {"acao", "'listar', 'ligar', 'desligar' ou 'alternar'", true},
             {"aparelho", "Nome ou entidade do aparelho, ex.: luz da sala", true},
         };
-        static const tool_arg_t a_mus[] = {
-            {"acao", "'tocar', 'pausar', 'alternar', 'proxima', 'anterior', 'volume_mais' ou 'volume_menos'", true},
+        static const tool_arg_t a_vol[] = {
+            {"acao", "'volume_mais' para aumentar ou 'volume_menos' para diminuir o alto-falante", true},
         };
         static const tool_arg_t a_mem[] = {
             {"termo", "Palavra-chave do assunto antigo para buscar", true},
@@ -448,7 +449,7 @@ static char *build_request_json(cJSON *input_arr, bool with_tools, const char *o
         add_tool_schema_ex(tools, "clima_cidade", "Consulta o clima de agora/amanhã ou altera a cidade salva na placa.", a_cli, 1);
         add_tool_schema_ex(tools, "pesquisar_web", "Pesquisa informações gerais na web em português.", a_web, 1);
         add_tool_schema_ex(tools, "controlar_casa", "Lista ou aciona aparelhos da casa no Home Assistant.", a_casa, 2);
-        add_tool_schema_ex(tools, "controlar_musica", "Controla reprodução de música/mídia ou volume do alto-falante.", a_mus, 1);
+        add_tool_schema_ex(tools, "ajustar_volume", "Ajusta o volume do alto-falante da placa.", a_vol, 1);
         add_tool_schema_ex(tools, "buscar_memoria", "Busca fatos e conversas antigas no histórico do cartão SD e da memória.", a_mem, 1);
     }
     cJSON_AddBoolToObject(req, "stream", true);
@@ -683,13 +684,22 @@ static void exec_tool_call(sse_ctx_t *ctx, cJSON *item)
         cJSON_AddBoolToObject(res, "ok", ok);
         cJSON_AddStringToObject(res, "estado", hbuf);
         append_fallback(ctx, hbuf);
-    } else if (strcmp(name, "controlar_musica") == 0) {
+    } else if (strcmp(name, "ajustar_volume") == 0) {
         const char *acao = args ? cJSON_GetStringValue(cJSON_GetObjectItem(args, "acao")) : NULL;
-        char mbuf[128] = "";
-        bool ok = extras_music_control(acao, mbuf, sizeof(mbuf));
+        bool ok = acao && (strcmp(acao, "volume_mais") == 0 || strcmp(acao, "volume_menos") == 0);
+        char vbuf[64];
+        if (ok) {
+            int vol = audio_get_volume() + (strcmp(acao, "volume_mais") == 0 ? 10 : -10);
+            if (vol < 0) vol = 0;
+            if (vol > 100) vol = 100;
+            audio_set_volume(vol);
+            snprintf(vbuf, sizeof(vbuf), "Volume ajustado para %d%%.", audio_get_volume());
+        } else {
+            snprintf(vbuf, sizeof(vbuf), "Ação de volume inválida.");
+        }
         cJSON_AddBoolToObject(res, "ok", ok);
-        cJSON_AddStringToObject(res, "musica", mbuf);
-        append_fallback(ctx, mbuf);
+        cJSON_AddStringToObject(res, "volume", vbuf);
+        append_fallback(ctx, vbuf);
     } else if (strcmp(name, "buscar_memoria") == 0) {
         const char *termo = args ? cJSON_GetStringValue(cJSON_GetObjectItem(args, "termo")) : NULL;
         char *mbuf = heap_caps_malloc(768, MALLOC_CAP_SPIRAM);

@@ -96,6 +96,12 @@ bool hub_bridge_ask_text(const char *prompt, char *out_ans, size_t al);
 
 bool hub_usage_snapshot(hub_usage_t *out);
 bool hub_agenda_idle(char *buf, size_t len);
+// Eventos de hoje vindos do PC (até 6). time pode vir vazio. Copia sob lock.
+typedef struct {
+    char time[16];
+    char title[64];
+} hub_agenda_ev_t;
+int hub_agenda_get(hub_agenda_ev_t *out, int max);
 bool hub_alert_active(void);
 
 // Para uso de V8.5 / testes: valida deteccao de comando perigoso e regra de segurar >= 2000 ms.
@@ -119,6 +125,11 @@ bool hub_history_preview(void);
 #endif
 void hub_usage_ui_close(void);
 bool hub_usage_ui_is_open(void);
+
+void hub_agentes_ui_open(void);
+void hub_agentes_ui_close(void);
+bool hub_agentes_ui_is_open(void);
+void hub_pedido_abrir(void);
 
 void hub_agent_ui_open(void);
 void hub_agent_ui_close(void);

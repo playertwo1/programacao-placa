@@ -14,6 +14,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "lvgl.h"
+#include "nav.h"
 #include "persist.h"
 
 #define MAX_TASKS 32
@@ -50,10 +51,6 @@ static void touch(task_item_t *t)
     t->updated_at = (int64_t)time(NULL);
     t->sync_flags &= ~TASK_SYNC_MQTT;  // PUBLISHED continua
 }
-
-static lv_obj_t *s_panel = NULL;
-static lv_obj_t *s_sub = NULL;
-static lv_obj_t *s_list = NULL;
 
 static void make_uid(char *out, size_t len)
 {
@@ -96,66 +93,6 @@ static void on_save_timer(void)
 static void schedule_save(void)
 {
     persist_debounce_kick(&s_save_db);
-}
-
-static void update_subtitle(void)
-{
-    if (!s_sub) return;
-    int pending = tasks_pending_count();
-    if (pending == 0) {
-        lv_label_set_text(s_sub, "Tudo em dia");
-    } else if (pending == 1) {
-        lv_label_set_text(s_sub, "1 pendente");
-    } else {
-        char buf[32];
-        snprintf(buf, sizeof(buf), "%d pendentes", pending);
-        lv_label_set_text(s_sub, buf);
-    }
-}
-
-static void apply_row_state(lv_obj_t *box, lv_obj_t *check, lv_obj_t *lbl, bool done)
-{
-    if (done) {
-        lv_obj_set_style_bg_color(box, lv_color_hex(COL_AMBER), 0);
-        lv_obj_set_style_border_color(box, lv_color_hex(COL_AMBER), 0);
-        lv_label_set_text(check, LV_SYMBOL_OK);
-        lv_obj_center(check);
-        lv_obj_set_style_text_color(lbl, lv_color_hex(COL_MUTED), 0);
-    } else {
-        lv_obj_set_style_bg_color(box, lv_color_black(), 0);
-        lv_obj_set_style_border_color(box, lv_color_hex(COL_MUTED), 0);
-        lv_label_set_text(check, "");
-        lv_obj_set_style_text_color(lbl, lv_color_hex(COL_IVORY), 0);
-    }
-}
-
-static void on_back(lv_event_t *e)
-{
-    (void)e;
-    tasks_ui_close();
-}
-
-static void on_row_click(lv_event_t *e)
-{
-    int i = (int)(intptr_t)lv_event_get_user_data(e);
-    bool done_now = false;
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (i < 0 || i >= s_count) {
-        xSemaphoreGive(s_lock);
-        return;
-    }
-    s_tasks[i].done = !s_tasks[i].done;
-    touch(&s_tasks[i]);
-    done_now = s_tasks[i].done;
-    xSemaphoreGive(s_lock);
-    schedule_save();
-
-    lv_obj_t *row = lv_event_get_current_target(e);
-    lv_obj_t *box = lv_obj_get_child(row, 0);
-    lv_obj_t *check = lv_obj_get_child(box, 0);
-    lv_obj_t *lbl = lv_obj_get_child(row, 1);
-    apply_row_state(box, check, lbl, done_now);
-    update_subtitle();
 }
 
 static void load_tasks_json(const char *json, bool *need_save)
@@ -734,103 +671,409 @@ void tasks_clear_all(void)
     schedule_save();
 }
 
+
+// Apagar uma tarefa daqui: mesmo caminho do tasks_clear_all (lapide para o broker).
+bool tasks_delete_id(uint32_t id)
+{
+    if (!s_lock) return false;
+    bool hit = false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (int i = 0; i < s_count; i++) {
+        if (s_tasks[i].id != id) continue;
+        if (s_tomb_n < 16) strlcpy(s_tomb[s_tomb_n++], s_tasks[i].uid, sizeof(s_tomb[0]));
+        memmove(&s_tasks[i], &s_tasks[i + 1], (size_t)(s_count - i - 1) * sizeof(task_item_t));
+        s_count--;
+        s_ui_dirty = true;
+        hit = true;
+        break;
+    }
+    xSemaphoreGive(s_lock);
+    if (hit) schedule_save();
+    return hit;
+}
+
+// ---------- UI v2 (faixa: pagina Tarefas; detalhe e confirmacao fora da faixa) ----------
+
+typedef enum { V_LIST = 0, V_DETAIL, V_CONFIRM } view_t;
+
+static lv_obj_t *s_panel = NULL;
+static view_t s_view = V_LIST;
+static uint32_t s_detail_id = 0;
+static bool s_back_pushed = false;
+static bool s_blocked = false;
+
+static void render(void);
+static void detail_back(void);
+
+static bool copy_task(uint32_t id, task_item_t *out)
+{
+    bool hit = false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (int i = 0; i < s_count; i++) {
+        if (s_tasks[i].id == id) {
+            *out = s_tasks[i];
+            hit = true;
+            break;
+        }
+    }
+    xSemaphoreGive(s_lock);
+    return hit;
+}
+
+static void set_blocked(bool on)
+{
+    if (on == s_blocked) return;
+    s_blocked = on;
+    nav_block(on);
+}
+
+static void push_detail_back(void)
+{
+    if (s_back_pushed) return;
+    s_back_pushed = true;
+    nav_push_back(detail_back);
+}
+
+// Sai do detalhe/confirmacao por botao proprio: solta o bloqueio e a entrada do "voltar".
+static void leave_detail(void)
+{
+    set_blocked(false);
+    if (s_back_pushed) {
+        s_back_pushed = false;
+        nav_pop_back(detail_back);
+    }
+    s_view = V_LIST;
+    s_detail_id = 0;
+}
+
+// Chamado por nav.c ao arrastar para a direita (a entrada ja saiu da pilha).
+static void detail_back(void)
+{
+    s_back_pushed = false;
+    set_blocked(false);
+    s_view = V_LIST;
+    s_detail_id = 0;
+    if (s_panel) render();
+}
+
+static bool set_done_id(uint32_t id, bool done)
+{
+    bool hit = false;
+    if (done) return tasks_complete_id(id);  // caminho existente (marca sync e salva)
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (int i = 0; i < s_count; i++) {
+        if (s_tasks[i].id == id) {
+            s_tasks[i].done = false;
+            touch(&s_tasks[i]);
+            hit = true;
+            break;
+        }
+    }
+    xSemaphoreGive(s_lock);
+    if (hit) schedule_save();
+    return hit;
+}
+
+static void on_toggle_circle(lv_event_t *e)
+{
+    uint32_t id = (uint32_t)(uintptr_t)lv_event_get_user_data(e);
+    task_item_t t;
+    if (copy_task(id, &t)) set_done_id(id, !t.done);
+    s_ui_dirty = false;
+    render();
+}
+
+static void on_open_detail(lv_event_t *e)
+{
+    s_detail_id = (uint32_t)(uintptr_t)lv_event_get_user_data(e);
+    s_view = V_DETAIL;
+    push_detail_back();
+    render();
+}
+
+static void on_detail_done(lv_event_t *e)
+{
+    (void)e;
+    task_item_t t;
+    if (copy_task(s_detail_id, &t)) set_done_id(s_detail_id, t.done);  // done => reabre
+    s_ui_dirty = false;
+    leave_detail();
+    render();
+}
+
+static void on_detail_delete(lv_event_t *e)
+{
+    (void)e;
+    s_view = V_CONFIRM;
+    set_blocked(true);
+    render();
+}
+
+static void on_confirm_cancel(lv_event_t *e)
+{
+    (void)e;
+    set_blocked(false);
+    s_view = V_DETAIL;
+    render();
+}
+
+static void on_confirm_delete(lv_event_t *e)
+{
+    (void)e;
+    tasks_delete_id(s_detail_id);
+    s_ui_dirty = false;
+    leave_detail();
+    render();
+}
+
+static void make_header(const char *title, const char *sub)
+{
+    lv_obj_t *t = ui_label(s_panel, &font_inter_36, COL_IVORY, title);
+    lv_obj_set_pos(t, 24, 26);
+    lv_obj_t *s = ui_label(s_panel, &font_inter_20, COL_MUTED, sub);
+    lv_obj_set_width(s, 432);
+    lv_label_set_long_mode(s, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_height(s, lv_font_get_line_height(lv_obj_get_style_text_font(s, LV_PART_MAIN)));
+    lv_obj_set_pos(s, 24, 77);
+}
+
+static void make_hit(lv_obj_t *parent, int x, int w, lv_event_cb_t cb, uint32_t id)
+{
+    lv_obj_t *h = lv_obj_create(parent);
+    lv_obj_remove_style_all(h);
+    lv_obj_set_size(h, w, 80);
+    lv_obj_set_pos(h, x, 0);
+    lv_obj_set_clickable(h, true);
+    lv_obj_set_scrollable(h, false);
+    lv_obj_set_style_bg_color(h, lv_color_hex(COL_IVORY), 0);
+    lv_obj_set_style_bg_opa(h, 28, LV_STATE_PRESSED);
+    lv_obj_set_style_radius(h, 15, 0);
+    lv_obj_add_event_cb(h, cb, LV_EVENT_CLICKED, (void *)(uintptr_t)id);
+}
+
+static void build_row(lv_obj_t *list, const task_item_t *t)
+{
+    lv_obj_t *row = lv_obj_create(list);
+    lv_obj_remove_style_all(row);
+    lv_obj_set_size(row, 432, 80);
+    lv_obj_set_clickable(row, false);
+    lv_obj_set_scrollable(row, false);
+
+    lv_obj_t *card = lv_obj_create(row);
+    lv_obj_remove_style_all(card);
+    lv_obj_set_size(card, 432, 74);
+    lv_obj_set_pos(card, 0, 3);
+    lv_obj_set_style_radius(card, 15, 0);
+    lv_obj_set_style_bg_color(card, lv_color_hex(COL_SURFACE), 0);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(card, 1, 0);
+    lv_obj_set_style_border_color(card, lv_color_hex(COL_DIVIDER), 0);
+    lv_obj_set_style_border_opa(card, LV_OPA_COVER, 0);
+    lv_obj_set_clickable(card, false);
+    lv_obj_set_scrollable(card, false);
+
+    lv_obj_t *ring = lv_obj_create(row);
+    lv_obj_remove_style_all(ring);
+    lv_obj_set_size(ring, 30, 30);
+    lv_obj_set_pos(ring, 25, 25);
+    lv_obj_set_style_radius(ring, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_border_width(ring, 2, 0);
+    lv_obj_set_style_border_opa(ring, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(ring, lv_color_hex(t->done ? COL_AMBER : COL_MUTED), 0);
+    lv_obj_set_clickable(ring, false);
+    lv_obj_set_scrollable(ring, false);
+    if (t->done) {
+        lv_obj_t *ck = ui_label(ring, &font_inter_20, COL_AMBER, LV_SYMBOL_OK);
+        lv_obj_center(ck);
+    }
+
+    ui_divider(row, 80, 20, 1);
+
+    lv_obj_t *ti = ui_label(row, &font_inter_24, t->done ? COL_MUTED : COL_IVORY, t->title);
+    lv_obj_set_width(ti, 290);
+    lv_label_set_long_mode(ti, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_height(ti, lv_font_get_line_height(lv_obj_get_style_text_font(ti, LV_PART_MAIN)));
+    lv_obj_set_pos(ti, 97, 14);
+
+    char sub[64];
+    const char *tail = (t->sync_flags & TASK_SYNC_MQTT) ? "" : " · Aguardando envio";
+    if (t->done) {
+        snprintf(sub, sizeof(sub), "Concluída%s", tail);
+    } else if (t->due_ts > 0) {
+        char hm[8];
+        format_hhmm(t->due_ts, hm, sizeof(hm));
+        snprintf(sub, sizeof(sub), "Pendente · %s%s", hm, tail);
+    } else {
+        snprintf(sub, sizeof(sub), "Pendente%s", tail);
+    }
+    lv_obj_t *su = ui_label(row, &font_inter_20, COL_MUTED, sub);
+    lv_obj_set_width(su, 290);
+    lv_label_set_long_mode(su, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_height(su, lv_font_get_line_height(lv_obj_get_style_text_font(su, LV_PART_MAIN)));
+    lv_obj_set_pos(su, 97, 45);
+
+    lv_obj_t *chev = ui_label(row, &font_inter_20, COL_MUTED, LV_SYMBOL_RIGHT);
+    lv_obj_set_pos(chev, 432 - 36, 28);
+
+    make_hit(row, 0, 80, on_toggle_circle, t->id);
+    make_hit(row, 80, 352, on_open_detail, t->id);
+}
+
+static void render_list(void)
+{
+    int total = tasks_total_count();
+    int pending = tasks_pending_count();
+    int done = total - pending;
+
+    char sub[64];
+    int n = snprintf(sub, sizeof(sub), "%d pendente%s", pending, pending == 1 ? "" : "s");
+    if (done > 0) snprintf(sub + n, sizeof(sub) - (size_t)n, " · %d concluída%s", done, done == 1 ? "" : "s");
+    make_header("Tarefas", sub);
+
+    if (total == 0) {
+        lv_obj_t *e1 = ui_label(s_panel, &font_inter_24, COL_IVORY, "Nenhuma pendente");
+        lv_obj_set_width(e1, 432);
+        lv_obj_set_style_text_align(e1, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_pos(e1, 24, 297);
+        lv_obj_t *e2 = ui_label(s_panel, &font_inter_24, COL_MUTED, "Diga “anota…”");
+        lv_obj_set_width(e2, 432);
+        lv_obj_set_style_text_align(e2, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_pos(e2, 24, 335);
+    } else {
+        lv_obj_t *list = lv_obj_create(s_panel);
+        lv_obj_remove_style_all(list);
+        lv_obj_set_size(list, 432, 280);
+        lv_obj_set_pos(list, 24, 116);
+        lv_obj_set_scroll_dir(list, LV_DIR_VER);
+        lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_OFF);
+        lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_style_pad_row(list, 0, 0);
+
+        uint32_t ids[MAX_TASKS];
+        int cnt = 0;
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        for (int pass = 0; pass < 2; pass++) {
+            for (int i = 0; i < s_count; i++) {
+                if (s_tasks[i].done == (pass == 1)) ids[cnt++] = s_tasks[i].id;
+            }
+        }
+        xSemaphoreGive(s_lock);
+        for (int i = 0; i < cnt; i++) {
+            task_item_t t;
+            if (copy_task(ids[i], &t)) build_row(list, &t);
+        }
+    }
+
+    // So le: tasks_unsynced_count(false) nao altera marcas (so mark_all=true altera).
+    int unsynced = tasks_unsynced_count(false);
+    if (unsynced > 0) {
+        char buf[48];
+        snprintf(buf, sizeof(buf), "%d %s aguardando envio", unsynced,
+                 unsynced == 1 ? "alteração" : "alterações");
+        lv_obj_t *u = ui_label(s_panel, &font_inter_20, COL_MUTED, buf);
+        lv_obj_set_width(u, 432);
+        lv_obj_set_style_text_align(u, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_pos(u, 24, 408);
+    }
+
+    nav_dots_create(s_panel, NAV_TAREFAS, false);
+}
+
+static void format_updated(int64_t ts, char *out, size_t len)
+{
+    if (ts <= 1700000000) {
+        out[0] = '\0';
+        return;
+    }
+    time_t now = time(NULL);
+    struct tm a, b;
+    time_t tt = (time_t)ts;
+    localtime_r(&tt, &a);
+    localtime_r(&now, &b);
+    if (a.tm_year == b.tm_year && a.tm_yday == b.tm_yday) {
+        strlcpy(out, "Atualizada hoje", len);
+    } else if (a.tm_year == b.tm_year && a.tm_yday == b.tm_yday - 1) {
+        strlcpy(out, "Atualizada ontem", len);
+    } else {
+        snprintf(out, len, "Atualizada em %02d/%02d", a.tm_mday, a.tm_mon + 1);
+    }
+}
+
+static void make_action(int x, const char *text, uint32_t col, lv_event_cb_t cb)
+{
+    lv_obj_t *b = ui_button(s_panel, 208, 80, 15, COL_SURFACE, COL_DIVIDER, 1, &font_inter_24, col, text, cb, NULL);
+    lv_obj_set_pos(b, x, 376);
+}
+
+static void render_detail(const task_item_t *t, bool confirm)
+{
+    if (confirm) {
+        make_header("Apagar tarefa?", t->title);
+    } else {
+        char sub[96];
+        char upd[32];
+        format_updated(t->updated_at, upd, sizeof(upd));
+        char hm[16] = "";
+        if (t->due_ts > 0) {
+            char h[8];
+            format_hhmm(t->due_ts, h, sizeof(h));
+            snprintf(hm, sizeof(hm), " · %s", h);
+        }
+        snprintf(sub, sizeof(sub), "%s%s%s%s", t->done ? "Concluída" : "Pendente", hm,
+                 upd[0] ? " · " : "", upd);
+        make_header("Tarefa", sub);
+    }
+    ui_divider(s_panel, 24, 114, 432);
+
+    lv_obj_t *body = ui_label(s_panel, &font_inter_24, COL_IVORY,
+                              confirm ? "Some também no Lumen e no celular quando sincronizar." : t->title);
+    lv_obj_set_width(body, 432);
+    lv_label_set_long_mode(body, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_line_space(body, 14, 0);
+    lv_obj_set_pos(body, 24, 142);
+
+    if (confirm) {
+        make_action(24, "Cancelar", COL_IVORY, on_confirm_cancel);
+        make_action(248, "Apagar", COL_RED, on_confirm_delete);
+    } else {
+        make_action(24, "Apagar", COL_IVORY, on_detail_delete);
+        make_action(248, t->done ? "Reabrir" : "Concluir", COL_AMBER, on_detail_done);
+    }
+}
+
+static void render(void)
+{
+    if (!s_panel) return;
+    lv_obj_clean(s_panel);
+
+    task_item_t t = {0};
+    if (s_view != V_LIST && !copy_task(s_detail_id, &t)) {
+        // a tarefa sumiu (apagada em outro aparelho): volta para a lista
+        leave_detail();
+    }
+    if (s_view == V_LIST) render_list();
+    else render_detail(&t, s_view == V_CONFIRM);
+}
+
 void tasks_ui_open(void)
 {
     if (s_panel) return;
 
     s_panel = ui_panel_fullscreen(lv_layer_top());
-    lv_obj_add_flag(s_panel, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_remove_flag(s_panel, LV_OBJ_FLAG_SCROLLABLE);
-
-    lv_obj_t *title = ui_label(s_panel, &font_inter_36, COL_IVORY, "Tarefas");
-    lv_obj_set_pos(title, 28, 18);
-
-    s_sub = ui_label(s_panel, &font_inter_20, COL_MUTED, "");
-    lv_obj_set_pos(s_sub, 28, 64);
-    update_subtitle();
-
-    ui_back_button(s_panel, 116, 52, -20, 20, on_back);
-
-    s_list = lv_obj_create(s_panel);
-    lv_obj_remove_style_all(s_list);
-    lv_obj_set_size(s_list, 436, 364);
-    lv_obj_set_pos(s_list, 22, 102);
-    lv_obj_set_scroll_dir(s_list, LV_DIR_VER);
-    lv_obj_set_flex_flow(s_list, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_row(s_list, 0, 0);
-
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    int n = s_count;
-    if (n == 0) {
-        xSemaphoreGive(s_lock);
-        lv_obj_set_flex_align(s_list, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        lv_obj_t *e1 = ui_label(s_list, &font_inter_24, COL_IVORY, "Nenhuma tarefa pendente");
-        lv_obj_set_style_pad_bottom(e1, 8, 0);
-        ui_label(s_list, &font_inter_20, COL_MUTED, "Diga: anota comprar leite");
-        return;
-    }
-
-    for (int i = 0; i < n; i++) {
-        char title_copy[120];
-        bool done_copy = s_tasks[i].done;
-        if (s_tasks[i].due_ts > 0) {
-            char hm[8];
-            format_hhmm(s_tasks[i].due_ts, hm, sizeof(hm));
-            snprintf(title_copy, sizeof(title_copy), "%s · %s", hm, s_tasks[i].title);
-        } else {
-            strlcpy(title_copy, s_tasks[i].title, sizeof(title_copy));
-        }
-        xSemaphoreGive(s_lock);
-
-        lv_obj_t *row = lv_obj_create(s_list);
-        lv_obj_remove_style_all(row);
-        lv_obj_set_size(row, 432, LV_SIZE_CONTENT);
-        lv_obj_set_style_min_height(row, 74, 0);
-        lv_obj_set_style_pad_top(row, 14, 0);
-        lv_obj_set_style_pad_bottom(row, 14, 0);
-        lv_obj_set_style_pad_left(row, 8, 0);
-        lv_obj_set_style_pad_right(row, 8, 0);
-        lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
-        lv_obj_set_style_border_width(row, 1, LV_PART_MAIN);
-        lv_obj_set_style_border_color(row, lv_color_hex(COL_DIVIDER), LV_PART_MAIN);
-        lv_obj_set_style_border_opa(row, LV_OPA_COVER, LV_PART_MAIN);
-        lv_obj_set_style_border_side(row, LV_BORDER_SIDE_BOTTOM, LV_PART_MAIN);
-        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        lv_obj_set_style_pad_column(row, 14, 0);
-        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_add_event_cb(row, on_row_click, LV_EVENT_CLICKED, (void *)(intptr_t)i);
-
-        lv_obj_t *box = lv_obj_create(row);
-        lv_obj_remove_style_all(box);
-        lv_obj_set_size(box, 24, 24);
-        lv_obj_set_style_radius(box, 6, 0);
-        lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(box, 2, 0);
-        lv_obj_set_style_border_opa(box, LV_OPA_COVER, 0);
-        lv_obj_remove_flag(box, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-
-        lv_obj_t *check = lv_label_create(box);
-        lv_obj_set_style_text_font(check, &font_inter_20, 0);
-        lv_obj_set_style_text_color(check, lv_color_black(), 0);
-
-        lv_obj_t *lbl = ui_label(row, &font_inter_24, COL_IVORY, title_copy);
-        lv_obj_set_width(lbl, 370);
-        lv_label_set_long_mode(lbl, LV_LABEL_LONG_MODE_WRAP);
-
-        apply_row_state(box, check, lbl, done_copy);
-        xSemaphoreTake(s_lock, portMAX_DELAY);
-    }
-    xSemaphoreGive(s_lock);
+    lv_obj_set_clickable(s_panel, true);
+    lv_obj_set_scrollable(s_panel, false);
+    s_view = V_LIST;
+    s_detail_id = 0;
+    s_ui_dirty = false;
+    render();
 }
 
 void tasks_ui_close(void)
 {
+    // Se fechou com detalhe/confirmacao abertos, solta o bloqueio e a entrada do "voltar".
+    leave_detail();
     if (s_panel) lv_obj_delete(s_panel);
     s_panel = NULL;
-    s_sub = NULL;
-    s_list = NULL;
 }
 
 bool tasks_ui_is_open(void)
@@ -842,8 +1085,6 @@ void tasks_ui_refresh_if_dirty(void)
 {
     if (!s_ui_dirty) return;
     s_ui_dirty = false;
-    if (s_panel) {
-        tasks_ui_close();
-        tasks_ui_open();
-    }
+    // Redesenha no lugar, mantendo o detalhe/confirmacao aberto (volta a lista se a tarefa sumiu).
+    if (s_panel) render();
 }
