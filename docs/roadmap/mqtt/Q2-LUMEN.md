@@ -23,3 +23,10 @@ Mapa atual (27/11): `mod.rs` (runtime, pareamento, relay tick), `server.rs` (HTT
 - Tarefa criada no Lumen aparece na placa em menos de 5 s, e vice-versa, com o PC fora da rede da placa (hotspot do celular).
 - "Próxima faixa" falada na placa troca a música no PC.
 - `cargo test --workspace` verde; nenhuma rota `/v1/pair` ou `/v1/tasks/sync` responde.
+
+- Em 28/11/2026, o responsável confirmou “Conectado” no Segunda Mente após ler o QR com o S25. A COM7 voltou a responder após um acesso negado inicial e informou 23 tarefas e 12 memórias. O responsável informou que a tarefa mencionada foi criada pelo Claude ao investigar outro problema e que não mediu a latência. O título de teste solicitado não foi encontrado na placa. A rodada cronometrada entre os três dispositivos segue NOT_RUN.
+
+- Rodada controlada em 28/11/2026, tarefa sintética 01. S25 → Lumen: PASS por confirmação do responsável em até 5 s, sem cronometragem independente. S25 → placa: FAIL nesta tentativa. Título ausente na leitura da COM7 após o relato de entrega ao Lumen. A placa respondeu `connected=1`, tinha 23 tarefas e 15 alterações locais por enviar. A causa não foi investigada durante a validação.
+- Rodada inversa em 28/11/2026, tarefa sintética 02. Lumen → S25: PASS por confirmação do responsável em até 5 s, sem cronometragem independente. Lumen → placa: FAIL nesta tentativa. Título ausente na leitura da COM7 após o relato de entrega ao S25. A lista da placa permaneceu com 23 tarefas.
+- Saída da placa em 28/11/2026, tarefa sintética 03 criada por voz. O responsável a viu na placa, no Lumen e no S25. A COM7 conferiu uma ocorrência no filtro do título e 24 tarefas ao todo. Entrega funcional placa → Lumen e S25: PASS. Limite de 5 s nesses dois sentidos: NOT_RUN, pois não houve medição.
+- Tentativa de preparar a placa no hotspot em 28/11/2026: FAIL na preparação. O responsável relatou travamento e reinícios da placa. A ligação ao hotspot não foi confirmada e o comando de voz “próxima faixa” ficou NOT_RUN. Causa em investigação separada, sem alteração de código nesta validação.

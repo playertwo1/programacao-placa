@@ -12,9 +12,14 @@
 - [ ] **R1.3** Pilhas: adicionar ao `!h ping` (ou comando `!h stacks`) o mínimo livre de pilha das tarefas `esp_timer`, `ai`, `audio`, `hub`, MQTT e LVGL (`uxTaskGetStackHighWaterMark`); nenhuma abaixo de 512 B depois do roteiro da R1.2.
 - [ ] **R1.4** Mochi: olhar na placa as poses de cochilo (Zzz), bocejo e olhar em volta, e os estados ouvindo/falando, procurando restos de desenho ("fantasmas"); capturar `!h snap` de cada uma.
 - [ ] **R1.5** Queda de energia no salvamento: com uma tarefa nova sendo salva, desligar o cabo logo após `anota ...`; religar e conferir que a lista abre (do `.json` ou do `.tmp`) sem perder as tarefas antigas.
-- [ ] **R1.6** MQTT com broker real (é a Q1.8 do [roadmap MQTT](../MQTT.md)): depende da conta do Q0.
+- [x] **R1.6** MQTT com broker real (é a Q1.8 do [roadmap MQTT](../MQTT.md)): depende da conta do Q0.
 
 ## Aceite (CPR1)
 - Números de R1.2 e R1.3 registrados aqui, com data.
 - Nenhum resto de desenho nas capturas da R1.4.
 - R1.5 sem perda de dados.
+
+
+## Evidência de R1.6 em 28/11/2026
+
+- PASS. COM7 com `!h mqtt`: `connected=1`. O responsável confirmou o QR e o estado “Conectado”. [Captura com o QR ocultado](../mqtt/capturas/2026-11-28-q1-pareamento.png). Versões e demais critérios registrados na [Q1](../mqtt/Q1-PLACA.md#evidência-da-sessão-real-de-28112026).

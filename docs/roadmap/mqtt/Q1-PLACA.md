@@ -21,3 +21,11 @@
 - Com o broker do Q0: criar uma tarefa por voz faz aparecer o tópico retido `sm/<sala>/tarefas/<id>` (visto no MQTTX); publicar um envelope de outro `from` cria a tarefa na placa; uma notificação publicada abre o aviso em menos de 2 s.
 - Desligar e religar a placa não duplica tarefas.
 - Nenhum texto claro de tarefa ou notificação visível no broker.
+
+
+## Evidência da sessão real de 28/11/2026
+
+- COM7, broker real: `!h mqtt` retornou `connected=1`, `rx=850`, `tx=23`, zero alterações locais por enviar e zero tombstones. Na leitura de referência, a placa tinha 23 tarefas e 12 memórias.
+- O responsável confirmou visualmente o QR e o estado “Conectado”. A captura preserva apenas o título e o estado. [Pareamento na COM7](capturas/2026-11-28-q1-pareamento.png).
+- Ambiente observado: Lumen em execução 0.7.33, Claude Code 2.1.332 e Codex CLI 0.172.0. A imagem local é `8f757a5-dirty`, ESP-IDF 6.1.1. A identificação da imagem em execução na placa e a versão instalada no S25 ainda precisam de conferência.
+- O responsável confirmou o valor retido de presença `1` no EMQX. Q1.8 (conexão, presença e QR): PASS. As provas de tarefa e notificação exigidas pelo CPQ1 completo seguem pendentes.
