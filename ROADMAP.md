@@ -13,11 +13,11 @@
 ### 1. Testes físicos na placa (`COM7` — microfone, alto-falante e toque real)
 - **CP3 (V3 — Conversa):** fazer 10 conversas seguidas falando no microfone (botão lateral `GPIO18` e botão `Segure para falar` na tela, incluindo fala > 5 s), observar `Ouvindo` -> `Pensando` -> resposta com boca animada e registrar `python tools/harness/harness.py timings` em [V3-CONVERSA.md](docs/roadmap/assistente-de-voz/V3-CONVERSA.md).
 - **CP4 (V4 — Tarefas):** dizer `"anota comprar leite"` + 2 tarefas por voz, concluir uma por voz e outra tocando em `Tarefas`, e desligar/religar a placa no cabo para confirmar persistência física.
-- **CP5 (V5 — Persona e memória):** o personagem é o Mochi; contar um fato por voz, reiniciar a placa e perguntar em seguida.
+- **CP5 (V5 — Persona e memória):** o personagem é o Bento; contar um fato por voz, reiniciar a placa e perguntar em seguida.
 - **CP10 (V10 — Lembretes e alarme):** pedir um lembrete para daqui a 2 minutos por voz, reiniciar antes do horário e validar os 3 toques audíveis no alto-falante ES8311 + botões `Adiar 10 min` / `Concluir`.
-- **Gestos na tela de descanso:** deslizar para a esquerda abre `Uso` (Claude/Codex/Antigravity), para baixo abre `Ajustes` (com `Pareamento (QR)`); tocar no relógio abre os alarmes e no rosto, o Mochi; segurar o rosto 2 s abre a conversa.
+- **Gestos na tela de descanso:** deslizar para a esquerda abre `Uso` (Claude/Codex/Antigravity), para baixo abre `Ajustes` (com `Pareamento (QR)`); tocar no relógio abre os alarmes e no rosto, o Bento; segurar o rosto 2 s abre a conversa.
 - **Som (28/11):** ouvir o volume padrão de 90% e o bipe novo e dizer se ficou bom.
-- **Firmware enxuto (R1):** log de boot, RAM depois de 10 conversas, pilhas, poses do Mochi e queda de energia no salvamento — roteiro em [R1](docs/roadmap/firmware/R1-CONFERENCIAS.md).
+- **Firmware enxuto (R1):** log de boot, RAM depois de 10 conversas, pilhas, poses do Bento e queda de energia no salvamento — roteiro em [R1](docs/roadmap/firmware/R1-CONFERENCIAS.md).
 
 ### 2. Celular e Rede Externa (Cartão microSD / V11 já validado!)
 - **Portal no celular (V9.2):** abrir `Wi-Fi` -> `Celular` na placa, conectar o telefone na rede `SegundaMente-Placa` (`http://192.168.4.1`) e salvar cidade, URLs e o broker MQTT sem recompilar.

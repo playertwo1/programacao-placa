@@ -14,7 +14,6 @@ extern "C" {
 typedef enum {
     HUB_BRIDGE_ALONE = 0,
     HUB_BRIDGE_LAN = 1,
-    HUB_BRIDGE_RELAY = 2,
 } hub_bridge_mode_t;
 
 typedef enum {
@@ -83,8 +82,6 @@ void hub_set_urls(const char *usage_url, const char *bridge_url,
 void hub_get_urls(char *usage_url, size_t ulen,
                   char *bridge_url, size_t blen,
                   char *relay_url, size_t rlen);
-void hub_get_bridge_url(char *buf, size_t len);
-void hub_get_bridge_key(char *buf, size_t len);
 
 hub_bridge_mode_t hub_bridge_mode(void);
 const char *hub_bridge_mode_label(void);
@@ -102,6 +99,10 @@ typedef struct {
     char title[64];
 } hub_agenda_ev_t;
 int hub_agenda_get(hub_agenda_ev_t *out, int max);
+// Presenca do Lumen pelo topico retido sm/<sala>/presenca/lumen (LWT). mqtt_link
+// chama isto a cada mudanca; o hub considera a fonte MQTT valida enquanto online.
+void hub_lumen_presenca(bool online);
+void hub_lumen_presenca_reset(void);  // presenca volta a desconhecida (queda do MQTT, retida vazia)
 bool hub_alert_active(void);
 
 // Para uso de V8.5 / testes: valida deteccao de comando perigoso e regra de segurar >= 2000 ms.
@@ -128,10 +129,8 @@ bool hub_usage_ui_is_open(void);
 
 void hub_agentes_ui_open(void);
 void hub_agentes_ui_close(void);
-bool hub_agentes_ui_is_open(void);
 void hub_pedido_abrir(void);
 
-void hub_agent_ui_open(void);
 void hub_agent_ui_close(void);
 bool hub_agent_ui_is_open(void);
 #ifdef CONFIG_APP_DEV_TOOLS

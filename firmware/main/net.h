@@ -33,6 +33,7 @@ typedef enum { NET_NEW_NONE, NET_NEW_TRYING, NET_NEW_OK, NET_NEW_FAILED } net_ne
 net_new_state_t net_new_state(void);
 
 // Liga/desliga rede própria (SoftAP) em paralelo ao STA para o portal de configuração.
-bool net_ap_start(const char *ap_ssid);
+// ap_pass: WPA2-PSK, 8 a 63 caracteres (obrigatoria; sem ela a rede nao sobe).
+bool net_ap_start(const char *ap_ssid, const char *ap_pass);
 void net_ap_stop(void);
 bool net_ap_active(void);

@@ -2,14 +2,16 @@
 
 #include "agenda_ui.h"
 #include "alarms.h"
-#include "extras.h"
 #include "fonts.h"
 #include "hub.h"
-#include "mochi_ui.h"
+#include "bento_ui.h"
 #include "nav.h"
+#include "portal.h"
 #include "notif_ui.h"
 #include "sdcard_store.h"
+#include "settings_ui.h"
 #include "tasks_ui.h"
+#include "wifi_ui.h"
 
 lv_obj_t *ui_label(lv_obj_t *pai, const lv_font_t *fonte, uint32_t cor, const char *texto)
 {
@@ -59,26 +61,22 @@ lv_obj_t *ui_button(lv_obj_t *pai, int largura, int altura, int raio,
     return botao;
 }
 
-void ui_back_button(lv_obj_t *pai, int largura, int altura, int x, int y, lv_event_cb_t evento)
-{
-    lv_obj_t *botao = ui_button(pai, largura, altura, altura / 2, COL_SURFACE, COL_DIVIDER, 1,
-                               &font_inter_20, COL_AMBER, "Voltar", evento, NULL);
-    lv_obj_align(botao, LV_ALIGN_TOP_RIGHT, x, y);
-}
-
 
 void ui_close_all_overlays(void)
 {
     if (tasks_ui_is_open()) tasks_ui_close();
     if (alarms_ui_is_open()) alarms_ui_close();
     if (agenda_ui_is_open()) agenda_ui_close();
-    if (mochi_showcase_is_open()) mochi_showcase_close();
+    if (bento_showcase_is_open()) bento_showcase_close();
     if (sdcard_ui_is_open()) sdcard_ui_close();
     hub_jobs_fechar();
     if (hub_usage_ui_is_open()) hub_usage_ui_close();
     if (hub_agent_ui_is_open()) hub_agent_ui_close();
     if (hub_pair_ui_is_open()) hub_pair_ui_close();
     if (notif_ui_is_open()) notif_ui_close();
-    if (extras_ui_is_open()) extras_ui_close_all();
+    // portal em uso fica aberto (sessao do celular); o resto da tela Wi-Fi fecha
+    if (wifi_ui_is_open() && !portal_active()) wifi_ui_close();
+    settings_ui_close();  // tolera fechada; fecha tambem Som, Conexoes e Sobre
     nav_reset();
+    if (wifi_ui_is_open()) wifi_ui_open();  // refaz a entrada de volta do portal
 }

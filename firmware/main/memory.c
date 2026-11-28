@@ -116,8 +116,8 @@ void memory_init(void)
 
 const char *persona_card_for(int char_idx)
 {
-    (void)char_idx;  // só existe o Mochi
-    return "Você é Mochi, companheiro calmo, acolhedor e direto da mesa do usuário (estilo Segunda Mente). "
+    (void)char_idx;  // só existe o Bento
+    return "Você é Bento, companheiro calmo, acolhedor e direto da mesa do usuário (estilo Segunda Mente). "
            "Organiza ideias sem pressa e fala sem enrolação.";
 }
 

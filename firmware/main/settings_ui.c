@@ -15,7 +15,7 @@
 #include "hub.h"
 #include "mqtt_link.h"
 #include "lvgl.h"
-#include "mochi_ui.h"
+#include "bento_ui.h"
 #include "nav.h"
 #include "net.h"
 #include "nvs.h"
@@ -303,7 +303,7 @@ static void on_char(lv_event_t *e)
 {
     (void)e;
     settings_ui_close();
-    mochi_showcase_open(&font_inter_24, &font_inter_20);
+    bento_showcase_open(&font_inter_24, &font_inter_20);
 }
 static void on_av(lv_event_t *e) { (void)e; open_av_panel(); }
 static void on_tasks(lv_event_t *e)

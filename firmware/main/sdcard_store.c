@@ -419,6 +419,12 @@ bool sdcard_store_append_turn(const char *persona, const char *heard, const char
     xSemaphoreTake(s_lock, portMAX_DELAY);
     ensure_dir();
     bool ok = false;
+    struct stat st;
+    if (stat(SD_DIR "/conversas.jsonl", &st) == 0 && st.st_size > 1024 * 1024) {
+        // rotaciona: guarda so um arquivo antigo
+        remove(SD_DIR "/conversas.jsonl.1");
+        rename(SD_DIR "/conversas.jsonl", SD_DIR "/conversas.jsonl.1");
+    }
     FILE *f = fopen(SD_DIR "/conversas.jsonl", "ab");
     if (f) {
         size_t len = strlen(line);
@@ -461,7 +467,10 @@ int sdcard_store_search_turns(const char *query, char *out, size_t out_len)
     }
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    FILE *f = fopen(SD_DIR "/conversas.jsonl", "rb");
+    // o arquivo rotacionado (.1, mais antigo) primeiro: em empate fica o turno mais novo
+    static const char *const arqs[] = {SD_DIR "/conversas.jsonl.1", SD_DIR "/conversas.jsonl"};
+    for (int a = 0; a < 2; a++) {
+    FILE *f = fopen(arqs[a], "rb");
     if (f) {
         while (fgets(line, K_LINE, f)) {
             int sc = 0;
@@ -488,6 +497,7 @@ int sdcard_store_search_turns(const char *query, char *out, size_t out_len)
             }
         }
         fclose(f);
+    }
     }
     xSemaphoreGive(s_lock);
 

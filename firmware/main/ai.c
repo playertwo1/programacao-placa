@@ -19,7 +19,7 @@
 #include "freertos/task.h"
 #include "hub.h"
 #include "memory.h"
-#include "mochi_ui.h"
+#include "bento_ui.h"
 #include "nvs.h"
 #include "sdkconfig.h"
 #include "sdcard_store.h"
@@ -198,6 +198,7 @@ static esp_http_client_handle_t client_for(const char *url, int timeout_ms)
 static void add_chatgpt_headers(esp_http_client_handle_t c)
 {
     char *auth = heap_caps_malloc(TOKEN_MAX + 16, MALLOC_CAP_SPIRAM);
+    if (!auth) return;
     snprintf(auth, TOKEN_MAX + 16, "Bearer %s", s_access);
     esp_http_client_set_header(c, "Authorization", auth);
     free(auth);  // set_header copia
@@ -233,8 +234,13 @@ static bool token_refresh(void)
     cJSON_AddStringToObject(req, "scope", "openid profile email");
     char *body = cJSON_PrintUnformatted(req);
     cJSON_Delete(req);
+    if (!body) return false;
 
     esp_http_client_handle_t c = client_for(TOKEN_URL, 15000);
+    if (!c) {
+        free(body);
+        return false;
+    }
     esp_http_client_set_header(c, "Content-Type", "application/json");
     int status = -1;
     char *resp = NULL;
@@ -307,6 +313,7 @@ static int transcribe(void)
     int total = (sizeof(pre) - 1) + s_wav_len + (sizeof(post) - 1);
 
     esp_http_client_handle_t c = client_for(TRANSCRIBE_URL, 30000);
+    if (!c) return -1;
     add_chatgpt_headers(c);
     esp_http_client_set_header(c, "Content-Type", "multipart/form-data; boundary=" BOUNDARY);
     int status = -1;
@@ -358,7 +365,7 @@ static char *build_instructions(bool with_tools)
     alarms_format_for_prompt(ctx->alarmes, 512);
     weather_format_for_prompt(ctx->clima, 256);
     memory_format_for_prompt(ctx->memoria, MEMORY_CTX_MAX);
-    const char *persona = persona_card_for(mochi_get_character());
+    const char *persona = persona_card_for(bento_get_character());
     snprintf(instr, 3200,
              "%s Fale sempre em português do Brasil, em 1 a 3 frases curtas (no máximo 6 só quando "
              "o assunto realmente pedir), sem markdown, listas, asteriscos ou emojis.%s%s"
@@ -764,6 +771,7 @@ static bool handle_event(const char *json, sse_ctx_t *ctx)
 static int stream_request(const char *body, int timeout_ms, sse_ctx_t *ctx, char *collect_buf, size_t collect_cap)
 {
     esp_http_client_handle_t c = client_for(RESPONSES_URL, timeout_ms);
+    if (!c) return -1;
     add_chatgpt_headers(c);
     esp_http_client_set_header(c, "Content-Type", "application/json");
     esp_http_client_set_header(c, "Accept", "text/event-stream");
@@ -821,9 +829,14 @@ static int stream_request(const char *body, int timeout_ms, sse_ctx_t *ctx, char
 static void add_chat_msg(cJSON *input, const char *role, const char *part_type, const char *text)
 {
     cJSON *msg = cJSON_CreateObject();
+    cJSON *part = cJSON_CreateObject();
+    if (!msg || !part) {
+        cJSON_Delete(msg);
+        cJSON_Delete(part);
+        return;
+    }
     cJSON_AddStringToObject(msg, "role", role);
     cJSON *content = cJSON_AddArrayToObject(msg, "content");
-    cJSON *part = cJSON_CreateObject();
     cJSON_AddStringToObject(part, "type", part_type);
     cJSON_AddStringToObject(part, "text", text);
     cJSON_AddItemToArray(content, part);
@@ -833,6 +846,7 @@ static void add_chat_msg(cJSON *input, const char *role, const char *part_type, 
 static int respond(const char *heard, int64_t *t_first)
 {
     cJSON *input = cJSON_CreateArray();
+    if (!input) return -1;
     memory_turn_t *recent = heap_caps_malloc(sizeof(memory_turn_t) * MEMORY_RECENT_TURNS, MALLOC_CAP_SPIRAM);
     if (recent) {
         int nturns = memory_get_recent_turns(recent, MEMORY_RECENT_TURNS);
@@ -911,6 +925,13 @@ static void summarize_conversation(const char *heard, const char *answer)
 
     cJSON *input = cJSON_CreateArray();
     cJSON *msg = cJSON_CreateObject();
+    if (!input || !msg) {
+        cJSON_Delete(input);
+        cJSON_Delete(msg);
+        free(prompt);
+        free(sum_buf);
+        return;
+    }
     cJSON_AddStringToObject(msg, "role", "user");
     cJSON *content = cJSON_AddArrayToObject(msg, "content");
     cJSON *part = cJSON_CreateObject();
@@ -934,7 +955,7 @@ static void summarize_conversation(const char *heard, const char *answer)
         if (strcasecmp(sum_buf, "NADA") != 0 && strncmp(sum_buf, "NADA.", 5) != 0) {
             char tagged[MEMORY_ITEM_MAX];
             snprintf(tagged, sizeof(tagged), "[%s] %s",
-                     mochi_character_name(mochi_get_character()), sum_buf);
+                     bento_character_name(bento_get_character()), sum_buf);
             memory_add(tagged);
             ESP_LOGI(TAG, "resumo da conversa salvo (total=%d)", memory_count());
         } else {
@@ -943,7 +964,7 @@ static void summarize_conversation(const char *heard, const char *answer)
     } else {
         char fallback[MEMORY_ITEM_MAX];
         snprintf(fallback, sizeof(fallback), "[%s] %.45s -> %.45s",
-                 mochi_character_name(mochi_get_character()), heard, answer);
+                 bento_character_name(bento_get_character()), heard, answer);
         memory_add(fallback);
         ESP_LOGW(TAG, "resumo remoto falhou (HTTP %d); salvo resumo compacto local", st);
     }
@@ -995,7 +1016,7 @@ static void ai_task(void *arg)
                     set_answer(b_ans);
                     set_state(AI_DONE);
                     memory_add_turn(b_heard, b_ans);
-                    sdcard_store_append_turn(mochi_character_name(mochi_get_character()), b_heard, b_ans);
+                    sdcard_store_append_turn(bento_character_name(bento_get_character()), b_heard, b_ans);
                     ESP_LOGI(TAG, "ponte Lumen respondeu em %d ms", (int)((esp_timer_get_time() - t0) / 1000));
                     free(b_heard);
                     free(b_ans);
@@ -1075,7 +1096,7 @@ static void ai_task(void *arg)
         if (ans_copy) {
             ai_texts(heard, sizeof(heard), ans_copy, ANSWER_MAX);
             memory_add_turn(heard, ans_copy);
-            sdcard_store_append_turn(mochi_character_name(mochi_get_character()), heard, ans_copy);
+            sdcard_store_append_turn(bento_character_name(bento_get_character()), heard, ans_copy);
             if (!s_req_pending) {
                 s_mem_busy = true;
                 summarize_conversation(heard, ans_copy);

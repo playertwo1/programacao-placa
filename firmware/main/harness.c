@@ -34,7 +34,7 @@
 #include "crypto_box.h"
 #include "memory.h"
 #include "mqtt_link.h"
-#include "mochi_ui.h"
+#include "bento_ui.h"
 #include "net.h"
 #include "portal.h"
 #include "sdcard_store.h"
@@ -470,6 +470,7 @@ static void handle_line(const char *line)
         if (started) {
             esp_http_client_config_t gcfg = {.url = "http://127.0.0.1/", .timeout_ms = 4000};
             esp_http_client_handle_t c = esp_http_client_init(&gcfg);
+            if (c) esp_http_client_set_header(c, "Host", "192.168.4.1");
             if (c && esp_http_client_open(c, 0) == ESP_OK && esp_http_client_fetch_headers(c) >= 0) {
                 get_st = esp_http_client_get_status_code(c);
                 char *buf = heap_caps_malloc(2048, MALLOC_CAP_SPIRAM);
@@ -484,26 +485,30 @@ static void handle_line(const char *line)
             }
             if (c) esp_http_client_cleanup(c);
 
-            int prev_char = mochi_get_character();
-            const char *pbody = "ssid=&pass=&city=Curitiba&char_idx=1";
+            int prev_char = bento_get_character();
+            char pbody[96];
+            snprintf(pbody, sizeof(pbody), "ssid=&pass=&city=Curitiba&char_idx=1&code=%s", portal_code());
             esp_http_client_config_t pcfg = {.url = "http://127.0.0.1/save", .method = HTTP_METHOD_POST, .timeout_ms = 4000};
             c = esp_http_client_init(&pcfg);
             if (c) {
                 esp_http_client_set_header(c, "Content-Type", "application/x-www-form-urlencoded");
+                esp_http_client_set_header(c, "Host", "192.168.4.1");
                 if (esp_http_client_open(c, strlen(pbody)) == ESP_OK &&
                     esp_http_client_write(c, pbody, strlen(pbody)) == (int)strlen(pbody) &&
                     esp_http_client_fetch_headers(c) >= 0) {
                     post_st = esp_http_client_get_status_code(c);
-                    char_changed = (mochi_get_character() == 1);
+                    char_changed = (bento_get_character() == 1);
                 }
                 esp_http_client_cleanup(c);
             }
             // Restaura personagem e cidade para São Fidélis via POST /save.
-            char rbody[96];
-            snprintf(rbody, sizeof(rbody), "city=S%%C3%%A3o+Fid%%C3%%A9lis&char_idx=%d", prev_char);
+            char rbody[128];
+            snprintf(rbody, sizeof(rbody), "city=S%%C3%%A3o+Fid%%C3%%A9lis&char_idx=%d&code=%s", prev_char,
+                     portal_code());
             c = esp_http_client_init(&pcfg);
             if (c) {
                 esp_http_client_set_header(c, "Content-Type", "application/x-www-form-urlencoded");
+                esp_http_client_set_header(c, "Host", "192.168.4.1");
                 if (esp_http_client_open(c, strlen(rbody)) == ESP_OK) {
                     esp_http_client_write(c, rbody, strlen(rbody));
                     esp_http_client_fetch_headers(c);
@@ -653,10 +658,10 @@ static void handle_line(const char *line)
         char hrep[160] = "";
         bool wok = w && extras_web_search("Brasil", w, 512);
         bool hok = extras_home_control("ligar", "Luz da sala", hrep, sizeof(hrep));
-        int prev_c = mochi_get_character();
-        mochi_set_character(1);
-        bool cok = (mochi_get_character() == 1);
-        mochi_set_character(prev_c);
+        int prev_c = bento_get_character();
+        bento_set_character(1);
+        bool cok = (bento_get_character() == 1);
+        bento_set_character(prev_c);
         usj_printf("%s extras test web=%d home=%d char=%d web_len=%d min_int=%u\n",
                    (wok && hok && cok) ? "OK" : "ERR",
                    wok ? 1 : 0, hok ? 1 : 0, cok ? 1 : 0,
@@ -821,23 +826,23 @@ static void handle_line(const char *line)
         free(buf);
         if (ok) usj_printf("OK play_pcm %d %d\n", got, y1);
         else usj_printf("ERR play_pcm got=%d\n", got);
-    } else if (strcmp(line, "mochi off") == 0) {
+    } else if (strcmp(line, "bento off") == 0) {
         bsp_display_lock(-1);
-        mochi_showcase_close();
+        bento_showcase_close();
         bsp_display_unlock();
-        usj_printf("OK mochi off\n");
-    } else if (sscanf(line, "mochi %d %d", &x1, &y1) >= 1) {
-        int n = sscanf(line, "mochi %d %d", &x1, &y1);
+        usj_printf("OK bento off\n");
+    } else if (sscanf(line, "bento %d %d", &x1, &y1) >= 1) {
+        int n = sscanf(line, "bento %d %d", &x1, &y1);
         if (n < 2) y1 = 1;
-        x1 = clamp_int(x1, 0, mochi_character_count() - 1);
+        x1 = clamp_int(x1, 0, bento_character_count() - 1);
         y1 = clamp_int(y1, 0, 3);
         bsp_display_lock(-1);
-        if (!mochi_showcase_is_open()) {
-            mochi_showcase_open(&font_inter_24, &font_inter_20);
+        if (!bento_showcase_is_open()) {
+            bento_showcase_open(&font_inter_24, &font_inter_20);
         }
-        mochi_showcase_set(x1, (mochi_face_state_t)y1);
+        bento_showcase_set(x1, (bento_face_state_t)y1);
         bsp_display_unlock();
-        usj_printf("OK mochi %d %d %s\n", x1, y1, mochi_character_name(x1));
+        usj_printf("OK bento %d %d %s\n", x1, y1, bento_character_name(x1));
     } else if (strncmp(line, "ui ", 3) == 0) {
         const char *m = line + 3;
         if (strncmp(m, "agent ", 6) == 0) {
@@ -908,8 +913,7 @@ static void handle_line(const char *line)
             strcmp(m, "needs_you_private") == 0 || strcmp(m, "needs_you_pc_only") == 0 ||
             strcmp(m, "agentes") == 0 || strcmp(m, "agenda") == 0 || strcmp(m, "agent_turn") == 0 || strcmp(m, "agent_approve") == 0 ||
             strcmp(m, "pair") == 0 || strcmp(m, "notif") == 0 ||
-            strcmp(m, "home") == 0 ||
-            strcmp(m, "web") == 0 || strcmp(m, "settings") == 0) {
+            strcmp(m, "settings") == 0) {
             bsp_display_lock(-1);
             fechar_telas_de_previa();
             if (strcmp(m, "sd_info") == 0) sdcard_ui_open();
@@ -927,8 +931,6 @@ static void handle_line(const char *line)
             else if (strcmp(m, "agent_approve") == 0) hub_agent_ui_preview(true, true);
             else if (strcmp(m, "pair") == 0) hub_pair_ui_open();
             else if (strcmp(m, "notif") == 0) notif_ui_set_preview();
-            else if (strcmp(m, "home") == 0) extras_set_preview(1);
-            else if (strcmp(m, "web") == 0) extras_set_preview(2);
             else if (strcmp(m, "settings") == 0) settings_ui_open();
             bsp_display_unlock();
             usj_printf("OK ui %s\n", m);

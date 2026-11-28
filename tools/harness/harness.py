@@ -337,24 +337,24 @@ def build_parser() -> argparse.ArgumentParser:
     prt_p = subparsers.add_parser("portal", help="Start, stop, or self-test configuration HTTP portal")
     prt_p.add_argument("action", choices=("on", "off", "test"))
     subparsers.add_parser("hub", help="Run loopback self-test for hub/usage/agents/agenda/lumen")
-    subparsers.add_parser("ble", help="Run BLE NimBLE & Segunda Mente bridge self-test")
-    subparsers.add_parser("extras", help="Run extras self-test (web search, home, music, persona)")
+    subparsers.add_parser("extras", help="Run extras self-test (web search, home, persona)")
     rp_p = subparsers.add_parser("remind_past", help="Inject past-due reminder to test missed alert")
     rp_p.add_argument("title", type=str)
 
     ask_p = subparsers.add_parser("ask", help="Send !ask <prompt> and print response")
     ask_p.add_argument("prompt", type=str, help="Question text to send")
 
-    mochi_p = subparsers.add_parser("mochi", help="Send !mochi off or !mochi <char_idx> [state_idx]")
-    mochi_p.add_argument("target", type=str, help="'off' or character index (0..3)")
-    mochi_p.add_argument("state", type=int, nargs="?", default=1, help="State index (0..3, default: 1)")
+    bento_p = subparsers.add_parser("bento", help="Send !bento off or !bento <char_idx> [state_idx]")
+    bento_p.add_argument("target", type=str, help="'off' or character index (0..3)")
+    bento_p.add_argument("state", type=int, nargs="?", default=1, help="State index (0..3, default: 1)")
 
     ui_p = subparsers.add_parser("ui", help="Send !ui <mode> to force or reset UI mode")
     ui_p.add_argument(
         "mode",
-        choices=("idle", "listening", "thinking", "speaking", "tasks", "task_added", "reminder", "alarms", "sd_info", "usage", "usage_forecast_preview", "agents_preview", "agents_multi_preview", "agents_chat_preview", "agents_usage_preview", "agent_turn", "agent_approve", "needs_you_question", "needs_you_permission", "needs_you_private", "history", "pair", "notif", "music", "home", "web", "settings", "err_wifi", "err_ai", "err_limit", "auto"),
-        help="Target UI mode",
+        choices=("idle", "listening", "thinking", "speaking", "tasks", "task_added", "reminder", "alarms", "sd_info", "usage", "usage_forecast_preview", "agents_preview", "agents_multi_preview", "agents_chat_preview", "agents_usage_preview", "agent_turn", "agent_approve", "needs_you_question", "needs_you_permission", "needs_you_pc_only", "needs_you_private", "agentes", "agenda", "history", "pair", "notif", "settings", "err_wifi", "err_ai", "err_limit", "page", "auto"),
+        help="Target UI mode ('page' precisa do numero 0-5)",
     )
+    ui_p.add_argument("pagina", nargs="?", type=int, choices=range(6), metavar="0-5", help="Pagina para 'ui page': 0 Uso, 1 Agentes, 2 Descanso, 3 Tarefas, 4 Alarmes, 5 Agenda")
 
     return parser
 
@@ -372,24 +372,24 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     prompt_clean = ""
-    mochi_cmd = ""
+    bento_cmd = ""
     if args.command == "ask":
         if not args.prompt.strip():
             parser.error("prompt must not be empty")
         prompt_clean = args.prompt.replace("\r", " ").replace("\n", " ")
-    elif args.command == "mochi":
+    elif args.command == "bento":
         if args.target == "off":
-            mochi_cmd = "!mochi off"
+            bento_cmd = "!bento off"
         else:
             try:
                 char_idx = int(args.target)
             except ValueError:
-                parser.error(f"invalid mochi target: {args.target!r} (expected 'off' or 0..3)")
+                parser.error(f"invalid bento target: {args.target!r} (expected 'off' or 0..3)")
             if not (0 <= char_idx <= 3):
                 parser.error(f"char_idx must be in 0..3, got {char_idx}")
             if not (0 <= args.state <= 3):
                 parser.error(f"state_idx must be in 0..3, got {args.state}")
-            mochi_cmd = f"!mochi {char_idx} {args.state}"
+            bento_cmd = f"!bento {char_idx} {args.state}"
 
     try:
         ser = open_serial(args.port, args.timeout)
@@ -472,9 +472,6 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "hub":
             send_command(ser, "!hub test")
             print(expect_ok(ser, "OK hub test", max(args.timeout, 15.0)))
-        elif args.command == "ble":
-            send_command(ser, "!ble test")
-            print(expect_ok(ser, "OK ble test", args.timeout))
         elif args.command == "extras":
             send_command(ser, "!extras test")
             print(expect_ok(ser, "OK extras test", max(args.timeout, 15.0)))
@@ -484,11 +481,13 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "ask":
             send_command(ser, f"!ask {prompt_clean}")
             print(expect_ok(ser, "OK ask", args.timeout))
-        elif args.command == "mochi":
-            send_command(ser, mochi_cmd)
-            print(expect_ok(ser, "OK mochi", args.timeout))
+        elif args.command == "bento":
+            send_command(ser, bento_cmd)
+            print(expect_ok(ser, "OK bento", args.timeout))
         elif args.command == "ui":
-            send_command(ser, f"!ui {args.mode}")
+            if args.mode == "page" and args.pagina is None:
+                parser.error("ui page exige a pagina 0-5")
+            send_command(ser, f"!ui page {args.pagina}" if args.mode == "page" else f"!ui {args.mode}")
             print(expect_ok(ser, "OK ui", args.timeout))
         else:
             parser.error(f"Unknown command: {args.command}")

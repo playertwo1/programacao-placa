@@ -1,7 +1,8 @@
 // Interface principal 480x480 estilo Segunda Mente: descanso, estados do assistente,
-// erros e navegação automática, usando o rosto animado mochi e a lista de tarefas.
+// erros e navegação automática, usando o rosto animado bento e a lista de tarefas.
 #include "ui_common.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include "agenda_ui.h"
@@ -20,6 +21,7 @@
 #include "lvgl.h"
 #include "nvs_flash.h"
 #include "audio.h"
+#include "cJSON.h"
 #include "battery.h"
 #include "notif_ui.h"
 #include "extras.h"
@@ -28,7 +30,7 @@
 #include "hub.h"
 #include "mqtt_link.h"
 #include "memory.h"
-#include "mochi_ui.h"
+#include "bento_ui.h"
 #include "nav.h"
 #include "net.h"
 #include "portal.h"
@@ -101,7 +103,7 @@ static lv_obj_t *s_face;
 static EXT_RAM_BSS_ATTR lv_obj_t *s_faixa_descanso, *s_faixa_conversa, *s_wifi_btn;
 static lv_obj_t *s_idle_view, *s_active_view, *s_task_view, *s_rem_view, *s_err_view;
 static lv_obj_t *s_wifi, *s_batt, *s_clock, *s_date, *s_weather_lbl;
-static lv_obj_t *s_act_badge, *s_act_show_mochi_btn, *s_meter, *s_act_scroll, *s_act_body, *s_chat_scroll;
+static lv_obj_t *s_act_badge, *s_act_show_bento_btn, *s_meter, *s_act_scroll, *s_act_body, *s_chat_scroll;
 static lv_obj_t *s_act_back_btn, *s_act_mic_btn;
 static lv_obj_t *s_task_added_title, *s_task_added_sub;
 static lv_obj_t *s_rem_badge, *s_rem_time, *s_rem_title, *s_rem_sub;
@@ -143,6 +145,14 @@ static void set_visible(lv_obj_t *obj, bool visible)
 {
     if (!obj) return;
     lv_obj_set_hidden(obj, !visible);
+}
+
+// lv_label_set_text sempre realoca e invalida; so grava se o texto mudou.
+static void set_text_if_changed(lv_obj_t *l, const char *txt)
+{
+    if (!l) return;
+    if (!txt) txt = "";
+    if (strcmp(lv_label_get_text(l), txt) != 0) lv_label_set_text(l, txt);
 }
 
 static void on_recorded(const int16_t *pcm, int samples, int rate)
@@ -251,7 +261,7 @@ static void poll_hold_inputs(void)
         s_hold_indev = NULL;
     }
 
-    // Segurar 2 segundos no Mochi na tela inicial abre a tela de conversa
+    // Segurar 2 segundos no Bento na tela inicial abre a tela de conversa
     if (s_face_hold_active) {
         if (s_last_view != VIEW_IDLE || !any_touch_pressed()) {
             s_face_hold_active = false;
@@ -276,7 +286,7 @@ static void poll_hold_inputs(void)
                 LIMPAR_PREVIA();
                 s_done_at_us = esp_timer_get_time();
                 audio_beep();
-                ESP_LOGI(TAG, "hold 2s no Mochi: abrindo conversa");
+                ESP_LOGI(TAG, "hold 2s no Bento: abrindo conversa");
             }
         }
     }
@@ -321,7 +331,7 @@ static void on_face_click(lv_event_t *e)
     (void)e;
     if (nav_gesture_consumed()) return;
     if (s_last_view == VIEW_IDLE) {
-        mochi_showcase_open(&font_inter_24, &font_inter_20);
+        bento_showcase_open(&font_inter_24, &font_inter_20);
     } else if (s_chat_expanded) {
         s_chat_expanded = false;
         refresh_ui(NULL);
@@ -339,7 +349,7 @@ static void on_act_text_click(lv_event_t *e)
     }
 }
 
-static void on_act_show_mochi(lv_event_t *e)
+static void on_act_show_bento(lv_event_t *e)
 {
     (void)e;
     s_chat_expanded = false;
@@ -498,10 +508,7 @@ static void poll_alerts_1s(int64_t now_us)
         s_alert_chimes = 1;
         s_alert_chime_us = now_us;
         s_dismissed = false;
-        if (tasks_ui_is_open()) tasks_ui_close();
-        if (alarms_ui_is_open()) alarms_ui_close();
-        if (mochi_showcase_is_open()) mochi_showcase_close();
-        nav_reset();
+        ui_close_all_overlays();  // o alerta fica na raiz: nada da faixa ou de Ajustes pode cobri-lo
         audio_chime();
         return;
     }
@@ -520,10 +527,7 @@ static void poll_alerts_1s(int64_t now_us)
         s_alert_chimes = 1;
         s_alert_chime_us = now_us;
         s_dismissed = false;
-        if (tasks_ui_is_open()) tasks_ui_close();
-        if (alarms_ui_is_open()) alarms_ui_close();
-        if (mochi_showcase_is_open()) mochi_showcase_close();
-        nav_reset();
+        ui_close_all_overlays();  // o alerta fica na raiz: nada da faixa ou de Ajustes pode cobri-lo
         audio_chime();
     }
 }
@@ -665,7 +669,11 @@ static void set_active_body(const char *txt, uint32_t color_hex, bool mode_chang
             }
         }
     }
-    lv_obj_set_style_text_color(s_act_body, lv_color_hex(color_hex), 0);
+    static uint32_t s_body_cor = 0xFFFFFFFFu;
+    if (color_hex != s_body_cor) {
+        s_body_cor = color_hex;
+        lv_obj_set_style_text_color(s_act_body, lv_color_hex(color_hex), 0);
+    }
 }
 
 static view_mode_t resolve_view_mode(audio_state_t ast, ai_state_t st)
@@ -706,6 +714,31 @@ static view_mode_t resolve_view_mode(audio_state_t ast, ai_state_t st)
     }
     if (s_chat_manual_open) return VIEW_SPEAKING;
     return VIEW_IDLE;
+}
+
+// AMOLED ligado o dia todo: apos 5 min sem toque no Descanso sem pendencias, cai a 30% do brilho
+// do usuario (nao persiste). Qualquer toque ou evento que peca atencao restaura na hora.
+#define DIM_APOS_MS 300000
+static bool s_dimmed = false;
+
+static void idle_dim_tick(bool view_idle)
+{
+    // conversa pelo botao lateral, alerta, P2 ou notificacao contam como uso da tela
+    if (!view_idle || s_alert_kind != ALERT_NONE || hub_alert_active() || notif_ui_is_open()) {
+        lv_display_trigger_activity(NULL);
+    }
+    bool quer = view_idle && nav_current() == NAV_DESCANSO && !nav_in_detail() &&
+                s_alert_kind == ALERT_NONE && !hub_alert_active() && !hub_pedido_pendente() &&
+                !notif_ui_is_open() && !settings_ui_is_open() && !wifi_ui_is_open() &&
+                lv_display_get_inactive_time(NULL) >= DIM_APOS_MS;
+    if (quer == s_dimmed) return;
+    s_dimmed = quer;
+    int b = settings_get_brightness();
+    if (quer) {
+        b = b * 30 / 100;
+        if (b < 1) b = 1;
+    }
+    bsp_display_brightness_set(b);
 }
 
 static void refresh_ui(lv_timer_t *t)
@@ -761,6 +794,7 @@ static void refresh_ui(lv_timer_t *t)
     view_mode_t mode = resolve_view_mode(ast, st);
     bool mode_changed = (mode != s_last_view);
     s_last_view = mode;
+    if (t != NULL) idle_dim_tick(mode == VIEW_IDLE);
 
     bool is_idle = (mode == VIEW_IDLE);
     bool is_err = (mode == VIEW_ERR_WIFI || mode == VIEW_ERR_AI || mode == VIEW_ERR_LIMIT);
@@ -785,12 +819,17 @@ static void refresh_ui(lv_timer_t *t)
     set_visible(s_act_mic_btn, is_act && s_has_audio);
 
     if (is_idle) {
-        mochi_face_set_compact(false);
+        bento_face_set_compact(false);
         lv_obj_set_pos(s_face, 0, 180);
         // d02: pedido pendente (P2) acende a dica da esquerda em ambar.
-        lv_obj_set_style_bg_color(s_hint_l, lv_color_hex(hub_pedido_pendente() ? COL_AMBER : COL_MUTED), 0);
+        static int8_t s_hint_amber = -1;
+        int8_t amber = hub_pedido_pendente() ? 1 : 0;
+        if (amber != s_hint_amber) {
+            s_hint_amber = amber;
+            lv_obj_set_style_bg_color(s_hint_l, lv_color_hex(amber ? COL_AMBER : COL_MUTED), 0);
+        }
         bool holding_face = (s_face_hold_active && (now_us - s_face_hold_start_us) >= 300000LL);
-        mochi_face_set_state(holding_face ? MOCHI_FACE_LISTENING : MOCHI_FACE_CALM, holding_face ? 40 : 0);
+        bento_face_set_state(holding_face ? BENTO_FACE_LISTENING : BENTO_FACE_CALM, holding_face ? 40 : 0);
 
         bool want_short = (MODO_PREVIA(UI_PREVIEW_NONE) && s_short_hold_us > 0 && (now_us - s_short_hold_us) < 3500000LL);
         if (mode_changed || t == NULL || want_short != s_short_hint_shown || (now_us - s_last_idle_us) >= 900000LL) {
@@ -813,31 +852,31 @@ static void refresh_ui(lv_timer_t *t)
         }
         if (!allow_expand) s_chat_expanded = false;
 
-        set_visible(s_act_show_mochi_btn, s_chat_expanded);
+        set_visible(s_act_show_bento_btn, s_chat_expanded);
         set_visible(s_chat_scroll, s_chat_expanded);
         set_visible(s_act_scroll, !s_chat_expanded);
 
         if (s_chat_expanded) {
-            mochi_face_set_compact(true);
+            bento_face_set_compact(true);
             lv_obj_set_pos(s_face, 130, 392);
             set_visible(s_meter, false);
-            lv_label_set_text(s_act_badge, "Mochi");
+            set_text_if_changed(s_act_badge, "Bento");
             bool mouth_anim = (MODO_PREVIA(UI_PREVIEW_SPEAKING)) || (st == AI_SPEAKING);
-            mochi_face_set_state(mouth_anim ? MOCHI_FACE_SPEAKING : MOCHI_FACE_CALM, 0);
+            bento_face_set_state(mouth_anim ? BENTO_FACE_SPEAKING : BENTO_FACE_CALM, 0);
             if (s_chat_dirty || mode_changed) {
                 rebuild_chat_bubbles();
             }
             return;
         }
 
-        mochi_face_set_compact(false);
+        bento_face_set_compact(false);
         lv_obj_set_pos(s_face, 0, 224);
 
         if (mode == VIEW_LISTENING) {
             int lvl = (MODO_PREVIA(UI_PREVIEW_LISTENING)) ? 62 : audio_level();
             int ms = (MODO_PREVIA(UI_PREVIEW_LISTENING)) ? 1400 : audio_record_ms();
-            mochi_face_set_state(MOCHI_FACE_LISTENING, lvl);
-            lv_label_set_text(s_act_badge, "Ouvindo");
+            bento_face_set_state(BENTO_FACE_LISTENING, lvl);
+            set_text_if_changed(s_act_badge, "Ouvindo");
             set_visible(s_meter, true);
             lv_bar_set_value(s_meter, lvl, LV_ANIM_OFF);
             lv_obj_set_pos(s_act_scroll, 26, 82);
@@ -846,15 +885,15 @@ static void refresh_ui(lv_timer_t *t)
             snprintf(sec, sizeof(sec), "Solte para enviar · %d.%d s", ms / 1000, (ms % 1000) / 100);
             set_active_body(sec, COL_MUTED, mode_changed, false);
         } else if (mode == VIEW_TRANSCRIBING) {
-            mochi_face_set_state(MOCHI_FACE_THINKING, 0);
-            lv_label_set_text(s_act_badge, "Transcrevendo");
+            bento_face_set_state(BENTO_FACE_THINKING, 0);
+            set_text_if_changed(s_act_badge, "Transcrevendo");
             set_visible(s_meter, false);
             lv_obj_set_pos(s_act_scroll, 26, 56);
             lv_obj_set_size(s_act_scroll, 428, 168);
             set_active_body("Entendendo o que você disse...", COL_MUTED, mode_changed, false);
         } else if (mode == VIEW_THINKING) {
-            mochi_face_set_state(MOCHI_FACE_THINKING, 0);
-            lv_label_set_text(s_act_badge, "Pensando");
+            bento_face_set_state(BENTO_FACE_THINKING, 0);
+            set_text_if_changed(s_act_badge, "Pensando");
             set_visible(s_meter, false);
             lv_obj_set_pos(s_act_scroll, 26, 56);
             lv_obj_set_size(s_act_scroll, 428, 168);
@@ -869,8 +908,8 @@ static void refresh_ui(lv_timer_t *t)
         } else {
             bool mouth_anim = (MODO_PREVIA(UI_PREVIEW_SPEAKING)) || (st == AI_SPEAKING) ||
                               (st == AI_DONE && (now_us - s_done_at_us) < 600000LL);
-            mochi_face_set_state(mouth_anim ? MOCHI_FACE_SPEAKING : MOCHI_FACE_CALM, 0);
-            lv_label_set_text(s_act_badge, "Mochi");
+            bento_face_set_state(mouth_anim ? BENTO_FACE_SPEAKING : BENTO_FACE_CALM, 0);
+            set_text_if_changed(s_act_badge, "Bento");
             set_visible(s_meter, false);
             lv_obj_set_pos(s_act_scroll, 26, 56);
             lv_obj_set_size(s_act_scroll, 428, 168);
@@ -888,66 +927,66 @@ static void refresh_ui(lv_timer_t *t)
 
     if (is_task) {
         if (MODO_PREVIA(UI_PREVIEW_TASK_ADDED)) {
-            lv_label_set_text(s_task_added_title, "Comprar leite");
-            lv_label_set_text(s_task_added_sub, "Adicionada à lista de tarefas");
+            set_text_if_changed(s_task_added_title, "Comprar leite");
+            set_text_if_changed(s_task_added_sub, "Adicionada à lista de tarefas");
         } else {
             char added[96];
             ai_last_added_task(added, sizeof(added));
             ai_texts(s_heard, sizeof(s_heard), s_answer, sizeof(s_answer));
-            lv_label_set_text(s_task_added_title, added[0] ? added : "Tarefa");
-            lv_label_set_text(s_task_added_sub, s_answer[0] ? s_answer : "Adicionada à lista de tarefas");
+            set_text_if_changed(s_task_added_title, added[0] ? added : "Tarefa");
+            set_text_if_changed(s_task_added_sub, s_answer[0] ? s_answer : "Adicionada à lista de tarefas");
         }
         return;
     }
 
     if (is_rem) {
         if (MODO_PREVIA(UI_PREVIEW_REMINDER)) {
-            lv_label_set_text(s_rem_badge, LV_SYMBOL_BELL " Lembrete");
-            lv_label_set_text(s_rem_time, "15:00");
-            lv_label_set_text(s_rem_title, "Tomar remédio");
-            lv_label_set_text(s_rem_sub, "Todos os dias");
+            set_text_if_changed(s_rem_badge, LV_SYMBOL_BELL " Lembrete");
+            set_text_if_changed(s_rem_time, "15:00");
+            set_text_if_changed(s_rem_title, "Tomar remédio");
+            set_text_if_changed(s_rem_sub, "Todos os dias");
         } else {
-            lv_label_set_text(s_rem_badge, s_alert_kind == ALERT_ALARM ? LV_SYMBOL_BELL " Alarme"
+            set_text_if_changed(s_rem_badge, s_alert_kind == ALERT_ALARM ? LV_SYMBOL_BELL " Alarme"
                                                                        : LV_SYMBOL_BELL " Lembrete");
-            lv_label_set_text(s_rem_time, s_alert_hhmm);
-            lv_label_set_text(s_rem_title, s_alert_title);
-            lv_label_set_text(s_rem_sub, s_alert_sub);
+            set_text_if_changed(s_rem_time, s_alert_hhmm);
+            set_text_if_changed(s_rem_title, s_alert_title);
+            set_text_if_changed(s_rem_sub, s_alert_sub);
         }
         return;
     }
 
     if (mode == VIEW_ERR_WIFI) {
         s_err_kind = ERR_WIFI;
-        lv_label_set_text(s_err_icon, LV_SYMBOL_WIFI);
-        lv_label_set_text(s_err_title, "Sem Wi-Fi");
-        lv_label_set_text(s_err_msg, "Conecte a uma rede para falar com o assistente.");
-        lv_label_set_text(s_err_btn1_lbl, "Escolher rede");
+        set_text_if_changed(s_err_icon, LV_SYMBOL_WIFI);
+        set_text_if_changed(s_err_title, "Sem Wi-Fi");
+        set_text_if_changed(s_err_msg, "Conecte a uma rede para falar com o assistente.");
+        set_text_if_changed(s_err_btn1_lbl, "Escolher rede");
         lv_obj_set_pos(s_err_btn1, 40, 364);
         set_visible(s_err_btn2, true);
     } else if (mode == VIEW_ERR_AI) {
         s_err_kind = ERR_AI;
-        lv_label_set_text(s_err_icon, LV_SYMBOL_WARNING);
-        lv_label_set_text(s_err_title, "Falha na IA");
+        set_text_if_changed(s_err_icon, LV_SYMBOL_WARNING);
+        set_text_if_changed(s_err_title, "Falha na IA");
         const char *msg = "Não consegui falar com o servidor agora.";
         if (MODO_PREVIA(UI_PREVIEW_NONE)) {
             ai_texts(s_heard, sizeof(s_heard), s_answer, sizeof(s_answer));
             if (s_answer[0]) msg = s_answer;
         }
-        lv_label_set_text(s_err_msg, msg);
-        lv_label_set_text(s_err_btn1_lbl, "Segure p/ falar");
+        set_text_if_changed(s_err_msg, msg);
+        set_text_if_changed(s_err_btn1_lbl, "Segure p/ falar");
         lv_obj_set_pos(s_err_btn1, 40, 364);
         set_visible(s_err_btn2, true);
     } else {
         s_err_kind = ERR_LIMIT;
-        lv_label_set_text(s_err_icon, LV_SYMBOL_WARNING);
-        lv_label_set_text(s_err_title, "Limite atingido");
+        set_text_if_changed(s_err_icon, LV_SYMBOL_WARNING);
+        set_text_if_changed(s_err_title, "Limite atingido");
         const char *msg = "Limite da assinatura atingido. Tente mais tarde.";
         if (MODO_PREVIA(UI_PREVIEW_NONE)) {
             ai_texts(s_heard, sizeof(s_heard), s_answer, sizeof(s_answer));
             if (s_answer[0]) msg = s_answer;
         }
-        lv_label_set_text(s_err_msg, msg);
-        lv_label_set_text(s_err_btn1_lbl, "Voltar ao descanso");
+        set_text_if_changed(s_err_msg, msg);
+        set_text_if_changed(s_err_btn1_lbl, "Voltar ao descanso");
         lv_obj_set_pos(s_err_btn1, 130, 364);
         set_visible(s_err_btn2, false);
     }
@@ -1032,16 +1071,16 @@ static void build_active_view(lv_obj_t *scr)
     s_act_badge = ui_label(s_active_view, &font_inter_24, COL_AMBER, NULL);
     lv_obj_set_pos(s_act_badge, 26, 16);
 
-    s_act_show_mochi_btn = lv_button_create(s_active_view);
-    lv_obj_remove_style_all(s_act_show_mochi_btn);
-    lv_obj_set_size(s_act_show_mochi_btn, 166, 38);
-    lv_obj_set_pos(s_act_show_mochi_btn, 292, 12);
-    lv_obj_set_style_bg_opa(s_act_show_mochi_btn, LV_OPA_TRANSP, 0);
-    lv_obj_add_event_cb(s_act_show_mochi_btn, on_act_show_mochi, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *sm_lbl = ui_label(s_act_show_mochi_btn, &font_inter_20, COL_AMBER, NULL);
-    lv_label_set_text(sm_lbl, "Mostrar Mochi");
+    s_act_show_bento_btn = lv_button_create(s_active_view);
+    lv_obj_remove_style_all(s_act_show_bento_btn);
+    lv_obj_set_size(s_act_show_bento_btn, 166, 38);
+    lv_obj_set_pos(s_act_show_bento_btn, 292, 12);
+    lv_obj_set_style_bg_opa(s_act_show_bento_btn, LV_OPA_TRANSP, 0);
+    lv_obj_add_event_cb(s_act_show_bento_btn, on_act_show_bento, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *sm_lbl = ui_label(s_act_show_bento_btn, &font_inter_20, COL_AMBER, NULL);
+    lv_label_set_text(sm_lbl, "Mostrar Bento");
     lv_obj_align(sm_lbl, LV_ALIGN_RIGHT_MID, 0, 0);
-    set_visible(s_act_show_mochi_btn, false);
+    set_visible(s_act_show_bento_btn, false);
 
     s_meter = lv_bar_create(s_active_view);
     lv_obj_set_size(s_meter, 428, 10);
@@ -1349,7 +1388,7 @@ static void build_ui(void)
     build_idle_view(scr);
     build_active_view(scr);
 
-    s_face = mochi_face_create(scr, 480);
+    s_face = bento_face_create(scr, 480);
     if (s_face) {
         lv_obj_set_pos(s_face, 0, 180);
         lv_obj_set_clickable(s_face, true);
@@ -1418,8 +1457,18 @@ static void vigia_tela_task(void *arg)
     }
 }
 
+static void *cjson_malloc_psram(size_t n)
+{
+    void *p = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    return p ? p : malloc(n);
+}
+
 void app_main(void)
 {
+    // cJSON na PSRAM: com SPIRAM_MALLOC_ALWAYSINTERNAL=2048 todo no pequeno cairia na RAM interna.
+    cJSON_Hooks hooks = {.malloc_fn = cjson_malloc_psram, .free_fn = free};
+    cJSON_InitHooks(&hooks);
+
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
@@ -1434,6 +1483,7 @@ void app_main(void)
         .tear_avoid_mode = ESP_LV_ADAPTER_TEAR_AVOID_MODE_NONE,
         .touch_flags = {.swap_xy = 1, .mirror_x = 0, .mirror_y = 1},
     };
+    disp_cfg.lv_adapter_cfg.tick_period_ms = 5;
     disp_cfg.lv_adapter_cfg.task_stack_size = 16 * 1024;
     disp_cfg.lv_adapter_cfg.stack_in_psram = true;
     lv_display_t *disp = bsp_display_start_with_config(&disp_cfg);
@@ -1490,7 +1540,7 @@ void app_main(void)
     hub_init();
     s_has_ai = ai_start();
 
-    mochi_init();
+    bento_init();
     tasks_init();
     memory_init();
     alarms_init();

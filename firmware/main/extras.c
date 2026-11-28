@@ -1,7 +1,6 @@
-// Extras da V12: pesquisa web (Wikipedia PT / DuckDuckGo), controle de casa
-// (Home Assistant REST API se configurado ou painel demonstrativo),
-// com telas 480x480 seguindo docs/design/referencias/09..11.
-#include "ui_common.h"
+// Extras da V12: pesquisa web (Wikipedia PT / DuckDuckGo) e controle de casa
+// (Home Assistant REST API se configurado ou estado local). Sem telas: so as
+// ferramentas de voz (ai.c) usam estas funcoes.
 #include "extras.h"
 
 #include <ctype.h>
@@ -19,10 +18,8 @@
 #include "http_util.h"
 #include "persist.h"
 #include "util.h"
-#include "fonts.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
-#include "lvgl.h"
 #include "nvs.h"
 
 #define NVS_NS  "extras"
@@ -39,21 +36,14 @@ typedef struct {
 static EXT_RAM_BSS_ATTR char s_ha_url[128];
 static EXT_RAM_BSS_ATTR char s_ha_tok[256];
 
-static EXT_RAM_BSS_ATTR char s_web_query[128];
-static EXT_RAM_BSS_ATTR char s_web_summary[512];
-static EXT_RAM_BSS_ATTR char s_web_source[64];
-
 static EXT_RAM_BSS_ATTR home_dev_t s_devs[3] = {
     {"Luz da sala", "light.sala", false},
     {"Ar-condicionado", "climate.quarto", false},
     {"Tomada mesa", "switch.mesa", true},
 };
-static EXT_RAM_BSS_ATTR char s_home_msg[128] = "Home Assistant nao configurado";
 
 static SemaphoreHandle_t s_lock;
 static persist_debounce_t s_save_db;
-static lv_obj_t *s_panel = NULL;
-static int s_ui_kind = -1;  // 1=home, 2=web
 
 static void on_save_timer(void)
 {
@@ -82,11 +72,6 @@ void extras_init(void)
         nvs_get_str(h, "ha_url", s_ha_url, &l1);
         nvs_get_str(h, "ha_tok", s_ha_tok, &l2);
         nvs_close(h);
-    }
-    if (!s_web_query[0]) {
-        strlcpy(s_web_query, "Sem pesquisa recente", sizeof(s_web_query));
-        strlcpy(s_web_summary, "Peça por voz para pesquisar um tema.", sizeof(s_web_summary));
-        strlcpy(s_web_source, "Wikipedia PT", sizeof(s_web_source));
     }
 }
 
@@ -191,13 +176,6 @@ bool extras_web_search(const char *query, char *out_summary, size_t len)
 
     if (ok) clean_extract(out_summary);
 
-    if (ok && s_lock) {
-        xSemaphoreTake(s_lock, portMAX_DELAY);
-        strlcpy(s_web_query, query, sizeof(s_web_query));
-        strlcpy(s_web_summary, out_summary, sizeof(s_web_summary));
-        strlcpy(s_web_source, source, sizeof(s_web_source));
-        xSemaphoreGive(s_lock);
-    }
     ESP_LOGI(TAG, "web_search '%s': ok=%d (%s)", query, ok ? 1 : 0, source);
     return ok;
 }
@@ -283,9 +261,8 @@ bool extras_home_control(const char *action, const char *device, char *out_reply
             if (action && strcmp(action, "ligar") == 0) s_devs[hit].on = true;
             else if (action && strcmp(action, "desligar") == 0) s_devs[hit].on = false;
             else s_devs[hit].on = !s_devs[hit].on;
-            snprintf(s_home_msg, sizeof(s_home_msg), "%s: %s (HA)",
+            snprintf(out_reply, len, "%s: %s (HA)",
                      s_devs[hit].name, s_devs[hit].on ? "ligado" : "desligado");
-            strlcpy(out_reply, s_home_msg, len);
             return true;
         }
         snprintf(out_reply, len, "Não consegui alcançar o Home Assistant agora.");
@@ -296,114 +273,8 @@ bool extras_home_control(const char *action, const char *device, char *out_reply
     else if (action && (strcmp(action, "desligar") == 0 || strcmp(action, "off") == 0)) s_devs[hit].on = false;
     else s_devs[hit].on = !s_devs[hit].on;
 
-    snprintf(s_home_msg, sizeof(s_home_msg), "Modo demo (HA não configurado): %s %s",
+    snprintf(out_reply, len, "Modo demo (HA não configurado): %s %s",
              s_devs[hit].name, s_devs[hit].on ? "ligado" : "desligado");
-    strlcpy(out_reply, s_home_msg, len);
     return true;
 }
 
-static void on_close(lv_event_t *e)
-{
-    (void)e;
-    extras_ui_close_all();
-}
-
-static lv_obj_t *begin_screen(const char *title, int kind)
-{
-    extras_ui_close_all();
-    s_ui_kind = kind;
-    s_panel = ui_panel_fullscreen(lv_layer_top());
-    lv_obj_add_flag(s_panel, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_remove_flag(s_panel, LV_OBJ_FLAG_SCROLLABLE);
-
-    lv_obj_t *t = ui_label(s_panel, &font_inter_36, COL_IVORY, title);
-    lv_obj_set_pos(t, 28, 22);
-
-    ui_back_button(s_panel, 116, 52, -20, 20, on_close);
-    return s_panel;
-}
-
-static void on_home_row(lv_event_t *e)
-{
-    int i = (int)(intptr_t)lv_event_get_user_data(e);
-    if (i >= 0 && i < 3) {
-        char unused[96];
-        extras_home_control("alternar", s_devs[i].entity, unused, sizeof(unused));
-        extras_home_ui_open();
-    }
-}
-
-void extras_home_ui_open(void)
-{
-    lv_obj_t *p = begin_screen("Casa", 1);
-
-    lv_obj_t *sub = ui_label(p, &font_inter_20, COL_MUTED, s_home_msg);
-    lv_obj_set_size(sub, 424, 28);
-    lv_label_set_long_mode(sub, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_pos(sub, 28, 80);
-
-    for (int i = 0; i < 3; i++) {
-        lv_obj_t *row = lv_button_create(p);
-        lv_obj_set_size(row, 424, 92);
-        lv_obj_set_pos(row, 28, 120 + i * 108);
-        lv_obj_set_style_radius(row, 20, 0);
-        lv_obj_set_style_bg_color(row, lv_color_hex(COL_SURFACE), 0);
-        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(row, 1, 0);
-        lv_obj_set_style_border_color(row, lv_color_hex(s_devs[i].on ? COL_AMBER : COL_DIVIDER), 0);
-        lv_obj_set_style_shadow_width(row, 0, 0);
-        lv_obj_add_event_cb(row, on_home_row, LV_EVENT_CLICKED, (void *)(intptr_t)i);
-
-        lv_obj_t *nm = ui_label(row, &font_inter_24, COL_IVORY, s_devs[i].name);
-        lv_obj_align(nm, LV_ALIGN_LEFT_MID, 14, 0);
-
-        lv_obj_t *st = ui_label(row, &font_inter_20, s_devs[i].on ? COL_AMBER : COL_MUTED,
-                                s_devs[i].on ? "Ligado" : "Desligado");
-        lv_obj_align(st, LV_ALIGN_RIGHT_MID, -14, 0);
-    }
-}
-
-void extras_web_ui_open(void)
-{
-    lv_obj_t *p = begin_screen("Pesquisa", 2);
-
-    lv_obj_t *q = ui_label(p, &font_inter_24, COL_AMBER, s_web_query);
-    lv_obj_set_width(q, 424);
-    lv_label_set_long_mode(q, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_pos(q, 28, 86);
-
-    lv_obj_t *sc = lv_obj_create(p);
-    lv_obj_remove_style_all(sc);
-    lv_obj_set_size(sc, 424, 260);
-    lv_obj_set_pos(sc, 28, 128);
-    lv_obj_set_scroll_dir(sc, LV_DIR_VER);
-
-    lv_obj_t *body = ui_label(sc, &font_inter_20, COL_IVORY, s_web_summary);
-    lv_obj_set_width(body, 412);
-    lv_label_set_long_mode(body, LV_LABEL_LONG_MODE_WRAP);
-
-    char src[96];
-    snprintf(src, sizeof(src), "Fonte: %s", s_web_source);
-    lv_obj_t *sf = ui_label(p, &font_inter_20, COL_MUTED, src);
-    lv_obj_align(sf, LV_ALIGN_BOTTOM_LEFT, 28, -26);
-}
-
-void extras_ui_close_all(void)
-{
-    if (s_panel) lv_obj_delete(s_panel);
-    s_panel = NULL;
-    s_ui_kind = -1;
-}
-
-bool extras_ui_is_open(void)
-{
-    return s_panel != NULL;
-}
-
-#ifdef CONFIG_APP_DEV_TOOLS
-void extras_set_preview(int kind)
-{
-    if (kind == 1) extras_home_ui_open();
-    else extras_web_ui_open();
-}
-#endif

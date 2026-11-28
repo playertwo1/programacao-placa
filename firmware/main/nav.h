@@ -43,7 +43,7 @@ void nav_goto(nav_page_t p);
 nav_page_t nav_current(void);
 
 // Pontos da faixa (6 pontos, centros x=205..275 passo 14, y=449).
-// on_light=true no Descanso (contorno escuro #34252B sobre o rosto do Mochi).
+// on_light=true no Descanso (contorno escuro #34252B sobre o rosto do Bento).
 lv_obj_t *nav_dots_create(lv_obj_t *parent, nav_page_t p, bool on_light);
 
 // --- Detalhes e paineis fora da faixa ---------------------------------------
@@ -78,7 +78,7 @@ void nav_set_swipe_down(void (*fn)(void));
 // ou pressao longa. Handlers de CLICKED que nao forem cancelados pelo indev
 // podem consultar isto.
 bool nav_gesture_consumed(void);
-void nav_mark_consumed(void);   // pressao longa (ex.: 2 s no Mochi) chama isto
+void nav_mark_consumed(void);   // pressao longa (ex.: 2 s no Bento) chama isto
 
 #ifdef __cplusplus
 }

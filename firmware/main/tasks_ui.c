@@ -15,10 +15,11 @@
 #include "freertos/semphr.h"
 #include "lvgl.h"
 #include "nav.h"
+#include "net.h"
 #include "persist.h"
 
 #define MAX_TASKS 32
-#define JSON_MAX  8192
+#define JSON_MAX  16384  // limite de leitura: arquivo maior e ignorado inteiro no load
 
 typedef struct {
     uint32_t id;
@@ -43,12 +44,33 @@ static const persist_legacy_t k_legacy = { .ns = "tasks", .key = "list", .is_blo
 static volatile bool s_ui_dirty = false;
 
 // Tarefas apagadas aqui e ainda nao avisadas ao broker (so em RAM).
-static char s_tomb[16][40];
+#define TOMB_MAX MAX_TASKS  // "apagar todas" cria uma lapide por tarefa
+static char s_tomb[TOMB_MAX][40];
 static int s_tomb_n = 0;
+
+static bool tomb_has(const char *uid)
+{
+    for (int i = 0; i < s_tomb_n; i++) {
+        if (strcmp(s_tomb[i], uid) == 0) return true;
+    }
+    return false;
+}
+
+// Chamar com s_lock (ou no load). Cheia: descarta a mais antiga (indice 0; a fila sai pelo fim).
+static void tomb_add(const char *uid)
+{
+    if (tomb_has(uid)) return;
+    if (s_tomb_n >= TOMB_MAX) {
+        ESP_LOGW(TAG, "lapides cheias: descartando a mais antiga");
+        memmove(&s_tomb[0], &s_tomb[1], (size_t)(TOMB_MAX - 1) * sizeof(s_tomb[0]));
+        s_tomb_n--;
+    }
+    strlcpy(s_tomb[s_tomb_n++], uid, sizeof(s_tomb[0]));
+}
 
 static void touch(task_item_t *t)
 {
-    t->updated_at = (int64_t)time(NULL);
+    t->updated_at = net_time_synced() ? (int64_t)time(NULL) : 0;  // sem hora (1970): carimba ao enviar
     t->sync_flags &= ~TASK_SYNC_MQTT;  // PUBLISHED continua
 }
 
@@ -85,6 +107,7 @@ static void on_save_timer(void)
     cJSON_Delete(root);
     if (!json) return;
 
+    if (strlen(json) >= JSON_MAX) ESP_LOGE(TAG, "tarefas passam de %d bytes: o load vai ignorar o arquivo", JSON_MAX);
     if (persist_save("tasks", json)) persist_drop_legacy(&k_legacy);
     else ESP_LOGW(TAG, "falha ao salvar tarefas");
     free(json);
@@ -141,9 +164,9 @@ static void load_tasks_json(const char *json, bool *need_save)
     }
     cJSON *tb = cJSON_GetObjectItem(root, "tomb");
     int tn = cJSON_IsArray(tb) ? cJSON_GetArraySize(tb) : 0;
-    for (int i = 0; i < tn && s_tomb_n < 16; i++) {
+    for (int i = 0; i < tn; i++) {
         const char *u = cJSON_GetStringValue(cJSON_GetArrayItem(tb, i));
-        if (u && u[0]) strlcpy(s_tomb[s_tomb_n++], u, sizeof(s_tomb[0]));
+        if (u && u[0]) tomb_add(u);
     }
     cJSON_Delete(root);
 }
@@ -378,6 +401,10 @@ bool tasks_upsert_remote(const char *uid, const char *title, bool done, int64_t 
     if (!*title) return false;
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (tomb_has(uid)) {  // apagada aqui e ainda nao avisada ao broker: a retida e velha
+        xSemaphoreGive(s_lock);
+        return false;
+    }
     int idx = -1;
     for (int i = 0; i < s_count; i++) {
         if (strcmp(s_tasks[i].uid, uid) == 0) {
@@ -387,7 +414,10 @@ bool tasks_upsert_remote(const char *uid, const char *title, bool done, int64_t 
     }
     if (idx >= 0) {
         task_item_t *t = &s_tasks[idx];
-        if (updated_at <= t->updated_at) {  // empate ou mais velho: fica o local
+        // empate ou mais velho: fica o local; edicao local ainda sem carimbo (sem hora) tambem
+        if (updated_at <= t->updated_at || (t->updated_at == 0 && !(t->sync_flags & TASK_SYNC_MQTT))) {
+            if (updated_at < t->updated_at && t->updated_at > 0)
+                t->sync_flags &= ~TASK_SYNC_MQTT;  // retida velha: republica a versao local mais nova
             xSemaphoreGive(s_lock);
             return false;
         }
@@ -428,6 +458,7 @@ bool tasks_delete_remote(const char *uid)
         if (strcmp(s_tasks[i].uid, uid) == 0) {
             memmove(&s_tasks[i], &s_tasks[i + 1], (size_t)(s_count - i - 1) * sizeof(task_item_t));
             s_count--;
+            memset(&s_tasks[s_count], 0, sizeof(task_item_t));
             s_ui_dirty = true;
             hit = true;
             break;
@@ -446,7 +477,10 @@ bool tasks_pop_unsynced_json(char *uid, size_t ulen, char *json, size_t jlen)
     for (int i = 0; i < s_count; i++) {
         task_item_t *t = &s_tasks[i];
         if (t->sync_flags & TASK_SYNC_MQTT) continue;
-        if (t->updated_at <= 0) t->updated_at = (int64_t)time(NULL);  // tarefa antiga, sem carimbo
+        if (t->updated_at <= 0) {  // tarefa antiga ou editada sem hora: carimba agora
+            if (!net_time_synced()) continue;  // espera o SNTP, senao perderia o LWW com 1970
+            t->updated_at = (int64_t)time(NULL);
+        }
         cJSON *env = cJSON_CreateObject();
         cJSON_AddNumberToObject(env, "contract_version", 1);
         cJSON_AddStringToObject(env, "entity_type", "todo");
@@ -512,11 +546,17 @@ bool tasks_peek_tombstone(char *uid, size_t len)
     return hit;
 }
 
-void tasks_tombstone_done(void)
+void tasks_tombstone_done(const char *uid)
 {
-    if (!s_lock) return;
+    if (!s_lock || !uid) return;
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (s_tomb_n > 0) s_tomb_n--;
+    for (int i = 0; i < s_tomb_n; i++) {
+        if (strcmp(s_tomb[i], uid) == 0) {
+            memmove(s_tomb[i], s_tomb[i + 1], (size_t)(s_tomb_n - i - 1) * sizeof(s_tomb[0]));
+            s_tomb_n--;
+            break;
+        }
+    }
     xSemaphoreGive(s_lock);
     schedule_save();
 }
@@ -589,6 +629,7 @@ int tasks_prune_unseen(void)
         if ((s_tasks[i].sync_flags & TASK_PUBLISHED) && !s_tasks[i].seen) {
             memmove(&s_tasks[i], &s_tasks[i + 1], (size_t)(s_count - i - 1) * sizeof(task_item_t));
             s_count--;
+            memset(&s_tasks[s_count], 0, sizeof(task_item_t));
             n++;
         } else {
             i++;
@@ -661,9 +702,8 @@ void tasks_clear_all(void)
 {
     if (!s_lock) return;
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    for (int i = 0; i < s_count && s_tomb_n < 16; i++) {
-        strlcpy(s_tomb[s_tomb_n++], s_tasks[i].uid, sizeof(s_tomb[0]));
-    }
+    for (int i = 0; i < s_count; i++) tomb_add(s_tasks[i].uid);
+    memset(s_tasks, 0, sizeof(s_tasks));
     s_count = 0;
     s_next_id = 1;
     s_ui_dirty = true;
@@ -680,9 +720,10 @@ bool tasks_delete_id(uint32_t id)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     for (int i = 0; i < s_count; i++) {
         if (s_tasks[i].id != id) continue;
-        if (s_tomb_n < 16) strlcpy(s_tomb[s_tomb_n++], s_tasks[i].uid, sizeof(s_tomb[0]));
+        tomb_add(s_tasks[i].uid);
         memmove(&s_tasks[i], &s_tasks[i + 1], (size_t)(s_count - i - 1) * sizeof(task_item_t));
         s_count--;
+        memset(&s_tasks[s_count], 0, sizeof(task_item_t));
         s_ui_dirty = true;
         hit = true;
         break;

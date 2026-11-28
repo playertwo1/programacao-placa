@@ -4,8 +4,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "esp_heap_caps.h"
+#include "esp_random.h"
+#include "esp_timer.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "extras.h"
@@ -17,6 +20,108 @@
 static const char *TAG = "portal";
 
 static httpd_handle_t s_srv;
+
+// Sessao do portal: senha do AP, codigo de acesso e controle de inatividade.
+#define PORTAL_IDLE_US (5LL * 60 * 1000000)
+#define CODE_MAX_FAILS 5
+static char s_ap_pass[9];
+static char s_code[7];
+static volatile int64_t s_last_req_us;
+static int s_fails;
+static esp_timer_handle_t s_idle_tmr;
+
+const char *portal_ap_pass(void) { return s_ap_pass; }
+const char *portal_code(void) { return s_code; }
+
+static void gen_credentials(void)
+{
+    // sem caracteres ambiguos (0/O, 1/I/L): 31 simbolos (o indice 31 era o terminador)
+    static const char alfa[] = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+    uint8_t r[8];
+    esp_fill_random(r, sizeof(r));
+    for (int i = 0; i < 8; i++) s_ap_pass[i] = alfa[r[i] % (sizeof(alfa) - 1)];
+    s_ap_pass[8] = '\0';
+    uint32_t c;
+    esp_fill_random(&c, sizeof(c));
+    snprintf(s_code, sizeof(s_code), "%06u", (unsigned)(c % 1000000u));
+    s_fails = 0;
+}
+
+static void idle_cb(void *arg)
+{
+    (void)arg;
+    if (s_srv && esp_timer_get_time() - s_last_req_us > PORTAL_IDLE_US) {
+        ESP_LOGI(TAG, "portal sem uso, desligando");
+        portal_stop();
+    }
+}
+
+static bool host_ok(const char *h, size_t n, const char *ip)
+{
+    // aceita "ip" ou "ip:80"
+    size_t l = strlen(ip);
+    if (l == 0) return false;
+    if (n == l) return memcmp(h, ip, l) == 0;
+    return n == l + 3 && memcmp(h, ip, l) == 0 && memcmp(h + l, ":80", 3) == 0;
+}
+
+// Host (e Origin, se vier) tem de ser o IP do AP ou o IP da placa na rede.
+static bool origem_ok(httpd_req_t *req)
+{
+    char sta[16] = "";
+    net_ip(sta, sizeof(sta));
+    char h[48];
+    if (httpd_req_get_hdr_value_str(req, "Host", h, sizeof(h)) != ESP_OK) return false;
+    size_t hn = strlen(h);
+    if (!host_ok(h, hn, "192.168.4.1") && !host_ok(h, hn, sta)) return false;
+    char o[64];
+    esp_err_t e = httpd_req_get_hdr_value_str(req, "Origin", o, sizeof(o));
+    if (e == ESP_ERR_NOT_FOUND) return true;
+    if (e != ESP_OK || strncmp(o, "http://", 7) != 0) return false;
+    size_t on = strlen(o + 7);
+    return host_ok(o + 7, on, "192.168.4.1") || host_ok(o + 7, on, sta);
+}
+
+static bool codigo_ok(const char *c)
+{
+    if (s_fails >= CODE_MAX_FAILS) return false;
+    unsigned diff = strlen(c) == 6 ? 0 : 1;
+    for (int i = 0; i < 6; i++) diff |= (unsigned char)(c[i] ^ s_code[i]);
+    if (diff) { s_fails++; return false; }
+    return true;
+}
+
+// Host da URL e "rede local": 10/8, 172.16/12, 192.168/16 ou nome .local.
+static bool host_privado(const char *h, size_t n)
+{
+    char b[64];
+    if (n == 0 || n >= sizeof(b)) return false;
+    memcpy(b, h, n);
+    b[n] = '\0';
+    if (strchr(b, '@')) return false;
+    int a, c, d, e;
+    char t;
+    if (sscanf(b, "%d.%d.%d.%d%c", &a, &c, &d, &e, &t) == 4) {
+        if (a < 0 || a > 255 || c < 0 || c > 255 || d < 0 || d > 255 || e < 0 || e > 255) return false;
+        // 100.64/10: CGNAT do Tailscale
+        return a == 10 || (a == 172 && c >= 16 && c <= 31) || (a == 192 && c == 168) ||
+               (a == 100 && c >= 64 && c <= 127);
+    }
+    // nome sem ponto (ex.: homeassistant, meu-pc) so resolve na rede local
+    return (n > 6 && strcasecmp(b + n - 6, ".local") == 0) || !strchr(b, '.');
+}
+
+// Regra por campo: 0 qualquer (https ou http local), 1 so mqtts, 2 so https.
+static bool url_valida(const char *u, int regra)
+{
+    if (u[0] == '\0') return true;
+    if (regra == 1) return strncmp(u, "mqtts://", 8) == 0 && u[8] != '\0';
+    if (strncmp(u, "https://", 8) == 0) return u[8] != '\0';
+    if (regra == 2 || strncmp(u, "http://", 7) != 0) return false;
+    const char *h = u + 7;
+    size_t n = strcspn(h, ":/?#");
+    return host_privado(h, n);
+}
 
 static int hex_val(char c)
 {
@@ -74,6 +179,11 @@ static void html_escape(const char *src, char *dst, size_t dst_len)
 
 static esp_err_t handle_get_root(httpd_req_t *req)
 {
+    s_last_req_us = esp_timer_get_time();
+    if (!origem_ok(req)) {
+        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Acesso negado");
+        return ESP_OK;
+    }
     char city[64] = {0}, city_esc[192] = {0};
     char u_url[128] = {0}, b_url[128] = {0}, r_url[128] = {0}, ha_url[128] = {0};
     char u_esc[256] = {0}, b_esc[256] = {0}, r_esc[256] = {0}, ha_esc[256] = {0};
@@ -91,14 +201,14 @@ static esp_err_t handle_get_root(httpd_req_t *req)
     html_escape(m_uri, m_uri_esc, sizeof(m_uri_esc));
     html_escape(m_user, m_user_esc, sizeof(m_user_esc));
 
-    char *html = heap_caps_malloc(4096, MALLOC_CAP_SPIRAM);
+    char *html = heap_caps_malloc(5120, MALLOC_CAP_SPIRAM);
     if (!html) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Sem memoria");
         return ESP_OK;
     }
 
     int n = snprintf(
-        html, 4096,
+        html, 5120,
         "<!DOCTYPE html><html lang=\"pt-BR\"><head>"
         "<meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
@@ -115,6 +225,8 @@ static esp_err_t handle_get_root(httpd_req_t *req)
         "</style></head><body><div class=\"wrap\">"
         "<h1>Segunda Mente</h1>"
         "<form method=\"post\" action=\"/save\">"
+        "<label>Código mostrado na tela da placa</label>"
+        "<input name=\"code\" inputmode=\"numeric\" maxlength=\"6\" autocomplete=\"off\" required>"
         "<label>Wi-Fi (SSID)</label>"
         "<input name=\"ssid\" maxlength=\"32\" placeholder=\"Deixe vazio para manter\">"
         "<label>Senha Wi-Fi</label>"
@@ -144,7 +256,7 @@ static esp_err_t handle_get_root(httpd_req_t *req)
         city_esc, u_esc, b_esc, r_esc, ha_esc, m_uri_esc, m_user_esc);
 
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    if (n > 0 && n < 4096) {
+    if (n > 0 && n < 5120) {
         httpd_resp_send(req, html, n);
     } else {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Erro HTML");
@@ -155,7 +267,16 @@ static esp_err_t handle_get_root(httpd_req_t *req)
 
 static esp_err_t handle_post_save(httpd_req_t *req)
 {
-    if (req->content_len <= 0 || req->content_len > 1536) {
+    s_last_req_us = esp_timer_get_time();
+    if (!origem_ok(req)) {
+        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Acesso negado");
+        return ESP_OK;
+    }
+    if (s_fails >= CODE_MAX_FAILS) {
+        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Muitas tentativas. Reabra o portal na placa.");
+        return ESP_OK;
+    }
+    if (req->content_len <= 0 || req->content_len > 2048) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Dados invalidos");
         return ESP_OK;
     }
@@ -192,6 +313,12 @@ static esp_err_t handle_post_save(httpd_req_t *req)
         char r_key[128];
         char ha_url[128];
         char ha_tok[256];
+        char code[16];
+        char c_m_uri[128];
+        char c_u_url[128];
+        char c_b_url[128];
+        char c_r_url[128];
+        char c_ha_url[128];
     } *campos = heap_caps_calloc(1, sizeof(*campos), MALLOC_CAP_SPIRAM);
     bool has_hub_fields = false, has_ha_fields = false, has_mqtt = false;
 
@@ -220,10 +347,36 @@ static esp_err_t handle_post_save(httpd_req_t *req)
             else if (strcmp(key, "relay_key") == 0) { strlcpy(campos->r_key, val, sizeof(campos->r_key)); has_hub_fields = true; }
             else if (strcmp(key, "ha_url") == 0) { strlcpy(campos->ha_url, val, sizeof(campos->ha_url)); has_ha_fields = true; }
             else if (strcmp(key, "ha_token") == 0) { strlcpy(campos->ha_tok, val, sizeof(campos->ha_tok)); has_ha_fields = true; }
+            else if (strcmp(key, "code") == 0) strlcpy(campos->code, val, sizeof(campos->code));
+        }
+
+        if (!codigo_ok(campos->code)) {
+            free(body);
+            free(campos);
+            httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Codigo incorreto");
+            return ESP_OK;
+        }
+
+        // So valida o que mudou: valores antigos ja guardados nao travam o salvar.
+        mqtt_link_get_broker(campos->c_m_uri, sizeof(campos->c_m_uri), NULL, 0);
+        hub_get_urls(campos->c_u_url, sizeof(campos->c_u_url), campos->c_b_url, sizeof(campos->c_b_url),
+                     campos->c_r_url, sizeof(campos->c_r_url));
+        extras_get_ha_url(campos->c_ha_url, sizeof(campos->c_ha_url));
+        const char *bad = NULL;
+        if (strcmp(campos->m_uri, campos->c_m_uri) && !url_valida(campos->m_uri, 1)) bad = "Broker MQTT precisa começar com mqtts://";
+        else if (strcmp(campos->r_url, campos->c_r_url) && !url_valida(campos->r_url, 2)) bad = "Relay precisa ser https://";
+        else if (strcmp(campos->b_url, campos->c_b_url) && !url_valida(campos->b_url, 0)) bad = "Ponte: use https:// ou http:// só com endereço da rede local";
+        else if (strcmp(campos->u_url, campos->c_u_url) && !url_valida(campos->u_url, 0)) bad = "Tokenserver: use https:// ou http:// só com endereço da rede local";
+        else if (strcmp(campos->ha_url, campos->c_ha_url) && !url_valida(campos->ha_url, 0)) bad = "Home Assistant: use https:// ou http:// só com endereço da rede local";
+        if (bad) {
+            free(body);
+            free(campos);
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, bad);
+            return ESP_OK;
         }
 
         if (campos->city[0]) weather_request_city(campos->city);
-        if (has_mqtt) mqtt_link_set_broker(campos->m_uri, campos->m_user, campos->m_pass);  // senha vazia mantem a atual
+        if (has_mqtt) mqtt_link_set_broker(campos->m_uri[0] ? campos->m_uri : NULL, campos->m_user, campos->m_pass);  // uri/senha vazias mantem as atuais
         if (has_hub_fields) {
             hub_set_urls(campos->u_url, campos->b_url, campos->r_url, campos->r_key[0] ? campos->r_key : NULL);
         }
@@ -258,7 +411,13 @@ bool portal_start(bool with_softap)
 {
     if (s_srv) return true;
 
-    if (with_softap && !net_ap_start("SegundaMente-Placa")) {
+    gen_credentials();
+    s_last_req_us = esp_timer_get_time();
+    if (!s_idle_tmr) {
+        const esp_timer_create_args_t ta = {.callback = idle_cb, .name = "portal_idle"};
+        esp_timer_create(&ta, &s_idle_tmr);
+    }
+    if (with_softap && !net_ap_start("SegundaMente-Placa", s_ap_pass)) {
         ESP_LOGW(TAG, "falha ao iniciar SoftAP");
         return false;
     }
@@ -288,16 +447,20 @@ bool portal_start(bool with_softap)
     httpd_register_uri_handler(s_srv, &get_root);
     httpd_register_uri_handler(s_srv, &post_save);
 
+    if (s_idle_tmr) esp_timer_start_periodic(s_idle_tmr, 10 * 1000000);
     ESP_LOGI(TAG, "portal ativo (softap=%d)", with_softap ? 1 : 0);
     return true;
 }
 
 void portal_stop(void)
 {
-    if (s_srv) {
-        httpd_stop(s_srv);
-        s_srv = NULL;
-    }
+    if (s_idle_tmr) esp_timer_stop(s_idle_tmr);
+    memset(s_ap_pass, 0, sizeof(s_ap_pass));
+    memset(s_code, 0, sizeof(s_code));
+    // o timer de inatividade (task esp_timer) e a tela (LVGL) podem parar ao mesmo tempo
+    httpd_handle_t srv = __atomic_exchange_n(&s_srv, NULL, __ATOMIC_ACQ_REL);
+    if (!srv) return;
+    httpd_stop(srv);
     net_ap_stop();
     ESP_LOGI(TAG, "portal parado");
 }

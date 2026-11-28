@@ -356,29 +356,41 @@ bool alarms_poll_due(time_t now, uint32_t *out_id, char *out_label, size_t len,
     if (out_repeat && rep_len > 0) out_repeat[0] = '\0';
     if (now <= 1700000000 || !s_lock) return false;
 
-    struct tm tm;
-    localtime_r(&now, &tm);
-    int64_t cur_key = (int64_t)(tm.tm_year + 1900) * 1000000LL
-                      + (int64_t)tm.tm_yday * 1440LL
-                      + (int64_t)tm.tm_hour * 60LL
-                      + (int64_t)tm.tm_min;
+    /* janela de recuperacao: minutos em (ultima varredura, agora], max 10 min */
+    static time_t s_last_poll;
+    int span = 0;
+    if (s_last_poll > 0 && now > s_last_poll) {
+        span = (int)((now / 60) - (s_last_poll / 60));
+        if (span > 10) span = 10;
+    }
 
     bool fired = false;
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    for (int i = 0; i < s_count; i++) {
-        alarm_item_t *a = &s_alarms[i];
-        if (!a->enabled) continue;
-        if (a->hour != tm.tm_hour || a->min != tm.tm_min) continue;
-        if (a->days_mask != 0 && !(a->days_mask & (1u << tm.tm_wday))) continue;
-        if (a->last_key == cur_key) continue;
+    for (int k = span; k >= 0 && !fired; k--) {
+        time_t t = now - (time_t)k * 60;
+        struct tm tm;
+        localtime_r(&t, &tm);
+        int64_t cur_key = (int64_t)(tm.tm_year + 1900) * 1000000LL
+                          + (int64_t)tm.tm_yday * 1440LL
+                          + (int64_t)tm.tm_hour * 60LL
+                          + (int64_t)tm.tm_min;
+        for (int i = 0; i < s_count; i++) {
+            alarm_item_t *a = &s_alarms[i];
+            if (!a->enabled) continue;
+            if (a->hour != tm.tm_hour || a->min != tm.tm_min) continue;
+            if (a->days_mask != 0 && !(a->days_mask & (1u << tm.tm_wday))) continue;
+            if (a->last_key == cur_key) continue;
 
-        a->last_key = cur_key;
-        if (out_id) *out_id = a->id;
-        if (out_label && len > 0) strlcpy(out_label, a->label, len);
-        if (out_repeat && rep_len > 0) format_repeat(a->days_mask, out_repeat, rep_len);
-        fired = true;
-        break;
+            a->last_key = cur_key;
+            if (out_id) *out_id = a->id;
+            if (out_label && len > 0) strlcpy(out_label, a->label, len);
+            if (out_repeat && rep_len > 0) format_repeat(a->days_mask, out_repeat, rep_len);
+            fired = true;
+            break;
+        }
     }
+    /* so avanca quando nada disparou: outros alarmes da janela ainda sao varridos */
+    if (!fired) s_last_poll = now;
     xSemaphoreGive(s_lock);
 
     if (fired) schedule_save();
