@@ -508,10 +508,7 @@ static void poll_alerts_1s(int64_t now_us)
         s_alert_chimes = 1;
         s_alert_chime_us = now_us;
         s_dismissed = false;
-        if (tasks_ui_is_open()) tasks_ui_close();
-        if (alarms_ui_is_open()) alarms_ui_close();
-        if (mochi_showcase_is_open()) mochi_showcase_close();
-        nav_reset();
+        ui_close_all_overlays();  // o alerta fica na raiz: nada da faixa ou de Ajustes pode cobri-lo
         audio_chime();
         return;
     }
@@ -530,10 +527,7 @@ static void poll_alerts_1s(int64_t now_us)
         s_alert_chimes = 1;
         s_alert_chime_us = now_us;
         s_dismissed = false;
-        if (tasks_ui_is_open()) tasks_ui_close();
-        if (alarms_ui_is_open()) alarms_ui_close();
-        if (mochi_showcase_is_open()) mochi_showcase_close();
-        nav_reset();
+        ui_close_all_overlays();  // o alerta fica na raiz: nada da faixa ou de Ajustes pode cobri-lo
         audio_chime();
     }
 }
@@ -729,6 +723,10 @@ static bool s_dimmed = false;
 
 static void idle_dim_tick(bool view_idle)
 {
+    // conversa pelo botao lateral, alerta, P2 ou notificacao contam como uso da tela
+    if (!view_idle || s_alert_kind != ALERT_NONE || hub_alert_active() || notif_ui_is_open()) {
+        lv_display_trigger_activity(NULL);
+    }
     bool quer = view_idle && nav_current() == NAV_DESCANSO && !nav_in_detail() &&
                 s_alert_kind == ALERT_NONE && !hub_alert_active() && !hub_pedido_pendente() &&
                 !notif_ui_is_open() && !settings_ui_is_open() && !wifi_ui_is_open() &&

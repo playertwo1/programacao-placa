@@ -24,7 +24,7 @@ bool tasks_pop_unsynced_json(char *uid, size_t ulen, char *json, size_t jlen);
 void tasks_mark_unsynced(const char *uid);
 int tasks_unsynced_count(bool mark_all);  // mark_all = true zera as marcas (reenvio completo)
 bool tasks_peek_tombstone(char *uid, size_t len);  // proximo uid apagado ainda nao avisado
-void tasks_tombstone_done(void);  // tira da lista e salva (apos publicar a retida vazia)
+void tasks_tombstone_done(const char *uid);  // tira esse uid da lista e salva (apos publicar a retida vazia)
 void tasks_mark_seen(const char *uid);
 void tasks_mark_published(const char *uid);
 void tasks_clear_seen(void);

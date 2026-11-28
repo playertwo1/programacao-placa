@@ -35,11 +35,11 @@ const char *portal_code(void) { return s_code; }
 
 static void gen_credentials(void)
 {
-    // sem caracteres ambiguos (0/O, 1/I/L); 32 simbolos = 5 bits, sem vies
+    // sem caracteres ambiguos (0/O, 1/I/L): 31 simbolos (o indice 31 era o terminador)
     static const char alfa[] = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
     uint8_t r[8];
     esp_fill_random(r, sizeof(r));
-    for (int i = 0; i < 8; i++) s_ap_pass[i] = alfa[r[i] & 31];
+    for (int i = 0; i < 8; i++) s_ap_pass[i] = alfa[r[i] % (sizeof(alfa) - 1)];
     s_ap_pass[8] = '\0';
     uint32_t c;
     esp_fill_random(&c, sizeof(c));
@@ -103,9 +103,12 @@ static bool host_privado(const char *h, size_t n)
     char t;
     if (sscanf(b, "%d.%d.%d.%d%c", &a, &c, &d, &e, &t) == 4) {
         if (a < 0 || a > 255 || c < 0 || c > 255 || d < 0 || d > 255 || e < 0 || e > 255) return false;
-        return a == 10 || (a == 172 && c >= 16 && c <= 31) || (a == 192 && c == 168);
+        // 100.64/10: CGNAT do Tailscale
+        return a == 10 || (a == 172 && c >= 16 && c <= 31) || (a == 192 && c == 168) ||
+               (a == 100 && c >= 64 && c <= 127);
     }
-    return n > 6 && strcasecmp(b + n - 6, ".local") == 0;
+    // nome sem ponto (ex.: homeassistant, meu-pc) so resolve na rede local
+    return (n > 6 && strcasecmp(b + n - 6, ".local") == 0) || !strchr(b, '.');
 }
 
 // Regra por campo: 0 qualquer (https ou http local), 1 so mqtts, 2 so https.
@@ -454,10 +457,10 @@ void portal_stop(void)
     if (s_idle_tmr) esp_timer_stop(s_idle_tmr);
     memset(s_ap_pass, 0, sizeof(s_ap_pass));
     memset(s_code, 0, sizeof(s_code));
-    if (s_srv) {
-        httpd_stop(s_srv);
-        s_srv = NULL;
-    }
+    // o timer de inatividade (task esp_timer) e a tela (LVGL) podem parar ao mesmo tempo
+    httpd_handle_t srv = __atomic_exchange_n(&s_srv, NULL, __ATOMIC_ACQ_REL);
+    if (!srv) return;
+    httpd_stop(srv);
     net_ap_stop();
     ESP_LOGI(TAG, "portal parado");
 }

@@ -416,6 +416,8 @@ bool tasks_upsert_remote(const char *uid, const char *title, bool done, int64_t 
         task_item_t *t = &s_tasks[idx];
         // empate ou mais velho: fica o local; edicao local ainda sem carimbo (sem hora) tambem
         if (updated_at <= t->updated_at || (t->updated_at == 0 && !(t->sync_flags & TASK_SYNC_MQTT))) {
+            if (updated_at < t->updated_at && t->updated_at > 0)
+                t->sync_flags &= ~TASK_SYNC_MQTT;  // retida velha: republica a versao local mais nova
             xSemaphoreGive(s_lock);
             return false;
         }
@@ -544,11 +546,17 @@ bool tasks_peek_tombstone(char *uid, size_t len)
     return hit;
 }
 
-void tasks_tombstone_done(void)
+void tasks_tombstone_done(const char *uid)
 {
-    if (!s_lock) return;
+    if (!s_lock || !uid) return;
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (s_tomb_n > 0) s_tomb_n--;
+    for (int i = 0; i < s_tomb_n; i++) {
+        if (strcmp(s_tomb[i], uid) == 0) {
+            memmove(s_tomb[i], s_tomb[i + 1], (size_t)(s_tomb_n - i - 1) * sizeof(s_tomb[0]));
+            s_tomb_n--;
+            break;
+        }
+    }
     xSemaphoreGive(s_lock);
     schedule_save();
 }

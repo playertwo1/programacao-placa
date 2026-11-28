@@ -233,6 +233,15 @@ void hub_lumen_presenca(bool online)
     xSemaphoreGive(s_lock);
 }
 
+void hub_lumen_presenca_reset(void)
+{
+    if (!s_lock) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_presenca = -1;
+    s_mqtt.recebidos = 0;
+    xSemaphoreGive(s_lock);
+}
+
 static bool mqtt_assumiu(void)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -993,7 +1002,9 @@ static void hub_task(void *arg)
         bool mqtt = mqtt_assumiu();
         if (!mqtt && now >= proximo_status_us) {
             bool ok = consultar_status_agentes();
-            espera_status_s = ok ? 1 : (espera_status_s < 15 ? 15 : LV_MIN(600, espera_status_s * 2));
+            // sem bridge_url nao ha transicao de LAN que zere o backoff: teto de 60 s
+            int teto = s_bridge_url[0] ? 600 : 60;
+            espera_status_s = ok ? 1 : (espera_status_s < 15 ? 15 : LV_MIN(teto, espera_status_s * 2));
             proximo_status_us = esp_timer_get_time() + espera_status_s * 1000000LL;
         }
         if (now >= proximo_bridge_us) {
@@ -1019,7 +1030,8 @@ static void hub_task(void *arg)
         }
         if (!mqtt && !mqtt_assumiu() && now >= proximo_usage_us) {
             bool ok = poll_usage();
-            espera_usage_s = ok ? 30 : (espera_usage_s < 60 ? 60 : LV_MIN(600, espera_usage_s * 2));
+            int teto = s_bridge_url[0] ? 600 : 60;
+            espera_usage_s = ok ? 30 : (espera_usage_s < 60 ? 60 : LV_MIN(teto, espera_usage_s * 2));
             proximo_usage_us = esp_timer_get_time() + espera_usage_s * 1000000LL;
         }
         if (!mqtt && !mqtt_assumiu() && now >= proximo_historico_us) {

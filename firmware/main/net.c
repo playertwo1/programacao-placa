@@ -36,6 +36,7 @@ static esp_timer_handle_t s_rescan, s_dhcp;
 static persist_debounce_t s_known_db;
 static int s_fail_n;  // buscas/ciclos seguidos sem conectar
 
+static SemaphoreHandle_t s_known_mtx;  // protege s_known entre known_add (eventos) e known_save (timer)
 static known_t s_known[MAX_KNOWN];
 static int s_known_n;
 
@@ -67,7 +68,9 @@ static void known_save(void)
 {
     nvs_handle_t h;
     if (nvs_open("wifi", NVS_READWRITE, &h) != ESP_OK) return;
+    xSemaphoreTake(s_known_mtx, portMAX_DELAY);  // known_add roda na tarefa de eventos
     nvs_set_blob(h, "known", s_known, s_known_n * sizeof(known_t));
+    xSemaphoreGive(s_known_mtx);
     nvs_commit(h);
     nvs_close(h);
 }
@@ -76,11 +79,13 @@ static void known_save(void)
 static void known_add(const char *ssid, const char *pass)
 {
     int i;
+    xSemaphoreTake(s_known_mtx, portMAX_DELAY);
     for (i = 0; i < s_known_n && strcmp(s_known[i].ssid, ssid) != 0; i++) {}
     if (i == s_known_n) i = s_known_n < MAX_KNOWN ? s_known_n++ : MAX_KNOWN - 1;
     memmove(&s_known[1], &s_known[0], i * sizeof(known_t));
     strlcpy(s_known[0].ssid, ssid, sizeof(s_known[0].ssid));
     strlcpy(s_known[0].pass, pass, sizeof(s_known[0].pass));
+    xSemaphoreGive(s_known_mtx);
     persist_debounce_kick(&s_known_db);  // grava no timer, nao na tarefa de eventos (pilha curta)
 }
 
@@ -242,6 +247,7 @@ void net_start(void)
     setenv("TZ", "<-03>3", 1);
     tzset();
     s_lock = xSemaphoreCreateMutex();
+    s_known_mtx = xSemaphoreCreateMutex();
 
     persist_debounce_init(&s_known_db, "known_save", known_save);
     known_load();

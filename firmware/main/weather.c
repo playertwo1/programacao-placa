@@ -353,6 +353,15 @@ static void weather_task(void *arg)
             }
             ok = fetch_forecast();
             xSemaphoreGive(s_fetch_lock);
+        } else {
+            // lock ocupado pela IA: devolve o pedido para a proxima volta
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            if (do_pending && !s_has_pending_city) {
+                strlcpy(s_pending_city, pending, sizeof(s_pending_city));
+                s_has_pending_city = true;
+            }
+            if (do_geoip) s_geo_tried = false;
+            xSemaphoreGive(s_lock);
         }
 
         bool more_pending = false;

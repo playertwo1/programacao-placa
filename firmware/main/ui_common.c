@@ -6,6 +6,7 @@
 #include "hub.h"
 #include "mochi_ui.h"
 #include "nav.h"
+#include "portal.h"
 #include "notif_ui.h"
 #include "sdcard_store.h"
 #include "settings_ui.h"
@@ -73,7 +74,9 @@ void ui_close_all_overlays(void)
     if (hub_agent_ui_is_open()) hub_agent_ui_close();
     if (hub_pair_ui_is_open()) hub_pair_ui_close();
     if (notif_ui_is_open()) notif_ui_close();
-    if (wifi_ui_is_open()) wifi_ui_close();
+    // portal em uso fica aberto (sessao do celular); o resto da tela Wi-Fi fecha
+    if (wifi_ui_is_open() && !portal_active()) wifi_ui_close();
     settings_ui_close();  // tolera fechada; fecha tambem Som, Conexoes e Sobre
     nav_reset();
+    if (wifi_ui_is_open()) wifi_ui_open();  // refaz a entrada de volta do portal
 }

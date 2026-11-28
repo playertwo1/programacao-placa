@@ -102,6 +102,7 @@ int hub_agenda_get(hub_agenda_ev_t *out, int max);
 // Presenca do Lumen pelo topico retido sm/<sala>/presenca/lumen (LWT). mqtt_link
 // chama isto a cada mudanca; o hub considera a fonte MQTT valida enquanto online.
 void hub_lumen_presenca(bool online);
+void hub_lumen_presenca_reset(void);  // presenca volta a desconhecida (queda do MQTT, retida vazia)
 bool hub_alert_active(void);
 
 // Para uso de V8.5 / testes: valida deteccao de comando perigoso e regra de segurar >= 2000 ms.
