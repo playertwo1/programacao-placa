@@ -462,3 +462,15 @@ void mqtt_link_get_broker(char *uri, size_t ulen, char *user, size_t nlen)
     if (user && nlen) strlcpy(user, s_user, nlen);
     xSemaphoreGive(s_mtx);
 }
+
+unsigned mqtt_link_testar_hmac_pedido(void)
+{
+    const char *chave = "sala-teste-0123456789abcdef";
+    char hmac[65];
+    sm_hmac_hex(chave, "v2|claude|0123456789abcdef0123456789abcdef|"
+                "4fbdd5c99cef1cade65275db18604ee0d507b553fb36449836bb41c023d46c5b|approve|1800000000", hmac);
+    unsigned resultado = strcmp(hmac, "96d4e9778cb63332edea0d9501beb0217d57680eed346d270cd31856d18fe0b5") == 0;
+    sm_hmac_hex(chave, "panic|deny|1800000000", hmac);
+    if (!strcmp(hmac, "238d10d1c0aa7760b690d1b5bb4de4fae910779f583465aaa8fa82886bbd43c6")) resultado |= 2;
+    return resultado;
+}

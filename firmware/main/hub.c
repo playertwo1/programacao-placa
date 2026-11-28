@@ -24,7 +24,7 @@
  */
 // Hub unificado em tarefa unica na PSRAM:
 // - Painel de uso (Claude/Codex 5h e semana, LAN ou Relay, U1/U2)
-// - Painel de agentes ("Sua vez" e aprovacao segura com hold 2s, V8)
+// - Pedidos de agentes com decisão assinada (P2)
 // - Voz WAV pelo PC na rede local (V6); tarefas/pareamento agora vivem em mqtt_link.c
 // - Agenda do dia via Relay (V9.4/V9.5)
 #include "hub.h"
@@ -64,10 +64,9 @@
 #include "sdkconfig.h"
 
 #define NVS_NS           "hub"
+#define DANGER_HOLD_MS   2000
 #define HTTP_SMALL_MAX   4096
 #define HTTP_VOICE_MAX   (96 * 1024)
-#define APPROVAL_TTL_US  (115LL * 1000000LL)
-#define DANGER_HOLD_MS   2000
 
 static const char *TAG = "hub";
 
@@ -111,24 +110,29 @@ static EXT_RAM_BSS_ATTR status_agentes_t s_status_preview;
 static EXT_RAM_BSS_ATTR bool s_preview_status;
 static EXT_RAM_BSS_ATTR lv_obj_t *s_lista_jobs;
 
-static EXT_RAM_BSS_ATTR struct {
-    bool your_turn;
-    uint32_t turn_seq;
-    uint32_t seen_turn_seq;
-    char turn_agent[32];
-    char turn_project[64];
-    bool has_approval;
-    char app_id[64];
-    char seen_app_id[64];
-    char app_agent[32];
-    char app_tool[32];
-    char app_cmd[512];
-    bool app_dangerous;
-    int64_t app_seen_us;
-} s_agent;
+typedef struct {
+    char id[33], hash[65], projeto[65], titulo[97], pergunta[97];
+    time_t vence;
+    unsigned opcoes;
+    bool codex, aprovar;
+} pedido_t;
+
+typedef enum { CHAMAR, DECIDIR, ENVIANDO, FEITO } etapa_pedido_t;
+typedef enum { SEM_DECISAO, APROVAR, NEGAR, TERMINAL, PANICO } decisao_t;
+static EXT_RAM_BSS_ATTR pedido_t s_pedido, s_exibido, s_envio;
+static EXT_RAM_BSS_ATTR char s_ultimo_id[33];
+static etapa_pedido_t s_etapa;
+static decisao_t s_decisao;
+static bool s_panico_na_fila;
+static int s_resultado;
+static bool s_previa_pedido;
+static lv_obj_t *s_anel_pedido;
+static int s_angulo_pedido;
+static int64_t s_prazo_ui, s_proximo_toque;
+static unsigned s_toques;
+static time_t s_inicio_alerta;
 
 static volatile hub_bridge_mode_t s_bridge_mode = HUB_BRIDGE_ALONE;
-static volatile bool s_open_agent_req = false;
 static SemaphoreHandle_t s_lock = NULL;
 static persist_debounce_t s_save_db;
 
@@ -136,16 +140,6 @@ static persist_debounce_t s_save_db;
 static lv_obj_t *s_usage_panel = NULL;
 static lv_obj_t *s_agent_panel = NULL;
 static lv_obj_t *s_pair_panel = NULL;
-static lv_obj_t *s_hold_bar = NULL;
-static lv_obj_t *s_hold_btn_lbl = NULL;
-static lv_timer_t *s_hold_timer = NULL;
-static bool s_hold_active = false;
-static int64_t s_hold_start_us = 0;
-static bool s_agent_is_preview = false;
-static bool s_preview_app = false;
-static bool s_preview_danger = false;
-static volatile int s_pending_decision = 0;  // 0=nenhuma, 1=allow, 2=deny
-
 static void on_save_timer(void)
 {
     char *u = heap_caps_malloc(128, MALLOC_CAP_SPIRAM);
@@ -395,6 +389,43 @@ static bool parse_status_agentes(const char *json, status_agentes_t *saida)
     return valido;
 }
 
+static bool hex_valido(const char *valor, size_t tamanho)
+{
+    return valor && strlen(valor) == tamanho &&
+           strspn(valor, "0123456789abcdef") == tamanho;
+}
+
+static pedido_t ler_pedido(const char *json)
+{
+    pedido_t pedido = {0};
+    cJSON *raiz = cJSON_Parse(json);
+    const cJSON *p = cJSON_GetObjectItemCaseSensitive(raiz, "pending");
+    const char *id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(p, "request_id"));
+    const char *hash = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(p, "view_sha256"));
+    const char *prov = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(p, "provider"));
+    double vence = cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(p, "expires_at"));
+    time_t agora = time(NULL);
+    if (hex_valido(id, 32) && hex_valido(hash, 64) && prov &&
+        (!strcmp(prov, "claude") || !strcmp(prov, "codex")) &&
+        agora > 1700000000 && vence >= agora + 3 && vence <= agora + 86400) {
+        strlcpy(pedido.id, id, sizeof(pedido.id));
+        strlcpy(pedido.hash, hash, sizeof(pedido.hash));
+        pedido.vence = (time_t)vence;
+        pedido.codex = !strcmp(prov, "codex");
+        pedido.aprovar = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(p, "can_approve"));
+        const char *projeto = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(p, "project"));
+        const char *titulo = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(p, "title"));
+        const char *prompt = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(p, "prompt"));
+        if (projeto && !strpbrk(projeto, "/\\:")) strlcpy(pedido.projeto, projeto, sizeof(pedido.projeto));
+        strlcpy(pedido.titulo, titulo ? titulo : "Decisão pendente", sizeof(pedido.titulo));
+        strlcpy(pedido.pergunta, prompt ? prompt : "", sizeof(pedido.pergunta));
+        double opcoes = cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(p, "options_total"));
+        if (opcoes >= 1 && opcoes <= 999) pedido.opcoes = (unsigned)opcoes;
+    }
+    cJSON_Delete(raiz);
+    return pedido;
+}
+
 static bool consultar_status_agentes(void)
 {
     char base[128], url[160];
@@ -408,10 +439,12 @@ static bool consultar_status_agentes(void)
     int http = http_request_psram(url, HTTP_METHOD_GET, NULL, NULL, NULL, 0, 900, &resp, HTTP_SMALL_MAX);
     status_agentes_t status;
     bool ok = http == 200 && resp && parse_status_agentes(resp, &status);
+    pedido_t pedido = ok ? ler_pedido(resp) : (pedido_t){0};
     free(resp);
     if (ok) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
         s_status_agentes = status;
+        s_pedido = pedido;
         xSemaphoreGive(s_lock);
     }
     return ok;
@@ -452,110 +485,50 @@ static void poll_usage(void)
     }
 }
 
-static void poll_agents(void)
+static void enviar_decisao(void)
 {
-    char u_url[160], b_url[128];
+    char base[128];
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    strlcpy(u_url, s_usage_url, sizeof(u_url));
-    strlcpy(b_url, s_bridge_url, sizeof(b_url));
+    decisao_t decisao = s_decisao;
+    pedido_t pedido = s_envio;
+    strlcpy(base, s_usage_url[0] ? s_usage_url : s_bridge_url, sizeof(base));
     xSemaphoreGive(s_lock);
-    if (!u_url[0] && b_url[0]) {
-        snprintf(u_url, sizeof(u_url), "%s/api/tokens", b_url);
-    }
-    if (!u_url[0]) return;
+    if (!decisao) return;
 
-    char url[160];
-    derive_url_from_usage(u_url, "/api/agents", url, sizeof(url));
-
-    char *resp = NULL;
-    int st = http_request_psram(url, HTTP_METHOD_GET, NULL, NULL, NULL, 0, 1800, &resp, HTTP_SMALL_MAX);
-    if (st != 200 || !resp) {
-        free(resp);
-        return;
-    }
-
-    cJSON *j = cJSON_Parse(resp);
-    free(resp);
-    if (!j) return;
-
-    bool yt = cJSON_IsTrue(cJSON_GetObjectItem(j, "yourTurn"));
-    cJSON *tseq_j = cJSON_GetObjectItem(j, "turnSeq");
-    uint32_t tseq = cJSON_IsNumber(tseq_j) ? (uint32_t)tseq_j->valuedouble : 0;
-    const char *ag = cJSON_GetStringValue(cJSON_GetObjectItem(j, "agent"));
-    const char *pr = cJSON_GetStringValue(cJSON_GetObjectItem(j, "project"));
-    cJSON *pa = cJSON_GetObjectItem(j, "pendingApproval");
-
-    bool trigger = false;
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_agent.your_turn = yt;
-    s_agent.turn_seq = tseq;
-    strlcpy(s_agent.turn_agent, ag ? ag : "Agente", sizeof(s_agent.turn_agent));
-    strlcpy(s_agent.turn_project, pr ? pr : "", sizeof(s_agent.turn_project));
-
-    if (cJSON_IsObject(pa)) {
-        const char *aid = cJSON_GetStringValue(cJSON_GetObjectItem(pa, "id"));
-        const char *aag = cJSON_GetStringValue(cJSON_GetObjectItem(pa, "agent"));
-        const char *atl = cJSON_GetStringValue(cJSON_GetObjectItem(pa, "tool"));
-        const char *acm = cJSON_GetStringValue(cJSON_GetObjectItem(pa, "command"));
-        bool adng = cJSON_IsTrue(cJSON_GetObjectItem(pa, "dangerous")) ||
-                    hub_command_is_dangerous(atl, acm);
-        if (aid && aid[0]) {
-            if (strcmp(s_agent.app_id, aid) != 0) {
-                s_agent.app_seen_us = esp_timer_get_time();
-            }
-            s_agent.has_approval = true;
-            strlcpy(s_agent.app_id, aid, sizeof(s_agent.app_id));
-            strlcpy(s_agent.app_agent, aag ? aag : "Agente", sizeof(s_agent.app_agent));
-            strlcpy(s_agent.app_tool, atl ? atl : "Tool", sizeof(s_agent.app_tool));
-            strlcpy(s_agent.app_cmd, acm ? acm : "", sizeof(s_agent.app_cmd));
-            s_agent.app_dangerous = adng;
-            if (strcmp(s_agent.seen_app_id, aid) != 0) {
-                strlcpy(s_agent.seen_app_id, aid, sizeof(s_agent.seen_app_id));
-                trigger = true;
-            }
+    char url[192], rota[64], chave[128], mensagem[192], hmac[65], corpo[256];
+    mqtt_link_key(chave, sizeof(chave));
+    time_t agora = time(NULL);
+    int status = 0;
+    if (base[0] && chave[0] && agora > 1700000000 &&
+        (decisao == PANICO || agora < pedido.vence)) {
+        const char *veredito = decisao == APROVAR ? "approve" :
+                              decisao == TERMINAL ? "terminal" : "deny";
+        if (decisao == PANICO) {
+            strlcpy(rota, "/api/panic", sizeof(rota));
+            snprintf(mensagem, sizeof(mensagem), "panic|deny|%lld", (long long)agora);
+            sm_hmac_hex(chave, mensagem, hmac);
+            snprintf(corpo, sizeof(corpo),
+                     "{\"verdict\":\"deny\",\"ts\":%lld,\"hmac\":\"%s\"}", (long long)agora, hmac);
+        } else {
+            const char *prov = pedido.codex ? "codex" : "claude";
+            snprintf(rota, sizeof(rota), "/api/interaction/%s", pedido.id);
+            snprintf(mensagem, sizeof(mensagem), "v2|%s|%s|%s|%s|%lld",
+                     prov, pedido.id, pedido.hash, veredito, (long long)agora);
+            sm_hmac_hex(chave, mensagem, hmac);
+            snprintf(corpo, sizeof(corpo),
+                     "{\"provider\":\"%s\",\"view_sha256\":\"%s\",\"verdict\":\"%s\",\"ts\":%lld,\"hmac\":\"%s\"}",
+                     prov, pedido.hash, veredito, (long long)agora, hmac);
         }
-    } else {
-        s_agent.has_approval = false;
-        s_agent.app_id[0] = '\0';
+        derive_url_from_usage(base, rota, url, sizeof(url));
+        status = http_request_psram(url, HTTP_METHOD_POST, NULL, "application/json",
+                                    corpo, strlen(corpo), 2500, NULL, 512);
     }
-
-    if (yt && tseq > 0 && tseq != s_agent.seen_turn_seq) {
-        s_agent.seen_turn_seq = tseq;
-        trigger = true;
-    }
-    xSemaphoreGive(s_lock);
-    cJSON_Delete(j);
-
-    if (trigger) s_open_agent_req = true;
-}
-
-static void send_agent_decision_now(const char *decision)
-{
-    char u_url[160], b_url[128], aid[64];
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    strlcpy(u_url, s_usage_url, sizeof(u_url));
-    strlcpy(b_url, s_bridge_url, sizeof(b_url));
-    strlcpy(aid, s_agent.app_id, sizeof(aid));
-    if (!u_url[0] && b_url[0]) {
-        snprintf(u_url, sizeof(u_url), "%s/api/tokens", b_url);
-    }
-    int64_t age = esp_timer_get_time() - s_agent.app_seen_us;
-    if (!aid[0] || age > APPROVAL_TTL_US) {
-        s_agent.has_approval = false;
-        xSemaphoreGive(s_lock);
-        return;
-    }
-    s_agent.has_approval = false;
+    s_resultado = status >= 200 && status < 300 ? 1 : -1;
+    s_decisao = s_panico_na_fila ? PANICO : SEM_DECISAO;
+    if (s_panico_na_fila) s_resultado = 0;
+    s_panico_na_fila = false;
     xSemaphoreGive(s_lock);
-
-    if (!u_url[0]) return;
-    char url[160];
-    derive_url_from_usage(u_url, "/api/agents/decide", url, sizeof(url));
-    char body[160];
-    snprintf(body, sizeof(body), "{\"id\":\"%s\",\"decision\":\"%s\"}", aid, decision);
-    char *resp = NULL;
-    http_request_psram(url, HTTP_METHOD_POST, NULL, "application/json", body, (int)strlen(body), 2000, &resp, 512);
-    free(resp);
 }
 
 static void poll_agenda(void)
@@ -616,7 +589,6 @@ static void hub_task(void *arg)
 {
     (void)arg;
     int64_t last_usage = -999999999LL;
-    int64_t last_agent = 0;
     int64_t last_bridge = 0;
     int64_t last_agenda = -999999999LL;
 
@@ -624,11 +596,7 @@ static void hub_task(void *arg)
     int espera_status_s = 1;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(100));
-        int dec = s_pending_decision;
-        if (dec != 0) {
-            s_pending_decision = 0;
-            send_agent_decision_now(dec == 1 ? "allow" : "deny");
-        }
+        enviar_decisao();
 
         if (!net_connected() || portal_active()) continue;
         ai_state_t ast = ai_state();
@@ -639,10 +607,6 @@ static void hub_task(void *arg)
             bool ok = consultar_status_agentes();
             espera_status_s = ok ? 1 : (espera_status_s >= 15 ? 30 : espera_status_s * 2);
             proximo_status_us = (ok ? now : esp_timer_get_time()) + espera_status_s * 1000000LL;
-        }
-        if (now - last_agent >= 5000000LL) {
-            last_agent = now;
-            poll_agents();
         }
         if (now - last_bridge >= 15000000LL) {
             last_bridge = now;
@@ -1266,203 +1230,243 @@ void hub_usage_ui_close(void)
 
 bool hub_usage_ui_is_open(void) { return s_usage_panel != NULL; }
 
-static void stop_hold_timer(void)
+static void desenhar_pedido(void);
+
+static void decidir_pedido(lv_event_t *e)
 {
-    if (s_hold_timer) lv_timer_delete(s_hold_timer);
-    s_hold_timer = NULL;
-    s_hold_active = false;
+    decisao_t decisao = (decisao_t)(intptr_t)lv_event_get_user_data(e);
+    if (s_etapa == CHAMAR) {
+        s_etapa = DECIDIR;
+    } else if (s_etapa == DECIDIR && time(NULL) < s_exibido.vence) {
+        if (s_previa_pedido) {
+            s_etapa = FEITO;
+            s_prazo_ui = esp_timer_get_time() + 2500000;
+        } else {
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            if (!s_decisao && !strcmp(s_pedido.id, s_exibido.id) &&
+                !strcmp(s_pedido.hash, s_exibido.hash) &&
+                (decisao == TERMINAL || s_pedido.aprovar)) {
+                s_envio = s_exibido;
+                s_resultado = 0;
+                s_decisao = decisao;
+                s_etapa = ENVIANDO;
+            }
+            xSemaphoreGive(s_lock);
+        }
+    }
+    desenhar_pedido();
 }
 
-static void on_agent_close(lv_event_t *e) { (void)e; hub_agent_ui_close(); }
-static void on_agent_quota(lv_event_t *e) { (void)e; hub_agent_ui_close(); hub_usage_ui_open(); }
-static void on_agent_deny(lv_event_t *e)
+static void botao_pedido(const char *texto, int x, int y, int largura, decisao_t decisao)
 {
-    (void)e;
-    if (!s_agent_is_preview) s_pending_decision = 2;
-    hub_agent_ui_close();
+    lv_obj_t *botao = lv_button_create(s_agent_panel);
+    lv_obj_set_pos(botao, x, y);
+    lv_obj_set_size(botao, largura, 56);
+    lv_obj_set_style_bg_color(botao, lv_color_hex(decisao == APROVAR ? 0x9A531B : 0x292321), 0);
+    lv_obj_center(make_lbl(botao, &font_inter_20, 0xF3EEE6, texto));
+    lv_obj_add_event_cb(botao, decidir_pedido, LV_EVENT_CLICKED, (void *)(intptr_t)decisao);
 }
 
-static void on_hold_tick(lv_timer_t *t)
+static void desenhar_anel(lv_event_t *e)
 {
-    (void)t;
-    if (!s_hold_active || !s_agent_panel) {
-        stop_hold_timer();
-        return;
-    }
-    int elapsed_ms = (int)((esp_timer_get_time() - s_hold_start_us) / 1000);
-    if (s_hold_bar) {
-        int pct = elapsed_ms * 100 / DANGER_HOLD_MS;
-        lv_bar_set_value(s_hold_bar, pct > 100 ? 100 : pct, LV_ANIM_OFF);
-    }
-    if (hub_approval_gate_allows(true, elapsed_ms)) {
-        stop_hold_timer();
-        if (!s_agent_is_preview) s_pending_decision = 1;
-        hub_agent_ui_close();
-    }
-}
-
-static void on_approve_press(lv_event_t *e)
-{
-    (void)e;
-    bool danger = s_agent_is_preview ? s_preview_danger : s_agent.app_dangerous;
-    if (!danger) return;
-    s_hold_active = true;
-    s_hold_start_us = esp_timer_get_time();
-    if (!s_hold_timer) s_hold_timer = lv_timer_create(on_hold_tick, 40, NULL);
-    if (s_hold_btn_lbl) lv_label_set_text(s_hold_btn_lbl, "Segurando...");
-}
-
-static void on_approve_release(lv_event_t *e)
-{
-    (void)e;
-    bool danger = s_agent_is_preview ? s_preview_danger : s_agent.app_dangerous;
-    if (!danger) {
-        if (!s_agent_is_preview) s_pending_decision = 1;
-        hub_agent_ui_close();
-        return;
-    }
-    if (s_hold_active) {
-        stop_hold_timer();
-        if (s_hold_bar) lv_bar_set_value(s_hold_bar, 0, LV_ANIM_OFF);
-        if (s_hold_btn_lbl) lv_label_set_text(s_hold_btn_lbl, "Segure 2 s");
+    lv_area_t area;
+    lv_obj_get_coords(lv_event_get_target_obj(e), &area);
+    lv_draw_arc_dsc_t arco;
+    lv_draw_arc_dsc_init(&arco);
+    arco.center = (lv_point_t){area.x1 + 88, area.y1 + 88};
+    arco.radius = 87;
+    arco.width = 7;
+    arco.color = lv_color_hex(0x292321);
+    arco.end_angle = 360;
+    lv_layer_t *camada = lv_event_get_layer(e);
+    lv_draw_arc(camada, &arco);
+    if (s_angulo_pedido > 0) {
+        arco.color = lv_color_hex(s_exibido.codex ? 0x82A9F4 : 0xE99A3D);
+        arco.start_angle = 270;
+        arco.end_angle = 270 + s_angulo_pedido;
+        lv_draw_arc(camada, &arco);
     }
 }
 
-static void open_agent_panel_impl(void)
+static void desenhar_pedido(void)
 {
-    if (s_agent_panel) hub_agent_ui_close();
-
-    bool is_app = s_agent_is_preview ? s_preview_app : s_agent.has_approval;
-    bool danger = s_agent_is_preview ? s_preview_danger : s_agent.app_dangerous;
-    char ag[32], sub[64], cmd[512];
-    if (s_agent_is_preview) {
-        strlcpy(ag, "Claude Code", sizeof(ag));
-        strlcpy(sub, is_app ? "Bash · esp32-s3-amoled-2-16" : "esp32-s3-amoled-2-16", sizeof(sub));
-        strlcpy(cmd, "git push origin main --force", sizeof(cmd));
+    if (!s_agent_panel) {
+        s_agent_panel = lv_obj_create(lv_layer_top());
+        lv_obj_remove_style_all(s_agent_panel);
+        lv_obj_set_size(s_agent_panel, 480, 480);
+        lv_obj_set_style_bg_color(s_agent_panel, lv_color_black(), 0);
+        lv_obj_set_style_bg_opa(s_agent_panel, LV_OPA_COVER, 0);
+        lv_obj_set_scrollable(s_agent_panel, false);
+    }
+    lv_obj_clean(s_agent_panel);
+    s_anel_pedido = NULL;
+    uint32_t cor = s_exibido.codex ? 0x82A9F4 : 0xE99A3D;
+    lv_obj_set_pos(make_lbl(s_agent_panel, &font_inter_20, cor,
+                   s_exibido.codex ? "Codex" : "Claude Code"), 24, 24);
+    if (s_etapa == CHAMAR) {
+        s_anel_pedido = lv_obj_create(s_agent_panel);
+        lv_obj_remove_style_all(s_anel_pedido);
+        lv_obj_set_size(s_anel_pedido, 176, 176);
+        lv_obj_set_pos(s_anel_pedido, 152, 80);
+        lv_obj_set_clickable(s_anel_pedido, false);
+        lv_obj_set_scrollable(s_anel_pedido, false);
+        s_angulo_pedido = 360;
+        lv_obj_add_event_cb(s_anel_pedido, desenhar_anel, LV_EVENT_DRAW_MAIN, NULL);
+        lv_obj_t *mochi = lv_obj_create(s_agent_panel);
+        lv_obj_remove_style_all(mochi);
+        lv_obj_set_size(mochi, 94, 76);
+        lv_obj_align(mochi, LV_ALIGN_TOP_MID, 0, 130);
+        lv_obj_set_style_radius(mochi, 32, 0);
+        lv_obj_set_style_bg_color(mochi, lv_color_hex(0xF3DDCA), 0);
+        lv_obj_set_style_bg_opa(mochi, LV_OPA_COVER, 0);
+        lv_obj_set_scrollable(mochi, false);
+        lv_obj_set_clickable(mochi, false);
+        lv_obj_center(make_lbl(mochi, &font_inter_24, 0x37251B, "^_^"));
+        lv_obj_align(make_lbl(s_agent_panel, &font_inter_36, 0xF3EEE6, "Sua vez"), LV_ALIGN_TOP_MID, 0, 270);
+        lv_obj_align(make_lbl(s_agent_panel, &font_inter_24, 0xF3EEE6, s_exibido.projeto),
+                     LV_ALIGN_TOP_MID, 0, 322);
+        botao_pedido("Ver pedido", 24, 390, 432, SEM_DECISAO);
+    } else if (s_etapa == DECIDIR) {
+        lv_obj_t *titulo = make_lbl(s_agent_panel, &font_inter_24, 0xF3EEE6, s_exibido.titulo);
+        lv_obj_set_width(titulo, 432);
+        lv_obj_set_pos(titulo, 24, 78);
+        lv_obj_t *pergunta = make_lbl(s_agent_panel, &font_inter_20, 0xF3EEE6, s_exibido.pergunta);
+        lv_obj_set_width(pergunta, 432);
+        lv_obj_set_pos(pergunta, 24, 168);
+        unsigned outras = s_exibido.opcoes - (s_exibido.opcoes && s_exibido.aprovar);
+        if (outras > 0) {
+            lv_obj_t *opcoes = make_lbl(s_agent_panel, &font_inter_20, 0xAAA6A0, "");
+            lv_label_set_text_fmt(opcoes, "%u %s no PC", outras,
+                                  outras == 1 ? "opção a mais" : "opções a mais");
+            lv_obj_set_pos(opcoes, 24, 288);
+        }
+        if (s_exibido.aprovar) {
+            botao_pedido("Aprovar", 24, 326, 208, APROVAR);
+            botao_pedido("Negar", 248, 326, 208, NEGAR);
+        }
+        botao_pedido("Deixar no PC", 24, 390, 432, TERMINAL);
     } else {
-        xSemaphoreTake(s_lock, portMAX_DELAY);
-        strlcpy(ag, is_app ? s_agent.app_agent : s_agent.turn_agent, sizeof(ag));
-        strlcpy(sub, is_app ? s_agent.app_tool : s_agent.turn_project, sizeof(sub));
-        strlcpy(cmd, s_agent.app_cmd, sizeof(cmd));
-        xSemaphoreGive(s_lock);
-    }
-
-    s_agent_panel = lv_obj_create(lv_layer_top());
-    lv_obj_remove_style_all(s_agent_panel);
-    lv_obj_set_size(s_agent_panel, 480, 480);
-    lv_obj_set_style_bg_color(s_agent_panel, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(s_agent_panel, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(s_agent_panel, 3, 0);
-    lv_obj_set_style_border_color(s_agent_panel, lv_color_hex(0xE99A3D), 0);
-    lv_obj_add_flag(s_agent_panel, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_remove_flag(s_agent_panel, LV_OBJ_FLAG_SCROLLABLE);
-
-    make_lbl(s_agent_panel, &font_inter_20, 0xE99A3D,
-             is_app ? (danger ? "Ação perigosa" : "Aprovar ação") : "Sua vez");
-    lv_obj_set_pos(lv_obj_get_child(s_agent_panel, 0), 26, 22);
-    add_back_btn(s_agent_panel, on_agent_close);
-
-    lv_obj_t *t = make_lbl(s_agent_panel, &font_inter_36, 0xF3EEE6, ag);
-    lv_obj_set_pos(t, 26, 56);
-    lv_obj_t *s = make_lbl(s_agent_panel, &font_inter_20, 0xAAA6A0, sub);
-    lv_obj_set_pos(s, 26, 104);
-
-    if (is_app) {
-        lv_obj_t *box = lv_obj_create(s_agent_panel);
-        lv_obj_remove_style_all(box);
-        lv_obj_set_size(box, 428, 224);
-        lv_obj_set_pos(box, 26, 140);
-        lv_obj_set_style_radius(box, 16, 0);
-        lv_obj_set_style_bg_color(box, lv_color_hex(0x1C1B19), 0);
-        lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
-        lv_obj_set_style_pad_all(box, 16, 0);
-        lv_obj_set_scroll_dir(box, LV_DIR_VER);
-
-        lv_obj_t *cl = make_lbl(box, &font_inter_20, 0xF3EEE6, cmd);
-        lv_obj_set_width(cl, 392);
-        lv_label_set_long_mode(cl, LV_LABEL_LONG_MODE_WRAP);
-
-        s_hold_bar = lv_bar_create(s_agent_panel);
-        lv_obj_set_size(s_hold_bar, 428, 8);
-        lv_obj_set_pos(s_hold_bar, 26, 376);
-        lv_bar_set_range(s_hold_bar, 0, 100);
-        lv_bar_set_value(s_hold_bar, 0, LV_ANIM_OFF);
-        lv_obj_set_style_bg_color(s_hold_bar, lv_color_hex(0x1C1B19), LV_PART_MAIN);
-        lv_obj_set_style_bg_color(s_hold_bar, lv_color_hex(0xE99A3D), LV_PART_INDICATOR);
-
-        lv_obj_t *b_ok = lv_button_create(s_agent_panel);
-        lv_obj_set_size(b_ok, 232, 64);
-        lv_obj_set_pos(b_ok, 26, 396);
-        lv_obj_set_style_radius(b_ok, 18, 0);
-        lv_obj_set_style_bg_color(b_ok, lv_color_hex(0xE99A3D), 0);
-        lv_obj_set_style_bg_opa(b_ok, LV_OPA_COVER, 0);
-        lv_obj_set_style_shadow_width(b_ok, 0, 0);
-        lv_obj_add_event_cb(b_ok, on_approve_press, LV_EVENT_PRESSED, NULL);
-        lv_obj_add_event_cb(b_ok, on_approve_release, LV_EVENT_RELEASED, NULL);
-        lv_obj_add_event_cb(b_ok, on_approve_release, LV_EVENT_PRESS_LOST, NULL);
-        s_hold_btn_lbl = make_lbl(b_ok, &font_inter_20, 0x000000, danger ? "Segure 2 s" : "Aprovar");
-        lv_obj_center(s_hold_btn_lbl);
-
-        lv_obj_t *b_no = lv_button_create(s_agent_panel);
-        lv_obj_set_size(b_no, 180, 64);
-        lv_obj_set_pos(b_no, 274, 396);
-        lv_obj_set_style_radius(b_no, 18, 0);
-        lv_obj_set_style_bg_color(b_no, lv_color_hex(0x1C1B19), 0);
-        lv_obj_set_style_bg_opa(b_no, LV_OPA_COVER, 0);
-        lv_obj_set_style_shadow_width(b_no, 0, 0);
-        lv_obj_add_event_cb(b_no, on_agent_deny, LV_EVENT_CLICKED, NULL);
-        lv_obj_t *nl = make_lbl(b_no, &font_inter_20, 0xF3EEE6, "Negar");
-        lv_obj_center(nl);
-    } else {
-        lv_obj_t *msg = make_lbl(s_agent_panel, &font_inter_24, 0xF3EEE6,
-                                 "O agente terminou a rodada e aguarda você no PC.");
-        lv_obj_set_width(msg, 420);
-        lv_label_set_long_mode(msg, LV_LABEL_LONG_MODE_WRAP);
-        lv_obj_set_pos(msg, 26, 176);
-
-        lv_obj_t *bq = lv_button_create(s_agent_panel);
-        lv_obj_set_size(bq, 206, 68);
-        lv_obj_set_pos(bq, 26, 386);
-        lv_obj_set_style_radius(bq, 18, 0);
-        lv_obj_set_style_bg_color(bq, lv_color_hex(0x1C1B19), 0);
-        lv_obj_set_style_bg_opa(bq, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(bq, 1, 0);
-        lv_obj_set_style_border_color(bq, lv_color_hex(0x33312E), 0);
-        lv_obj_set_style_shadow_width(bq, 0, 0);
-        lv_obj_add_event_cb(bq, on_agent_quota, LV_EVENT_CLICKED, NULL);
-        lv_obj_t *bql = make_lbl(bq, &font_inter_20, 0xF3EEE6, "Ver cota");
-        lv_obj_center(bql);
-
-        lv_obj_t *bd = lv_button_create(s_agent_panel);
-        lv_obj_set_size(bd, 206, 68);
-        lv_obj_set_pos(bd, 248, 386);
-        lv_obj_set_style_radius(bd, 18, 0);
-        lv_obj_set_style_bg_color(bd, lv_color_hex(0xE99A3D), 0);
-        lv_obj_set_style_bg_opa(bd, LV_OPA_COVER, 0);
-        lv_obj_set_style_shadow_width(bd, 0, 0);
-        lv_obj_add_event_cb(bd, on_agent_close, LV_EVENT_CLICKED, NULL);
-        lv_obj_t *bdl = make_lbl(bd, &font_inter_20, 0x000000, "Dispensar");
-        lv_obj_center(bdl);
+        const char *texto = s_etapa == ENVIANDO ? "Enviando…" :
+                            s_resultado < 0 && !s_previa_pedido ? "Confira no PC" : "Feito";
+        lv_obj_center(make_lbl(s_agent_panel, &font_inter_36, cor, texto));
     }
 }
 
-void hub_agent_ui_open(void) { s_agent_is_preview = false; open_agent_panel_impl(); }
+static void abrir_pedido(pedido_t pedido, bool previa)
+{
+    s_exibido = pedido;
+    s_previa_pedido = previa;
+    s_etapa = CHAMAR;
+    s_inicio_alerta = time(NULL);
+    s_toques = 0;
+    s_proximo_toque = 0;
+    desenhar_pedido();
+}
+
+void hub_agent_ui_open(void)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    pedido_t pedido = s_pedido;
+    xSemaphoreGive(s_lock);
+    if (pedido.id[0] && pedido.vence > time(NULL)) {
+        strlcpy(s_ultimo_id, pedido.id, sizeof(s_ultimo_id));
+        abrir_pedido(pedido, false);
+    }
+}
+
+void hub_needs_you_preview(unsigned modo)
+{
+    pedido_t pedido = {
+        .vence = time(NULL) + 118, .codex = modo == 1, .aprovar = modo != 2,
+        .opcoes = modo == 0 ? 2 : 0, .projeto = "Segunda Mente",
+    };
+    strlcpy(pedido.titulo, modo == 0 ? "Autenticação" : "Permissão de execução", sizeof(pedido.titulo));
+    strlcpy(pedido.pergunta, modo == 0 ? "Qual abordagem de autenticação usar?" :
+            modo == 1 ? "Executar cargo test?" : "A solicitação está disponível no terminal.",
+            sizeof(pedido.pergunta));
+    abrir_pedido(pedido, true);
+}
 
 void hub_agent_ui_preview(bool approval, bool dangerous)
 {
-    s_agent_is_preview = true;
-    s_preview_app = approval;
-    s_preview_danger = dangerous;
-    open_agent_panel_impl();
+    hub_needs_you_preview(dangerous ? 2 : approval ? 1 : 0);
 }
 
 void hub_agent_ui_close(void)
 {
-    stop_hold_timer();
     if (s_agent_panel) lv_obj_delete(s_agent_panel);
     s_agent_panel = NULL;
-    s_hold_bar = NULL;
-    s_hold_btn_lbl = NULL;
+    s_anel_pedido = NULL;
+}
+
+bool hub_pedido_pendente(void)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool pendente = s_pedido.id[0] && s_pedido.vence > time(NULL);
+    xSemaphoreGive(s_lock);
+    return pendente;
+}
+
+void hub_panico(void)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (!s_decisao) {
+        s_decisao = PANICO;
+        s_resultado = 0;
+    } else if (s_decisao != PANICO) {
+        s_panico_na_fila = true;
+    }
+    xSemaphoreGive(s_lock);
+    if (s_agent_panel && !s_previa_pedido) {
+        s_etapa = ENVIANDO;
+        desenhar_pedido();
+    }
+}
+
+static void atualizar_pedido(void)
+{
+    int64_t agora_us = esp_timer_get_time();
+    time_t agora = time(NULL);
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    pedido_t pedido = s_pedido;
+    int resultado = s_resultado;
+    xSemaphoreGive(s_lock);
+    if (!s_agent_panel && pedido.id[0] && pedido.vence > agora &&
+        strcmp(s_ultimo_id, pedido.id)) {
+        strlcpy(s_ultimo_id, pedido.id, sizeof(s_ultimo_id));
+        abrir_pedido(pedido, false);
+    }
+    if (!s_agent_panel) return;
+    if (lv_obj_get_child(lv_layer_top(), -1) != s_agent_panel) lv_obj_move_foreground(s_agent_panel);
+    if (s_etapa == ENVIANDO && resultado) {
+        s_etapa = FEITO;
+        s_prazo_ui = agora_us + 2500000;
+        desenhar_pedido();
+    }
+    if (s_etapa == FEITO) {
+        if (agora_us >= s_prazo_ui) hub_agent_ui_close();
+        return;
+    }
+    if (s_etapa == ENVIANDO) return;
+    if (agora >= s_exibido.vence ||
+        (!s_previa_pedido && (strcmp(s_exibido.id, pedido.id) ||
+                              strcmp(s_exibido.hash, pedido.hash)))) {
+        hub_agent_ui_close();
+        return;
+    }
+    if (s_anel_pedido) {
+        int angulo = 360 * (s_exibido.vence - agora) /
+                     LV_MAX(1, s_exibido.vence - s_inicio_alerta);
+        if (angulo != s_angulo_pedido) {
+            s_angulo_pedido = angulo;
+            lv_obj_invalidate(s_anel_pedido);
+        }
+        if (s_toques < 3 && agora_us >= s_proximo_toque) {
+            audio_chime();
+            s_toques++;
+            s_proximo_toque = agora_us + 8000000;
+        }
+    }
 }
 
 bool hub_agent_ui_is_open(void) { return s_agent_panel != NULL; }
@@ -1585,16 +1589,12 @@ void hub_tick_lvgl(void)
         if (!uso_igual(&uso, &s_uso_exibido)) renderizar_uso(uso);
     }
     hub_atualizar_faixa(s_faixa_uso);
-    if (s_open_agent_req) {
-        s_open_agent_req = false;
-        hub_agent_ui_open();
-    }
+    atualizar_pedido();
 }
 
 // ---------- Auto-teste loopback em 127.0.0.1:18737 (!hub test) ----------
 
 static httpd_handle_t s_test_srv = NULL;
-static bool s_test_decided = false;
 
 static esp_err_t h_tokens(httpd_req_t *r)
 {
@@ -1604,26 +1604,6 @@ static esp_err_t h_tokens(httpd_req_t *r)
                           "\"codexSessionPct\":28,\"codexSessionResetMin\":206,"
                           "\"codexWeekPct\":70,\"codexWeekResetMin\":7673,"
                           "\"claudeStale\":false,\"codexStale\":false}");
-    return ESP_OK;
-}
-
-static esp_err_t h_agents(httpd_req_t *r)
-{
-    httpd_resp_set_type(r, "application/json");
-    httpd_resp_sendstr(r, "{\"yourTurn\":true,\"turnSeq\":7,\"agent\":\"Claude Code\","
-                          "\"project\":\"esp32-s3-amoled-2-16\",\"pendingApproval\":{"
-                          "\"id\":\"app-1\",\"agent\":\"Claude Code\",\"tool\":\"Bash\","
-                          "\"command\":\"git push --force\",\"dangerous\":true}}");
-    return ESP_OK;
-}
-
-static esp_err_t h_decide(httpd_req_t *r)
-{
-    char b[128] = {0};
-    int n = httpd_req_recv(r, b, sizeof(b) - 1);
-    if (n > 0 && strstr(b, "allow")) s_test_decided = true;
-    httpd_resp_set_type(r, "application/json");
-    httpd_resp_sendstr(r, "{\"ok\":true}");
     return ESP_OK;
 }
 
@@ -1692,8 +1672,6 @@ bool hub_run_self_test(char *report, size_t len)
     }
     static const httpd_uri_t uris[] = {
         {"/api/tokens", HTTP_GET, h_tokens, NULL},
-        {"/api/agents", HTTP_GET, h_agents, NULL},
-        {"/api/agents/decide", HTTP_POST, h_decide, NULL},
         {"/v1/agenda", HTTP_GET, h_agenda, NULL},
         {"/v1/ping", HTTP_GET, h_ping, NULL},
         {"/v1/voice", HTTP_POST, h_voice, NULL},
@@ -1715,15 +1693,12 @@ bool hub_run_self_test(char *report, size_t len)
     strlcpy(s_relay_key, "test_relay_key_0123456789", sizeof(s_relay_key));
     xSemaphoreGive(s_lock);
 
-    s_test_decided = false;
+    bool hmac_ok = mqtt_link_testar_hmac_pedido() == 3;
     bool gate_ok = hub_command_is_dangerous("Bash", "git push --force") &&
                    !hub_approval_gate_allows(true, 900) &&
                    hub_approval_gate_allows(true, 2000);
 
     poll_usage();
-    poll_agents();
-    send_agent_decision_now("allow");
-    s_open_agent_req = false;
     poll_agenda();
     poll_bridge();
     bool ping_ok = (s_bridge_mode == HUB_BRIDGE_LAN);
@@ -1753,16 +1728,13 @@ bool hub_run_self_test(char *report, size_t len)
     strlcpy(s_relay_key, prev_rk, sizeof(s_relay_key));
     reset_usage_locked();
     s_agenda_count = 0;
-    s_agent.has_approval = false;
-    s_agent.your_turn = false;
-    s_open_agent_req = false;
     s_bridge_mode = HUB_BRIDGE_ALONE;
     xSemaphoreGive(s_lock);
 
     snprintf(report, len,
-             "gate=%d ping=%d usage=%d agenda=%d decide=%d voice=%d off=%d fb=%d bridge=%s",
+             "gate=%d ping=%d usage=%d agenda=%d hmac=%d voice=%d off=%d fb=%d bridge=%s",
              gate_ok ? 1 : 0, ping_ok ? 1 : 0, (us.claude_5h_pct == 42 && us.codex_wk_pct == 70) ? 1 : 0,
-             strstr(abuf, "15:30") != NULL ? 1 : 0, s_test_decided ? 1 : 0,
+             strstr(abuf, "15:30") != NULL ? 1 : 0, hmac_ok ? 1 : 0,
              voice_ok ? 1 : 0, off_ok ? 1 : 0, fb_ok ? 1 : 0, vans);
-    return gate_ok && ping_ok && (us.claude_5h_pct == 42) && s_test_decided && voice_ok && off_ok && fb_ok;
+    return gate_ok && ping_ok && (us.claude_5h_pct == 42) && hmac_ok && voice_ok && off_ok && fb_ok;
 }

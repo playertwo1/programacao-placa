@@ -37,6 +37,7 @@ void mqtt_link_get_broker(char *uri, size_t ulen, char *user, size_t nlen);
 const char *mqtt_link_state_text(void);
 // Chave da sala em uso (autoteste do harness e voz).
 void mqtt_link_key(char *buf, size_t len);
+unsigned mqtt_link_testar_hmac_pedido(void);
 
 #ifdef __cplusplus
 }

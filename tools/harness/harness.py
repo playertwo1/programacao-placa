@@ -12,7 +12,7 @@ import zlib
 import serial
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-PROTOCOL_PREFIXES = ("OK ", "ERR ", "!SNAP ", "!ENDSNAP", "!TIMING ", "!TASK ", "!MEM ", "!ALARM ")
+PROTOCOL_PREFIXES = ("OK ", "ERR ", "FAIL ", "!SNAP ", "!ENDSNAP", "!TIMING ", "!TASK ", "!MEM ", "!ALARM ")
 
 
 def open_serial(port: str, timeout: float) -> serial.Serial:
@@ -305,6 +305,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers = parser.add_subparsers(dest="command")
 
+    subparsers.add_parser("mqtt", help="Executa o autoteste MQTT").add_argument("action", choices=("selftest",))
     subparsers.add_parser("ping", help="Send !ping and verify pong response")
 
     tap_p = subparsers.add_parser("tap", help="Send !tap x y [ms]")
@@ -351,7 +352,7 @@ def build_parser() -> argparse.ArgumentParser:
     ui_p = subparsers.add_parser("ui", help="Send !ui <mode> to force or reset UI mode")
     ui_p.add_argument(
         "mode",
-        choices=("idle", "listening", "thinking", "speaking", "tasks", "task_added", "reminder", "alarms", "sd_info", "usage", "usage_forecast_preview", "agents_preview", "agents_multi_preview", "agents_chat_preview", "agents_usage_preview", "agent_turn", "agent_approve", "pair", "notif", "music", "home", "web", "settings", "err_wifi", "err_ai", "err_limit", "auto"),
+        choices=("idle", "listening", "thinking", "speaking", "tasks", "task_added", "reminder", "alarms", "sd_info", "usage", "usage_forecast_preview", "agents_preview", "agents_multi_preview", "agents_chat_preview", "agents_usage_preview", "agent_turn", "agent_approve", "needs_you_question", "needs_you_permission", "needs_you_private", "pair", "notif", "music", "home", "web", "settings", "err_wifi", "err_ai", "err_limit", "auto"),
         help="Target UI mode",
     )
 
@@ -397,6 +398,17 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
+        if args.command == "mqtt":
+            send_command(ser, "!h mqtt selftest")
+            deadline = time.monotonic() + args.timeout
+            falhou = False
+            while True:
+                line = read_protocol_line(ser, deadline)
+                print(line)
+                falhou |= line.startswith("FAIL")
+                if "apagar remoto sem tombstone" in line or "sem memoria" in line:
+                    return int(falhou)
+
         if args.command == "ping":
             send_command(ser, "!ping")
             print(expect_ok(ser, "OK pong ", args.timeout))

@@ -229,6 +229,7 @@ static bool any_touch_pressed(void)
 
 static void poll_hold_inputs(void)
 {
+    static int64_t inicio_panico;
     bool raw_down = (gpio_get_level(SIDE_BTN_GPIO) == 0);
     if (!s_btn_armed) {
         if (!raw_down) s_btn_armed = true;
@@ -237,7 +238,8 @@ static void poll_hold_inputs(void)
             s_btn_down = raw_down;
             if (s_btn_down) {
                 ESP_LOGI(TAG, "GPIO18 pressionado");
-                if (!wifi_ui_is_open()) {
+                if (hub_pedido_pendente()) inicio_panico = esp_timer_get_time();
+                else if (!wifi_ui_is_open()) {
                     if (tasks_ui_is_open()) tasks_ui_close();
                     if (alarms_ui_is_open()) alarms_ui_close();
                     if (mochi_showcase_is_open()) mochi_showcase_close();
@@ -251,6 +253,7 @@ static void poll_hold_inputs(void)
                     begin_hold_talk(HOLD_BTN, NULL);
                 }
             } else {
+                inicio_panico = 0;
                 ESP_LOGI(TAG, "GPIO18 solto");
                 if (s_hold_src == HOLD_BTN) {
                     end_hold_talk();
@@ -258,6 +261,11 @@ static void poll_hold_inputs(void)
             }
         }
         s_btn_raw_prev = raw_down;
+    }
+
+    if (raw_down && inicio_panico && esp_timer_get_time() - inicio_panico >= 3000000) {
+        inicio_panico = 0;
+        hub_panico();
     }
 
     if (s_hold_src == HOLD_TOUCH && !any_touch_pressed()) {

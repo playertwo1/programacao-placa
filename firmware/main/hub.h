@@ -95,6 +95,9 @@ bool hub_usage_ui_is_open(void);
 void hub_agent_ui_open(void);
 void hub_agent_ui_close(void);
 bool hub_agent_ui_is_open(void);
+void hub_needs_you_preview(unsigned modo);
+bool hub_pedido_pendente(void);
+void hub_panico(void);
 void hub_agent_ui_preview(bool approval, bool dangerous);
 
 void hub_pair_ui_open(void);

@@ -558,6 +558,9 @@ static void handle_line(const char *line)
             sm_hmac_hex(key, "voice", h1);
             sm_hmac_hex(key, "voice", h2);
             usj_printf("%s hmac %s\n", (strlen(h1) == 64 && strcmp(h1, h2) == 0) ? "OK" : "FAIL", "estavel");
+            unsigned vetores = mqtt_link_testar_hmac_pedido();
+            usj_printf("%s hmac pedido\n", vetores & 1 ? "OK" : "FAIL");
+            usj_printf("%s hmac panico\n", vetores & 2 ? "OK" : "FAIL");
             // LWW em tarefa temporaria: remoto mais novo vence, empate/velho mantem o local.
             const char *uid = "selftest-lww";
             tasks_upsert_remote(uid, "lww base", false, 0, 1000);
@@ -840,7 +843,8 @@ static void handle_line(const char *line)
             return;
         }
         if (strcmp(m, "sd_info") == 0 || strcmp(m, "usage") == 0 ||
-            strcmp(m, "agent_turn") == 0 || strcmp(m, "agent_approve") == 0 ||
+            strcmp(m, "needs_you_question") == 0 || strcmp(m, "needs_you_permission") == 0 ||
+            strcmp(m, "needs_you_private") == 0 || strcmp(m, "agent_turn") == 0 || strcmp(m, "agent_approve") == 0 ||
             strcmp(m, "pair") == 0 || strcmp(m, "notif") == 0 ||
             strcmp(m, "music") == 0 || strcmp(m, "home") == 0 ||
             strcmp(m, "web") == 0 || strcmp(m, "settings") == 0) {
@@ -848,6 +852,9 @@ static void handle_line(const char *line)
             close_all_overlays();
             if (strcmp(m, "sd_info") == 0) sdcard_ui_open();
             else if (strcmp(m, "usage") == 0) hub_usage_ui_open();
+            else if (strcmp(m, "needs_you_question") == 0) hub_needs_you_preview(0);
+            else if (strcmp(m, "needs_you_permission") == 0) hub_needs_you_preview(1);
+            else if (strcmp(m, "needs_you_private") == 0) hub_needs_you_preview(2);
             else if (strcmp(m, "agent_turn") == 0) hub_agent_ui_preview(false, false);
             else if (strcmp(m, "agent_approve") == 0) hub_agent_ui_preview(true, true);
             else if (strcmp(m, "pair") == 0) hub_pair_ui_open();
