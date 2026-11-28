@@ -2,14 +2,15 @@
 
 #include "agenda_ui.h"
 #include "alarms.h"
-#include "extras.h"
 #include "fonts.h"
 #include "hub.h"
 #include "mochi_ui.h"
 #include "nav.h"
 #include "notif_ui.h"
 #include "sdcard_store.h"
+#include "settings_ui.h"
 #include "tasks_ui.h"
+#include "wifi_ui.h"
 
 lv_obj_t *ui_label(lv_obj_t *pai, const lv_font_t *fonte, uint32_t cor, const char *texto)
 {
@@ -59,13 +60,6 @@ lv_obj_t *ui_button(lv_obj_t *pai, int largura, int altura, int raio,
     return botao;
 }
 
-void ui_back_button(lv_obj_t *pai, int largura, int altura, int x, int y, lv_event_cb_t evento)
-{
-    lv_obj_t *botao = ui_button(pai, largura, altura, altura / 2, COL_SURFACE, COL_DIVIDER, 1,
-                               &font_inter_20, COL_AMBER, "Voltar", evento, NULL);
-    lv_obj_align(botao, LV_ALIGN_TOP_RIGHT, x, y);
-}
-
 
 void ui_close_all_overlays(void)
 {
@@ -79,6 +73,7 @@ void ui_close_all_overlays(void)
     if (hub_agent_ui_is_open()) hub_agent_ui_close();
     if (hub_pair_ui_is_open()) hub_pair_ui_close();
     if (notif_ui_is_open()) notif_ui_close();
-    if (extras_ui_is_open()) extras_ui_close_all();
+    if (wifi_ui_is_open()) wifi_ui_close();
+    settings_ui_close();  // tolera fechada; fecha tambem Som, Conexoes e Sobre
     nav_reset();
 }

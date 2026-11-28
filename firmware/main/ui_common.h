@@ -23,7 +23,6 @@ lv_obj_t *ui_button(lv_obj_t *pai, int largura, int altura, int raio,
                     uint32_t fundo, uint32_t borda, int espessura,
                     const lv_font_t *fonte, uint32_t cor, const char *texto,
                     lv_event_cb_t evento, void *dados);
-void ui_back_button(lv_obj_t *pai, int largura, int altura, int x, int y, lv_event_cb_t evento);
 void ui_close_all_overlays(void);
 
 #ifdef __cplusplus
