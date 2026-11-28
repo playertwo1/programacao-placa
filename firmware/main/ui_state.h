@@ -1,4 +1,6 @@
 #pragma once
+
+#include "sdkconfig.h"
 #include <stdbool.h>
 
 typedef enum {
@@ -14,5 +16,7 @@ typedef enum {
     UI_PREVIEW_REMINDER,
 } ui_preview_mode_t;
 
+#ifdef CONFIG_APP_DEV_TOOLS
 void ui_set_preview(ui_preview_mode_t mode);
+#endif
 bool ui_alert_active(void);

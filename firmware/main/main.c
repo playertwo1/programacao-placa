@@ -71,7 +71,14 @@ typedef enum {
 static const char *TAG = "main";
 
 static bool s_has_pmu, s_has_audio, s_has_ai, s_has_sd;
+#ifdef CONFIG_APP_DEV_TOOLS
 static ui_preview_mode_t s_preview = UI_PREVIEW_NONE;
+#define MODO_PREVIA(modo) (s_preview == (modo))
+#define LIMPAR_PREVIA() (s_preview = UI_PREVIEW_NONE)
+#else
+#define MODO_PREVIA(modo) ((modo) == UI_PREVIEW_NONE)
+#define LIMPAR_PREVIA() ((void)0)
+#endif
 static bool s_dismissed = false;
 static bool s_err_wifi = false;
 static err_kind_t s_err_kind = ERR_NONE;
@@ -161,7 +168,7 @@ static void begin_hold_talk(hold_src_t src, lv_indev_t *indev)
         s_err_wifi = true;
         s_err_kind = ERR_WIFI;
         s_done_at_us = esp_timer_get_time();
-        s_preview = UI_PREVIEW_NONE;
+        LIMPAR_PREVIA();
         refresh_ui(NULL);
         return;
     }
@@ -173,7 +180,7 @@ static void begin_hold_talk(hold_src_t src, lv_indev_t *indev)
         s_hold_indev = indev;
         s_err_wifi = false;
         s_dismissed = false;
-        s_preview = UI_PREVIEW_NONE;
+        LIMPAR_PREVIA();
         s_short_hold_us = 0;
         refresh_ui(NULL);
     }
@@ -265,7 +272,7 @@ static void poll_hold_inputs(void)
                 s_chat_expanded = false;
                 s_chat_dirty = true;
                 s_dismissed = false;
-                s_preview = UI_PREVIEW_NONE;
+                LIMPAR_PREVIA();
                 s_done_at_us = esp_timer_get_time();
                 audio_beep();
                 ESP_LOGI(TAG, "hold 2s no Mochi: abrindo conversa");
@@ -368,14 +375,14 @@ static void on_act_scroll(lv_event_t *e)
 static void on_act_foot(lv_event_t *e)
 {
     (void)e;
-    if (s_preview == UI_PREVIEW_NONE &&
+    if (MODO_PREVIA(UI_PREVIEW_NONE) &&
         (audio_state() == AUDIO_RECORDING || ai_state() == AI_SPEAKING)) {
         return;
     }
     s_chat_expanded = false;
     s_chat_manual_open = false;
     s_dismissed = true;
-    s_preview = UI_PREVIEW_NONE;
+    LIMPAR_PREVIA();
     refresh_ui(NULL);
 }
 
@@ -392,12 +399,12 @@ static void on_err_btn1(lv_event_t *e)
     (void)e;
     if (s_err_kind == ERR_WIFI) {
         s_err_wifi = false;
-        s_preview = UI_PREVIEW_NONE;
+        LIMPAR_PREVIA();
         refresh_ui(NULL);
         wifi_ui_open();
     } else if (s_err_kind != ERR_AI) {
         s_dismissed = true;
-        s_preview = UI_PREVIEW_NONE;
+        LIMPAR_PREVIA();
         refresh_ui(NULL);
     }
 }
@@ -407,7 +414,7 @@ static void on_err_btn2(lv_event_t *e)
     (void)e;
     s_err_wifi = false;
     s_dismissed = true;
-    s_preview = UI_PREVIEW_NONE;
+    LIMPAR_PREVIA();
     refresh_ui(NULL);
 }
 
@@ -415,7 +422,7 @@ static void on_task_added_view(lv_event_t *e)
 {
     (void)e;
     s_dismissed = true;
-    s_preview = UI_PREVIEW_NONE;
+    LIMPAR_PREVIA();
     refresh_ui(NULL);
     tasks_ui_open();
 }
@@ -424,7 +431,7 @@ static void on_task_added_close(lv_event_t *e)
 {
     (void)e;
     s_dismissed = true;
-    s_preview = UI_PREVIEW_NONE;
+    LIMPAR_PREVIA();
     refresh_ui(NULL);
 }
 
@@ -441,8 +448,8 @@ static void on_clock_click(lv_event_t *e)
 static void on_rem_snooze(lv_event_t *e)
 {
     (void)e;
-    if (s_preview == UI_PREVIEW_REMINDER) {
-        s_preview = UI_PREVIEW_NONE;
+    if (MODO_PREVIA(UI_PREVIEW_REMINDER)) {
+        LIMPAR_PREVIA();
     } else if (s_alert_kind == ALERT_TASK) {
         tasks_snooze(s_alert_id, 600);
     } else if (s_alert_kind == ALERT_ALARM) {
@@ -456,8 +463,8 @@ static void on_rem_snooze(lv_event_t *e)
 static void on_rem_done(lv_event_t *e)
 {
     (void)e;
-    if (s_preview == UI_PREVIEW_REMINDER) {
-        s_preview = UI_PREVIEW_NONE;
+    if (MODO_PREVIA(UI_PREVIEW_REMINDER)) {
+        LIMPAR_PREVIA();
     } else if (s_alert_kind == ALERT_TASK) {
         tasks_complete_id(s_alert_id);
     } else if (s_alert_kind == ALERT_ALARM) {
@@ -483,7 +490,7 @@ static void poll_alerts_1s(int64_t now_us)
     if (now_s == s_last_poll_s) return;
     s_last_poll_s = now_s;
 
-    if (now_s <= 1700000000 || s_preview != UI_PREVIEW_NONE ||
+    if (now_s <= 1700000000 || !MODO_PREVIA(UI_PREVIEW_NONE) ||
         audio_state() != AUDIO_IDLE || wifi_ui_is_open() ||
         hub_alert_active() || notif_ui_is_open()) {
         return;
@@ -571,7 +578,7 @@ static void rebuild_chat_bubbles(void)
     if (!s_chat_scroll) return;
     lv_obj_clean(s_chat_scroll);
 
-    if (s_preview == UI_PREVIEW_SPEAKING) {
+    if (MODO_PREVIA(UI_PREVIEW_SPEAKING)) {
         add_chat_bubble("Meu número da sorte é 13.", true);
         add_chat_bubble("Anotei o número 13.", false);
         add_chat_bubble("Me lembra amanhã às 09:00?\nE o que você guardou sobre mim?", true);
@@ -690,6 +697,7 @@ static void set_active_body(const char *txt, uint32_t color_hex, bool mode_chang
 
 static view_mode_t resolve_view_mode(audio_state_t ast, ai_state_t st)
 {
+#ifdef CONFIG_APP_DEV_TOOLS
     switch (s_preview) {
     case UI_PREVIEW_IDLE:      return VIEW_IDLE;
     case UI_PREVIEW_LISTENING: return VIEW_LISTENING;
@@ -702,6 +710,8 @@ static view_mode_t resolve_view_mode(audio_state_t ast, ai_state_t st)
     case UI_PREVIEW_REMINDER:   return VIEW_REMINDER;
     default: break;
     }
+
+#endif
 
     if (s_err_wifi) return VIEW_ERR_WIFI;
     if (ast == AUDIO_RECORDING) return VIEW_LISTENING;
@@ -750,7 +760,7 @@ static void refresh_ui(lv_timer_t *t)
         ((st == AI_TRANSCRIBING || st == AI_THINKING || st == AI_SPEAKING) && st != s_last_ai)) {
         s_dismissed = false;
         s_err_wifi = false;
-        s_preview = UI_PREVIEW_NONE;
+        LIMPAR_PREVIA();
         if (ast == AUDIO_RECORDING || st == AI_TRANSCRIBING) {
             s_chat_expanded = false;
         }
@@ -765,7 +775,7 @@ static void refresh_ui(lv_timer_t *t)
     s_last_ai = st;
     s_last_audio = ast;
 
-    if (s_preview == UI_PREVIEW_NONE) {
+    if (MODO_PREVIA(UI_PREVIEW_NONE)) {
         if (s_err_wifi && net_connected()) {
             s_err_wifi = false;
         } else if (s_err_wifi && now_us - s_done_at_us >= AUTO_ERROR_US) {
@@ -808,10 +818,10 @@ static void refresh_ui(lv_timer_t *t)
         bool holding_face = (s_face_hold_active && (now_us - s_face_hold_start_us) >= 300000LL);
         mochi_face_set_state(holding_face ? MOCHI_FACE_LISTENING : MOCHI_FACE_CALM, holding_face ? 40 : 0);
 
-        bool want_short = (s_preview == UI_PREVIEW_NONE && s_short_hold_us > 0 && (now_us - s_short_hold_us) < 3500000LL);
+        bool want_short = (MODO_PREVIA(UI_PREVIEW_NONE) && s_short_hold_us > 0 && (now_us - s_short_hold_us) < 3500000LL);
         if (mode_changed || t == NULL || want_short != s_short_hint_shown || (now_us - s_last_idle_us) >= 900000LL) {
             s_last_idle_us = now_us;
-            update_idle_widgets(s_preview == UI_PREVIEW_IDLE);
+            update_idle_widgets(MODO_PREVIA(UI_PREVIEW_IDLE));
         }
         return;
     }
@@ -838,7 +848,7 @@ static void refresh_ui(lv_timer_t *t)
             lv_obj_set_pos(s_face, 130, 392);
             set_visible(s_meter, false);
             lv_label_set_text(s_act_badge, "Mochi");
-            bool mouth_anim = (s_preview == UI_PREVIEW_SPEAKING) || (st == AI_SPEAKING);
+            bool mouth_anim = (MODO_PREVIA(UI_PREVIEW_SPEAKING)) || (st == AI_SPEAKING);
             mochi_face_set_state(mouth_anim ? MOCHI_FACE_SPEAKING : MOCHI_FACE_CALM, 0);
             if (s_chat_dirty || mode_changed) {
                 rebuild_chat_bubbles();
@@ -850,8 +860,8 @@ static void refresh_ui(lv_timer_t *t)
         lv_obj_set_pos(s_face, 0, 224);
 
         if (mode == VIEW_LISTENING) {
-            int lvl = (s_preview == UI_PREVIEW_LISTENING) ? 62 : audio_level();
-            int ms = (s_preview == UI_PREVIEW_LISTENING) ? 1400 : audio_record_ms();
+            int lvl = (MODO_PREVIA(UI_PREVIEW_LISTENING)) ? 62 : audio_level();
+            int ms = (MODO_PREVIA(UI_PREVIEW_LISTENING)) ? 1400 : audio_record_ms();
             mochi_face_set_state(MOCHI_FACE_LISTENING, lvl);
             lv_label_set_text(s_act_badge, "Ouvindo");
             set_visible(s_meter, true);
@@ -875,7 +885,7 @@ static void refresh_ui(lv_timer_t *t)
             lv_obj_set_pos(s_act_scroll, 26, 56);
             lv_obj_set_size(s_act_scroll, 428, 168);
             const char *q = NULL;
-            if (s_preview == UI_PREVIEW_THINKING) {
+            if (MODO_PREVIA(UI_PREVIEW_THINKING)) {
                 q = "Qual é a previsão do tempo hoje?";
             } else {
                 ai_texts(s_heard, sizeof(s_heard), s_answer, sizeof(s_answer));
@@ -883,7 +893,7 @@ static void refresh_ui(lv_timer_t *t)
             }
             set_active_body(q, COL_MUTED, mode_changed, false);
         } else {
-            bool mouth_anim = (s_preview == UI_PREVIEW_SPEAKING) || (st == AI_SPEAKING) ||
+            bool mouth_anim = (MODO_PREVIA(UI_PREVIEW_SPEAKING)) || (st == AI_SPEAKING) ||
                               (st == AI_DONE && (now_us - s_done_at_us) < 600000LL);
             mochi_face_set_state(mouth_anim ? MOCHI_FACE_SPEAKING : MOCHI_FACE_CALM, 0);
             lv_label_set_text(s_act_badge, "Mochi");
@@ -891,7 +901,7 @@ static void refresh_ui(lv_timer_t *t)
             lv_obj_set_pos(s_act_scroll, 26, 56);
             lv_obj_set_size(s_act_scroll, 428, 168);
             const char *ans = NULL;
-            if (s_preview == UI_PREVIEW_SPEAKING) {
+            if (MODO_PREVIA(UI_PREVIEW_SPEAKING)) {
                 ans = "Você me disse que seu número da sorte é 13. Anotei também o lembrete para amanhã às 09:00 e deixei tudo salvo na memória da placa.";
             } else {
                 ai_texts(s_heard, sizeof(s_heard), s_answer, sizeof(s_answer));
@@ -903,7 +913,7 @@ static void refresh_ui(lv_timer_t *t)
     }
 
     if (is_task) {
-        if (s_preview == UI_PREVIEW_TASK_ADDED) {
+        if (MODO_PREVIA(UI_PREVIEW_TASK_ADDED)) {
             lv_label_set_text(s_task_added_title, "Comprar leite");
             lv_label_set_text(s_task_added_sub, "Adicionada à lista de tarefas");
         } else {
@@ -917,7 +927,7 @@ static void refresh_ui(lv_timer_t *t)
     }
 
     if (is_rem) {
-        if (s_preview == UI_PREVIEW_REMINDER) {
+        if (MODO_PREVIA(UI_PREVIEW_REMINDER)) {
             lv_label_set_text(s_rem_badge, LV_SYMBOL_BELL " Lembrete");
             lv_label_set_text(s_rem_time, "15:00");
             lv_label_set_text(s_rem_title, "Tomar remédio");
@@ -945,7 +955,7 @@ static void refresh_ui(lv_timer_t *t)
         lv_label_set_text(s_err_icon, LV_SYMBOL_WARNING);
         lv_label_set_text(s_err_title, "Falha na IA");
         const char *msg = "Não consegui falar com o servidor agora.";
-        if (s_preview == UI_PREVIEW_NONE) {
+        if (MODO_PREVIA(UI_PREVIEW_NONE)) {
             ai_texts(s_heard, sizeof(s_heard), s_answer, sizeof(s_answer));
             if (s_answer[0]) msg = s_answer;
         }
@@ -958,7 +968,7 @@ static void refresh_ui(lv_timer_t *t)
         lv_label_set_text(s_err_icon, LV_SYMBOL_WARNING);
         lv_label_set_text(s_err_title, "Limite atingido");
         const char *msg = "Limite da assinatura atingido. Tente mais tarde.";
-        if (s_preview == UI_PREVIEW_NONE) {
+        if (MODO_PREVIA(UI_PREVIEW_NONE)) {
             ai_texts(s_heard, sizeof(s_heard), s_answer, sizeof(s_answer));
             if (s_answer[0]) msg = s_answer;
         }
@@ -969,11 +979,13 @@ static void refresh_ui(lv_timer_t *t)
     }
 }
 
+#ifdef CONFIG_APP_DEV_TOOLS
 void ui_set_preview(ui_preview_mode_t mode)
 {
     s_preview = mode;
     refresh_ui(NULL);
 }
+#endif
 
 bool ui_alert_active(void) { return s_alert_kind != ALERT_NONE; }
 
@@ -1470,5 +1482,7 @@ void app_main(void)
     lv_async_call(build_ui_async, NULL);
     bsp_display_unlock();
 
+#ifdef CONFIG_APP_DEV_TOOLS
     harness_start(disp);
+#endif
 }

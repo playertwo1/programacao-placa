@@ -172,6 +172,7 @@ static bool tratar_pc(const char *sub, const char *chave, const char *payload, s
     return false;
 }
 
+#ifdef CONFIG_APP_DEV_TOOLS
 static bool injetar_pc(hub_mqtt_dados_t *dados, hub_mqtt_topico_t topico, const char *json,
                        int64_t agora_us, time_t agora, unsigned alteracao)
 {
@@ -189,11 +190,14 @@ static bool injetar_pc(hub_mqtt_dados_t *dados, hub_mqtt_topico_t topico, const 
     free(env);
     return ok;
 }
+#endif
 
+#ifdef CONFIG_APP_DEV_TOOLS
 unsigned mqtt_link_testar_pc(void)
 {
     return hub_mqtt_testar(injetar_pc);
 }
+#endif
 
 static void handle_msg(const char *topic, const char *payload, size_t len)
 {
@@ -536,6 +540,7 @@ void mqtt_link_get_broker(char *uri, size_t ulen, char *user, size_t nlen)
     xSemaphoreGive(s_mtx);
 }
 
+#ifdef CONFIG_APP_DEV_TOOLS
 unsigned mqtt_link_testar_hmac_pedido(void)
 {
     const char *chave = "sala-teste-0123456789abcdef";
@@ -547,3 +552,4 @@ unsigned mqtt_link_testar_hmac_pedido(void)
     if (!strcmp(hmac, "238d10d1c0aa7760b690d1b5bb4de4fae910779f583465aaa8fa82886bbd43c6")) resultado |= 2;
     return resultado;
 }
+#endif

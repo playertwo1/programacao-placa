@@ -1,4 +1,6 @@
 #pragma once
+
+#include "sdkconfig.h"
 #include <stdbool.h>
 
 #ifdef __cplusplus
@@ -14,7 +16,9 @@ void notif_ui_tick_lvgl(void);
 
 bool notif_ui_is_open(void);
 void notif_ui_close(void);
+#ifdef CONFIG_APP_DEV_TOOLS
 void notif_ui_set_preview(void);
+#endif
 
 #ifdef __cplusplus
 }

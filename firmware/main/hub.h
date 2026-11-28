@@ -1,4 +1,6 @@
 #pragma once
+
+#include "sdkconfig.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -69,7 +71,9 @@ typedef bool (*hub_mqtt_injetar_t)(hub_mqtt_dados_t *, hub_mqtt_topico_t, const 
 bool hub_mqtt_receber(hub_mqtt_dados_t *teste, hub_mqtt_topico_t topico,
                      const char *json, int64_t agora_us, time_t agora);
 void hub_mqtt_invalidar(void);
+#ifdef CONFIG_APP_DEV_TOOLS
 unsigned hub_mqtt_testar(hub_mqtt_injetar_t injetar);
+#endif
 
 void hub_init(void);
 void hub_tick_lvgl(void);
@@ -100,28 +104,40 @@ bool hub_approval_gate_allows(bool dangerous, int held_ms);
 
 lv_obj_t *hub_faixa_agentes(lv_obj_t *pai, int x, int y, int largura);
 bool hub_atualizar_faixa(lv_obj_t *faixa);
+#ifdef CONFIG_APP_DEV_TOOLS
 void hub_preview_agentes(unsigned quantidade);
+#endif
 void hub_jobs_fechar(void);
 
 void hub_usage_ui_open(void);
+#ifdef CONFIG_APP_DEV_TOOLS
 bool hub_usage_ui_preview_ritmo(void);
+#endif
+#ifdef CONFIG_APP_DEV_TOOLS
 bool hub_history_preview(void);
+#endif
 void hub_usage_ui_close(void);
 bool hub_usage_ui_is_open(void);
 
 void hub_agent_ui_open(void);
 void hub_agent_ui_close(void);
 bool hub_agent_ui_is_open(void);
+#ifdef CONFIG_APP_DEV_TOOLS
 void hub_needs_you_preview(unsigned modo);
+#endif
 bool hub_pedido_pendente(void);
 void hub_panico(void);
+#ifdef CONFIG_APP_DEV_TOOLS
 void hub_agent_ui_preview(bool approval, bool dangerous);
+#endif
 
 void hub_pair_ui_open(void);
 void hub_pair_ui_close(void);
 bool hub_pair_ui_is_open(void);
 
+#ifdef CONFIG_APP_DEV_TOOLS
 bool hub_run_self_test(char *report, size_t len);
+#endif
 
 #ifdef __cplusplus
 }

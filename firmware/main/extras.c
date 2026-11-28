@@ -562,9 +562,11 @@ bool extras_ui_is_open(void)
     return s_panel != NULL;
 }
 
+#ifdef CONFIG_APP_DEV_TOOLS
 void extras_set_preview(int kind)
 {
     if (kind == 0) extras_music_ui_open();
     else if (kind == 1) extras_home_ui_open();
     else extras_web_ui_open();
 }
+#endif

@@ -1,3 +1,14 @@
+menu "Ferramentas de desenvolvimento"
+
+    config APP_DEV_TOOLS
+        bool "Incluir harness USB, prévias e autotestes"
+        default y
+        help
+            Inclui os comandos de diagnóstico pela USB, as prévias da interface
+            e os autotestes. Desative para gerar o firmware de uso diário.
+
+endmenu
+
 menu "Rede Wi-Fi"
 
     config WIFI_SSID

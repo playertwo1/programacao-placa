@@ -1,4 +1,6 @@
 #pragma once
+
+#include "sdkconfig.h"
 #include <stdbool.h>
 #include <stddef.h>
 
@@ -26,7 +28,9 @@ void extras_web_ui_open(void);
 void extras_ui_close_all(void);
 bool extras_ui_is_open(void);
 
+#ifdef CONFIG_APP_DEV_TOOLS
 void extras_set_preview(int kind);  // 0=music, 1=home, 2=web
+#endif
 
 #ifdef __cplusplus
 }

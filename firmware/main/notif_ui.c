@@ -107,6 +107,7 @@ void notif_ui_close(void)
 
 bool notif_ui_is_open(void) { return s_notif_panel != NULL; }
 
+#ifdef CONFIG_APP_DEV_TOOLS
 void notif_ui_set_preview(void)
 {
     lock_take();
@@ -116,6 +117,7 @@ void notif_ui_set_preview(void)
     lock_give();
     notif_ui_open();
 }
+#endif
 
 void notif_ui_post(const char *app, const char *title, const char *body, bool silent)
 {

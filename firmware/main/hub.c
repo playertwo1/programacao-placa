@@ -44,7 +44,10 @@
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
+#include "sdkconfig.h"
+#ifdef CONFIG_APP_DEV_TOOLS
 #include "esp_http_server.h"
+#endif
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "crypto_box.h"
@@ -140,8 +143,12 @@ static lv_obj_t *s_painel_historico;
 static bool s_historico_codex, s_historico_em_previa;
 
 static EXT_RAM_BSS_ATTR status_agentes_t s_status_agentes;
+#ifdef CONFIG_APP_DEV_TOOLS
 static EXT_RAM_BSS_ATTR status_agentes_t s_status_preview;
 static EXT_RAM_BSS_ATTR bool s_preview_status;
+#else
+#define s_preview_status false
+#endif
 static EXT_RAM_BSS_ATTR lv_obj_t *s_lista_jobs;
 
 typedef struct {
@@ -636,6 +643,7 @@ static pedido_t pedido_atual_locked(void)
     return (pedido_t){0};
 }
 
+#ifdef CONFIG_APP_DEV_TOOLS
 unsigned hub_mqtt_testar(hub_mqtt_injetar_t injetar)
 {
     const int64_t inicio = 1000000;
@@ -681,6 +689,7 @@ unsigned hub_mqtt_testar(hub_mqtt_injetar_t injetar)
     free(dados);
     return testes;
 }
+#endif
 
 static void publicar_historico(const historico_t *dados)
 {
@@ -1189,7 +1198,10 @@ bool hub_alert_active(void) { return s_agent_panel != NULL; }
 static unsigned jobs_ativos(status_job_t *jobs)
 {
     if (!s_lock || !xSemaphoreTake(s_lock, pdMS_TO_TICKS(5))) return 0;
-    const status_agentes_t *status = s_preview_status ? &s_status_preview : &s_status_agentes;
+    const status_agentes_t *status = &s_status_agentes;
+#ifdef CONFIG_APP_DEV_TOOLS
+    if (s_preview_status) status = &s_status_preview;
+#endif
     int64_t idade = s_preview_status || fonte_locked() == FONTE_NENHUMA ? 0 : (esp_timer_get_time() - status->recebido_us) / 1000;
     unsigned total = 0;
     for (unsigned i = 0; i < status->total; i++) {
@@ -1298,6 +1310,7 @@ bool hub_atualizar_faixa(lv_obj_t *faixa)
     return true;
 }
 
+#ifdef CONFIG_APP_DEV_TOOLS
 void hub_preview_agentes(unsigned quantidade)
 {
     static const char exemplo[] =
@@ -1310,6 +1323,7 @@ void hub_preview_agentes(unsigned quantidade)
     s_preview_status = quantidade && parse_status_agentes(exemplo, &s_status_preview);
     if (s_preview_status && quantidade == 1) s_status_preview.total = 1;
 }
+#endif
 
 static EXT_RAM_BSS_ATTR lv_obj_t *s_faixa_uso;
 static EXT_RAM_BSS_ATTR lv_obj_t *s_cartoes_uso;
@@ -1569,6 +1583,7 @@ void hub_usage_ui_open(void)
     abrir_uso(uso, false);
 }
 
+#ifdef CONFIG_APP_DEV_TOOLS
 bool hub_usage_ui_preview_ritmo(void)
 {
     static const char exemplo[] =
@@ -1585,6 +1600,7 @@ bool hub_usage_ui_preview_ritmo(void)
     abrir_uso(uso, true);
     return true;
 }
+#endif
 
 void hub_usage_ui_close(void)
 {
@@ -1719,6 +1735,7 @@ static void abrir_historico(bool codex)
     renderizar_historico();
 }
 
+#ifdef CONFIG_APP_DEV_TOOLS
 bool hub_history_preview(void)
 {
     // Fixture max-tracker-live-shape.json adaptado do VibePulse, sob MIT.
@@ -1756,6 +1773,7 @@ bool hub_history_preview(void)
     abrir_historico(false);
     return true;
 }
+#endif
 
 static void desenhar_pedido(void);
 
@@ -1898,6 +1916,7 @@ void hub_agent_ui_open(void)
     }
 }
 
+#ifdef CONFIG_APP_DEV_TOOLS
 void hub_needs_you_preview(unsigned modo)
 {
     pedido_t pedido = {
@@ -1910,11 +1929,14 @@ void hub_needs_you_preview(unsigned modo)
             sizeof(pedido.pergunta));
     abrir_pedido(pedido, true);
 }
+#endif
 
+#ifdef CONFIG_APP_DEV_TOOLS
 void hub_agent_ui_preview(bool approval, bool dangerous)
 {
     hub_needs_you_preview(dangerous ? 2 : approval ? 1 : 0);
 }
+#endif
 
 void hub_agent_ui_close(void)
 {
@@ -2121,6 +2143,7 @@ void hub_tick_lvgl(void)
     atualizar_pedido();
 }
 
+#ifdef CONFIG_APP_DEV_TOOLS
 // ---------- Auto-teste loopback em 127.0.0.1:18737 (!hub test) ----------
 
 static httpd_handle_t s_test_srv = NULL;
@@ -2267,3 +2290,4 @@ bool hub_run_self_test(char *report, size_t len)
              voice_ok ? 1 : 0, off_ok ? 1 : 0, fb_ok ? 1 : 0, vans);
     return gate_ok && ping_ok && (us.claude_5h_pct == 42) && hmac_ok && voice_ok && off_ok && fb_ok;
 }
+#endif
