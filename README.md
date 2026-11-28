@@ -48,6 +48,10 @@ Nos detalhes, arrastar para a direita volta à tela de origem. No Histórico, a 
   <img src="docs/design/referencias/v2/agenda/ag01-agenda.png" width="220" alt="Agenda em linha do tempo, com horários à esquerda e cartões dos eventos à direita">
 </p>
 
+### Histórico de agentes
+
+Em **Agentes → Histórico**, consulte os encerramentos confirmados nas últimas 24 horas, com provedor, horário e resultado. O histórico depende de um Lumen compatível. Sem a fonte, a lista Agora continua funcionando e o painel mostra o último histórico que a placa recebeu, quando disponível. [Contrato do histórico](docs/roadmap/mqtt/PROTOCOLO.md#histórico-de-turnos-v1).
+
 ### Descanso econômico
 
 Abra **Configurações → Som, brilho e tela → Descanso econômico**. Escolha **10 s**, **20 s**, **30 s** ou **1 min** de inatividade e um dos sete relógios. A primeira configuração usa **Central** e **30 s**. As duas escolhas são persistidas na NVS.

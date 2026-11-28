@@ -29,6 +29,7 @@
 // - Agenda do dia via Relay (V9.4/V9.5)
 #include "ui_common.h"
 #include "hub.h"
+#include "historico_agentes.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -1574,6 +1575,12 @@ static void cartao_pedido(lv_obj_t *lista, const agentes_vista_t *v)
     lv_obj_align(ch, LV_ALIGN_TOP_RIGHT, -14, 58);
 }
 
+static void abrir_historico_agentes(lv_event_t *e)
+{
+    (void)e;
+    if (!nav_gesture_consumed()) hist_ag_abrir();
+}
+
 static void renderizar_agentes(void)
 {
     int rolagem = s_lista_agentes ? lv_obj_get_scroll_y(s_lista_agentes) : 0;
@@ -1583,6 +1590,10 @@ static void renderizar_agentes(void)
     char resumo[96];
     resumo_agentes(v, resumo, sizeof(resumo));
     cabecalho_v2(s_painel_agentes, "Agentes", resumo, COL_MUTED);
+    lv_obj_t *historico = ui_button(s_painel_agentes, 161, 52, 14, COL_SURFACE, COL_DIVIDER, 1,
+                                    &font_inter_20, COL_IVORY, "Histórico", abrir_historico_agentes, NULL);
+    lv_obj_set_pos(historico, 295, 25);
+    lv_obj_set_ext_click_area(historico, 14);
 
     if (!v->total && !v->pedido) {
         // O rosto procedural do Bento é um singleton na raiz; aqui só texto.
@@ -1763,6 +1774,7 @@ void hub_agentes_ui_open(void)
 
 void hub_agentes_ui_close(void)
 {
+    hist_ag_fechar();
     descartar_detalhe_agente();
     if (s_painel_agentes) lv_obj_delete(s_painel_agentes);
     s_painel_agentes = NULL;
@@ -2888,6 +2900,7 @@ void hub_tick_lvgl(void)
         if (mudou) renderizar_historico();
     }
     atualizar_agentes();
+    hist_ag_tick();
     atualizar_pedido();
 }
 

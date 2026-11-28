@@ -20,6 +20,7 @@
 #include "freertos/task.h"
 #include "mqtt_client.h"
 #include "hub.h"
+#include "historico_agentes.h"
 #include "net.h"
 #include "notif_ui.h"
 #include "nvs.h"
@@ -221,11 +222,19 @@ static void handle_msg(const char *topic, const char *payload, size_t len)
         }
     } else if (strcmp(sub, "presenca/lumen") == 0) {
         // sem cifra; retida, LWT "0"; vazio ou outro valor = desconhecido
-        if (len > 0 && payload[0] == '1') hub_lumen_presenca(true);
-        else if (len > 0 && payload[0] == '0') hub_lumen_presenca(false);
+        if (len > 0 && payload[0] == '1') {
+            hub_lumen_presenca(true);
+            hist_ag_presenca(true);
+        }
+        else if (len > 0 && payload[0] == '0') {
+            hub_lumen_presenca(false);
+            hist_ag_presenca(false);
+        }
         else hub_lumen_presenca_reset();
     } else if (strcmp(sub, "notif") == 0 && len > 0) {
         on_notif_msg(key, payload, len);
+    } else if (!strcmp(sub, HIST_AG_TOPIC)) {
+        if (len && hist_ag_receber(key, payload)) s_rx++;
     } else if (tratar_pc(sub, key, payload, len, NULL, esp_timer_get_time(), time(NULL))) {
         s_rx++;
     }
@@ -276,6 +285,8 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
             snprintf(t, sizeof(t), "sm/%s/%s", room, s_topicos_pc[i]);
             esp_mqtt_client_subscribe(ev->client, t, 1);
         }
+        snprintf(t, sizeof(t), "sm/%s/%s", room, HIST_AG_TOPIC);
+        esp_mqtt_client_subscribe(ev->client, t, 1);
         tasks_clear_seen();
         s_suback_ok = false;
         s_pruned = false;
@@ -291,6 +302,7 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         break;
     case MQTT_EVENT_DISCONNECTED:
         s_connected = false;
+        hist_ag_presenca(false);
         hub_mqtt_invalidar();
         hub_lumen_presenca_reset();
         s_disc_us = esp_timer_get_time();
@@ -457,6 +469,7 @@ void mqtt_link_start(void)
     s_mtx = xSemaphoreCreateMutex();
     s_publicacao = xSemaphoreCreateMutex();
     load_config();
+    hist_ag_init(s_key);
     s_started = true;
     if (xTaskCreateWithCaps(link_task, "mqtt_link", 6144, NULL, 3, NULL,
                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
@@ -543,6 +556,7 @@ void mqtt_link_revoke(void)
     xSemaphoreTake(s_mtx, portMAX_DELAY);
     gen_key_locked();
     nvs_put("key", s_key);
+    hist_ag_trocar_chave(s_key);
     xSemaphoreGive(s_mtx);
     hub_mqtt_invalidar();
     tasks_unsynced_count(true);  // o laco de envio republica tudo com a chave nova

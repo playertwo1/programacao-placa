@@ -3,6 +3,10 @@
 **Estado:** proposta de implementação. Não altera firmware nem muda o aceite de P1, P4 ou P6.  
 **Pedido:** na tela **Agentes** da Waveshare ESP32-S3 AMOLED 2,16", consultar o que os agentes fizeram depois que deixam de aparecer como ativos.
 
+## Recorte implementado na PR
+
+A placa recebe um snapshot separado, cifrado e limitado a 64 turnos. Valida o envelope e o esquema, grava o cache quando o conjunto muda e expira a apresentação pela hora original de fim. A lista mostra provedor, horário e resultado, com cobertura parcial e última atualização. O produtor do Lumen reconstrói eventos explícitos dos logs locais persistentes, com até 32 arquivos recentes por provedor e 256 KiB por arquivo. Assim, sessões com mais dados podem gerar histórico parcial. LAN, detalhamento por categoria/duração e cobertura de Antigravity ficam para uma extensão após validar as fontes. O aceite em tráfego real é separado dos testes sintéticos.
+
 ## O que acontece hoje
 
 O [snapshot v2](../mqtt/PROTOCOLO.md#agentes-e-cotas-etapa-p-ideias-do-vibepulse) descreve atividade atual, não um diário. Em [hub.c](../../../firmware/main/hub.c), `parse_status_agentes` aceita só estados vivos `working`, `waiting` e `error`, descarta itens com mais de 120 s, e `jobs_ativos` soma o tempo desde a recepção. A placa pode receber `done` no formato, mas não o usa para renderizar a lista de ativos. Um item que some também pode ter perdido sinal, expirado ou saído do conjunto limitado da lista. O [P4](P4-HISTORICO.md) já tem mapa de calor de cota, que não lista atividades por turno.
