@@ -1,6 +1,6 @@
 # Q0 — Broker
 
-**Estado:** Em andamento (Q0.1, Q0.2, Q0.5 concluídas; Q0.3 alterada; teste entre Lumen e celular pendente). Atualizado em 28/11/2026. **Checkpoint:** CPQ0. **Índice:** [MQTT](../MQTT.md).
+**Estado:** Concluída 28/11 (Q0.3 alterada para uma credencial). Atualizado em 28/11/2026. **Checkpoint:** CPQ0. **Índice:** [MQTT](../MQTT.md).
 
 **Resultado:** existe um broker MQTT com TLS na nuvem, com credenciais para placa, Lumen e celular, e o PC consegue publicar e assinar num tópico de teste.
 
@@ -20,7 +20,7 @@
   - **Alterada:** uma credencial só, `mochi`. O QR de pareamento (`{"t":"sm-mqtt",...,"u","p",...}`) leva a credencial da própria placa, então o Lumen e o celular usam a mesma.
   - **Isolamento:** vem da sala e da chave AES-GCM de cada sala, não do usuário.
   - **Pendente (opcional):** ACL limitando `mochi` a `sm/#` em Access Control → Authorization.
-- [ ] **Q0.4** Testar no PC com MQTTX ou `mosquitto_sub`/`mosquitto_pub` sobre TLS: assinar `sm/teste/#`, publicar `sm/teste/oi` e receber.
+- [x] **Q0.4** Testar no PC com MQTTX ou `mosquitto_sub`/`mosquitto_pub` sobre TLS: assinar `sm/teste/#`, publicar `sm/teste/oi` e receber.
   - **28/11, conexão pela placa** (COM7, gravada com `!h mqtt set` sem a senha aparecer):
     - `!h mqtt` → `connected=1`, `err=none`, `tx=14`;
     - `mqtt selftest` → `OK`;
@@ -28,10 +28,17 @@
   - **28/11, Lumen → placa pelo broker:** com o Lumen 0.7.33 pareado pelo código da placa, o contador `rx` da placa foi de 0 para 30.
     - O código foi entregue pela USB com `!h mqtt pair` direto na área de transferência, sem aparecer na tela; o comando existe só no perfil de teste.
     - O Lumen 0.7.32 fechava ao parear; o problema foi corrigido no Lumen 0.7.33.
-  - **Falta:** a mensagem do Lumen chegar ao celular em menos de 2 s, que depende do pareamento do celular (Q3).
+  - **28/11, celular:** o Segunda Mente 1.0.21 leu o QR da placa. O console do EMQX (Monitor → Clients) mostrou `lumen-`, `placa-` e `celular-<sala>` conectados com o usuário `mochi`.
+  - **Teste de tarefa:** o dono criou uma tarefa no celular e ela apareceu na placa e no Lumen. O tempo foi observado pelo dono, não cronometrado.
+- **Tráfego medido em 28/11 (risco da cota de 1 GB por mês):**
+  - o snapshot de agentes tem 934 B em claro, cerca de 1,4 KB cifrado;
+  - enquanto há agentes trabalhando, o `seq` sobe cerca de 1,5 vez por segundo, e a placa recebeu 44 mensagens por minuto;
+  - estimativa: cerca de 11 MB por hora no broker (entrada do Lumen mais entrega à placa e ao celular), ou seja, cerca de 3 GB por mês com o Lumen aberto 10 h por dia;
+  - se a cota acabar, o broker é suspenso, sem cobrança (teto US$ 0);
+  - ajuste pendente no Lumen: publicar só quando o conteúdo mudar, sem contar a idade, e com um intervalo mínimo maior.
 - [x] **Q0.5** Guardar host, porta e credenciais só no gerenciador de senhas e no `sdkconfig` local (fora do git). *(28/11: gerenciador de senhas do dono + NVS da placa; nada no git, no log nem no chat)*
 
 ## Aceite (CPQ0)
-- Uma mensagem publicada com a credencial `lumen` chega a um assinante com a credencial `celular` em menos de 2 s.
-- Conexão sem TLS (porta 1883) recusada ou desativada.
-- Nenhuma credencial em arquivo versionado.
+- Uma mensagem publicada com a credencial `lumen` chega a um assinante com a credencial `celular` em menos de 2 s. *(28/11: credencial única `mochi`; tarefa criada no celular apareceu na placa e no Lumen, tempo observado pelo dono)*
+- Conexão sem TLS (porta 1883) recusada ou desativada. *(28/11: 1883 sem resposta)*
+- Nenhuma credencial em arquivo versionado. *(28/11: senha só no gerenciador do dono, na NVS da placa e nos cofres do Lumen e do celular)*
