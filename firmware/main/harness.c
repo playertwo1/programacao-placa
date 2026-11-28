@@ -519,6 +519,19 @@ static void handle_line(const char *line)
             mqtt_link_set_broker(uri, user, pass);
             usj_printf("OK mqtt set uri=%s user=%s\n", uri, user);
         }
+    } else if (strcmp(line, "mqtt pair") == 0) {
+        // Só no perfil de teste: entrega pela USB o mesmo código do QR, para o PC sem câmera.
+        char *pj = heap_caps_malloc(512, MALLOC_CAP_SPIRAM);
+        if (pj && mqtt_link_get_pair_json(pj, 512)) {
+            usj_write_all("OK mqtt pair ", 13);
+            usj_write_all(pj, strlen(pj));
+            usj_write_all("\n", 1);
+            usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(200));
+            memset(pj, 0, 512);
+        } else {
+            usj_printf("ERR mqtt pair\n");
+        }
+        free(pj);
     } else if (strcmp(line, "mqtt selftest") == 0) {
         char key[72];
         mqtt_link_key(key, sizeof(key));
