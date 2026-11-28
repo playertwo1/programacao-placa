@@ -342,17 +342,18 @@ static void weather_task(void *arg)
         }
         xSemaphoreGive(s_lock);
 
-        xSemaphoreTake(s_fetch_lock, portMAX_DELAY);
-        if (do_pending) {
-            wait_net_and_ai_idle();
-            (void)geocode_city(pending);
-        } else if (do_geoip) {
-            wait_net_and_ai_idle();
-            try_geoip();
-        }
+        /* nunca espera rede/IA com o fetch_lock: weather_set_city_sync roda na IA */
         wait_net_and_ai_idle();
-        bool ok = fetch_forecast();
-        xSemaphoreGive(s_fetch_lock);
+        bool ok = false;
+        if (xSemaphoreTake(s_fetch_lock, pdMS_TO_TICKS(30000)) == pdTRUE) {
+            if (do_pending) {
+                (void)geocode_city(pending);
+            } else if (do_geoip) {
+                try_geoip();
+            }
+            ok = fetch_forecast();
+            xSemaphoreGive(s_fetch_lock);
+        }
 
         bool more_pending = false;
         xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -389,7 +390,7 @@ bool weather_set_city_sync(const char *city_name, char *out_summary, size_t len)
     if (!s_lock || !s_fetch_lock || !city_name || !city_name[0]) return false;
     if (!net_connected()) return false;
 
-    xSemaphoreTake(s_fetch_lock, portMAX_DELAY);
+    if (xSemaphoreTake(s_fetch_lock, pdMS_TO_TICKS(30000)) != pdTRUE) return false;
     bool ok = geocode_city(city_name);
     if (ok && net_connected()) {
         ok = fetch_forecast();

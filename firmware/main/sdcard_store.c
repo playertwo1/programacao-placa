@@ -419,6 +419,12 @@ bool sdcard_store_append_turn(const char *persona, const char *heard, const char
     xSemaphoreTake(s_lock, portMAX_DELAY);
     ensure_dir();
     bool ok = false;
+    struct stat st;
+    if (stat(SD_DIR "/conversas.jsonl", &st) == 0 && st.st_size > 1024 * 1024) {
+        // rotaciona: guarda so um arquivo antigo
+        remove(SD_DIR "/conversas.jsonl.1");
+        rename(SD_DIR "/conversas.jsonl", SD_DIR "/conversas.jsonl.1");
+    }
     FILE *f = fopen(SD_DIR "/conversas.jsonl", "ab");
     if (f) {
         size_t len = strlen(line);

@@ -198,6 +198,7 @@ static esp_http_client_handle_t client_for(const char *url, int timeout_ms)
 static void add_chatgpt_headers(esp_http_client_handle_t c)
 {
     char *auth = heap_caps_malloc(TOKEN_MAX + 16, MALLOC_CAP_SPIRAM);
+    if (!auth) return;
     snprintf(auth, TOKEN_MAX + 16, "Bearer %s", s_access);
     esp_http_client_set_header(c, "Authorization", auth);
     free(auth);  // set_header copia
@@ -233,8 +234,13 @@ static bool token_refresh(void)
     cJSON_AddStringToObject(req, "scope", "openid profile email");
     char *body = cJSON_PrintUnformatted(req);
     cJSON_Delete(req);
+    if (!body) return false;
 
     esp_http_client_handle_t c = client_for(TOKEN_URL, 15000);
+    if (!c) {
+        free(body);
+        return false;
+    }
     esp_http_client_set_header(c, "Content-Type", "application/json");
     int status = -1;
     char *resp = NULL;
@@ -307,6 +313,7 @@ static int transcribe(void)
     int total = (sizeof(pre) - 1) + s_wav_len + (sizeof(post) - 1);
 
     esp_http_client_handle_t c = client_for(TRANSCRIBE_URL, 30000);
+    if (!c) return -1;
     add_chatgpt_headers(c);
     esp_http_client_set_header(c, "Content-Type", "multipart/form-data; boundary=" BOUNDARY);
     int status = -1;
@@ -764,6 +771,7 @@ static bool handle_event(const char *json, sse_ctx_t *ctx)
 static int stream_request(const char *body, int timeout_ms, sse_ctx_t *ctx, char *collect_buf, size_t collect_cap)
 {
     esp_http_client_handle_t c = client_for(RESPONSES_URL, timeout_ms);
+    if (!c) return -1;
     add_chatgpt_headers(c);
     esp_http_client_set_header(c, "Content-Type", "application/json");
     esp_http_client_set_header(c, "Accept", "text/event-stream");
@@ -821,9 +829,14 @@ static int stream_request(const char *body, int timeout_ms, sse_ctx_t *ctx, char
 static void add_chat_msg(cJSON *input, const char *role, const char *part_type, const char *text)
 {
     cJSON *msg = cJSON_CreateObject();
+    cJSON *part = cJSON_CreateObject();
+    if (!msg || !part) {
+        cJSON_Delete(msg);
+        cJSON_Delete(part);
+        return;
+    }
     cJSON_AddStringToObject(msg, "role", role);
     cJSON *content = cJSON_AddArrayToObject(msg, "content");
-    cJSON *part = cJSON_CreateObject();
     cJSON_AddStringToObject(part, "type", part_type);
     cJSON_AddStringToObject(part, "text", text);
     cJSON_AddItemToArray(content, part);
@@ -833,6 +846,7 @@ static void add_chat_msg(cJSON *input, const char *role, const char *part_type, 
 static int respond(const char *heard, int64_t *t_first)
 {
     cJSON *input = cJSON_CreateArray();
+    if (!input) return -1;
     memory_turn_t *recent = heap_caps_malloc(sizeof(memory_turn_t) * MEMORY_RECENT_TURNS, MALLOC_CAP_SPIRAM);
     if (recent) {
         int nturns = memory_get_recent_turns(recent, MEMORY_RECENT_TURNS);
@@ -911,6 +925,13 @@ static void summarize_conversation(const char *heard, const char *answer)
 
     cJSON *input = cJSON_CreateArray();
     cJSON *msg = cJSON_CreateObject();
+    if (!input || !msg) {
+        cJSON_Delete(input);
+        cJSON_Delete(msg);
+        free(prompt);
+        free(sum_buf);
+        return;
+    }
     cJSON_AddStringToObject(msg, "role", "user");
     cJSON *content = cJSON_AddArrayToObject(msg, "content");
     cJSON *part = cJSON_CreateObject();
