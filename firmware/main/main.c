@@ -101,7 +101,7 @@ static int64_t s_short_hold_us = 0;
 static bool s_short_hint_shown = false;
 
 static lv_obj_t *s_face;
-static EXT_RAM_BSS_ATTR lv_obj_t *s_faixa_descanso, *s_faixa_conversa, *s_wifi_btn;
+static EXT_RAM_BSS_ATTR lv_obj_t *s_faixa_conversa, *s_wifi_btn;
 static lv_obj_t *s_agentes_contagem_faixa = NULL;
 static lv_obj_t *s_agentes_cnt_lbl[3] = {0};
 static lv_obj_t *s_idle_view, *s_active_view, *s_task_view, *s_rem_view, *s_err_view;
@@ -642,7 +642,7 @@ static void update_idle_widgets(bool preview_idle)
     battery_status_t b;
     if (s_has_pmu && battery_read(&b) == ESP_OK) {
         if (b.battery_present) {
-            lv_label_set_text_fmt(s_batt, "%s%d%%", b.charging ? LV_SYMBOL_CHARGE " " : "", b.percent);
+            lv_label_set_text_fmt(s_batt, "%d%%", b.percent);
         } else if (preview_idle) {
             lv_label_set_text(s_batt, "85%");
         } else {
@@ -747,7 +747,6 @@ static void refresh_ui(lv_timer_t *t)
         hub_tick_lvgl();
         notif_ui_tick_lvgl();
     }
-    hub_atualizar_faixa(s_faixa_descanso);
     tasks_ui_refresh_if_dirty();
 
     audio_state_t ast = audio_state();
@@ -1009,7 +1008,7 @@ static void build_idle_view(lv_obj_t *scr)
 {
     s_idle_view = make_view(scr);
 
-    // Esquerda: "Wi-Fi · SD" (toque abre as redes).
+    // Esquerda: ícone de Wi-Fi (toque abre as redes).
     s_wifi_btn = lv_button_create(s_idle_view);
     lv_obj_remove_style_all(s_wifi_btn);
     lv_obj_set_size(s_wifi_btn, 128, 80);
@@ -1018,20 +1017,7 @@ static void build_idle_view(lv_obj_t *scr)
     s_wifi = ui_label(s_wifi_btn, &font_inter_20, COL_MUTED, NULL);
     lv_obj_set_pos(s_wifi, 24, 24);
 
-    // Centro: faixa de agentes na caixa (128,0,224,80); toque abre Agentes.
-    // A faixa do hub fica sem clique proprio para nao abrir duas coisas.
-    lv_obj_t *caixa = lv_obj_create(s_idle_view);
-    lv_obj_remove_style_all(caixa);
-    lv_obj_set_size(caixa, 224, 80);
-    lv_obj_set_pos(caixa, 128, 0);
-    lv_obj_add_flag(caixa, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_remove_flag(caixa, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_event_cb(caixa, on_agentes_tap, LV_EVENT_CLICKED, NULL);
-    s_faixa_descanso = hub_faixa_agentes(caixa, 0, 0, 224);
-    lv_obj_remove_flag(s_faixa_descanso, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_align(s_faixa_descanso, LV_ALIGN_TOP_MID, 0, 21);
-
-    // Direita: bateria alinhada a x=456 e números de agentes em atividade nas cores da marca:
+    // Direita: números de agentes em atividade nas cores da marca + porcentagem da bateria.
     // Claude em âmbar (0xD97757), Codex em violeta (0xA855F7) e Antigravity em verde (0x3FB950)
     s_batt = ui_label(s_idle_view, &font_inter_20, COL_MUTED, NULL);
     lv_obj_align(s_batt, LV_ALIGN_TOP_RIGHT, -24, 24);
