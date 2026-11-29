@@ -1209,7 +1209,7 @@ static void render_list(void)
             lv_obj_t *hdr = lv_obj_create(list);
             lv_obj_remove_style_all(hdr);
             lv_obj_set_size(hdr, 432, 48);
-            lv_obj_set_clickable(true);
+            lv_obj_set_clickable(hdr, true);
             lv_obj_add_event_cb(hdr, on_toggle_completed_section, LV_EVENT_CLICKED, NULL);
 
             char htitle[48];

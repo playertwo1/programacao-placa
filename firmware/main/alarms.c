@@ -1023,7 +1023,7 @@ static void build_row(lv_obj_t *list, const alarm_item_t *a)
     lv_obj_set_style_radius(sw, 13, 0);
     lv_obj_set_style_bg_color(sw, lv_color_hex(a->enabled ? COL_AMBER : COL_DIVIDER), 0);
     lv_obj_set_style_bg_opa(sw, LV_OPA_COVER, 0);
-    lv_obj_set_clickable(false);
+    lv_obj_set_clickable(sw, false);
     lv_obj_set_scrollable(sw, false);
 
     lv_obj_t *knob = lv_obj_create(sw);
@@ -1033,7 +1033,7 @@ static void build_row(lv_obj_t *list, const alarm_item_t *a)
     lv_obj_set_style_radius(knob, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_color(knob, lv_color_hex(COL_IVORY), 0);
     lv_obj_set_style_bg_opa(knob, LV_OPA_COVER, 0);
-    lv_obj_set_clickable(false);
+    lv_obj_set_clickable(knob, false);
     lv_obj_set_scrollable(knob, false);
 
     ui_divider(row, 80, 20, 1);
