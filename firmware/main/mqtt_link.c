@@ -1,11 +1,12 @@
 // Ponte MQTT da placa (protocolo em docs/roadmap/mqtt/PROTOCOLO.md):
-// presenca com LWT, tarefas (um topico retido por tarefa, LWW por updated_at) e notificacoes.
+// presenca com LWT, tarefas, agenda (um topico retido por item, LWW por updated_at) e notificacoes.
 #include "mqtt_link.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "agenda_ui.h"
 #include "cJSON.h"
 #include "crypto_box.h"
 #include "esp_attr.h"
@@ -53,7 +54,7 @@ static const char *const s_topicos_pc[HUB_MQTT_TOTAL] = {
 static esp_mqtt_client_handle_t s_client;
 static volatile bool s_connected;
 static volatile bool s_restart;
-static volatile bool s_suback_ok;  // SUBACK de tarefas/+ aceito nesta conexao
+static volatile bool s_suback_ok;  // SUBACK aceito nesta conexao
 static volatile bool s_pruned;
 static int s_sub_id;
 static volatile int64_t s_conn_us;
@@ -139,6 +140,68 @@ static void on_task_msg(const char *topic_id, const char *key, const char *paylo
     free(plain);
 }
 
+static void on_agenda_msg(const char *topic_id, const char *key, const char *payload, size_t len)
+{
+    char *plain = heap_caps_malloc(len + 1, MALLOC_CAP_SPIRAM);
+    if (!plain) return;
+    char from[16] = "";
+    if (!sm_open(key, payload, plain, len + 1, from, sizeof(from))) {
+        snprintf(s_err, sizeof(s_err), "decifra falhou (agenda)");
+    } else if (strcmp(from, "placa") != 0) {
+        cJSON *j = cJSON_Parse(plain);
+        cJSON *pl = j ? cJSON_GetObjectItem(j, "payload") : NULL;
+        const char *eid = j ? cJSON_GetStringValue(cJSON_GetObjectItem(j, "entity_id")) : NULL;
+        const char *uid = (eid && eid[0]) ? eid : topic_id;
+
+        if (pl && uid && strlen(uid) < 40) {
+            const char *title = cJSON_GetStringValue(cJSON_GetObjectItem(pl, "title"));
+            const char *desc = cJSON_GetStringValue(cJSON_GetObjectItem(pl, "description"));
+            const char *cal = cJSON_GetStringValue(cJSON_GetObjectItem(pl, "calendar_id"));
+            const char *rec = cJSON_GetStringValue(cJSON_GetObjectItem(pl, "recurrence"));
+            cJSON *st = cJSON_GetObjectItem(pl, "start_ts");
+            cJSON *et = cJSON_GetObjectItem(pl, "end_ts");
+            cJSON *lm = cJSON_GetObjectItem(pl, "lead_time_min");
+            cJSON *ua = j ? cJSON_GetObjectItem(j, "updated_at") : NULL;
+
+            if (title && title[0]) {
+                agenda_upsert_remote(uid, title, desc ? desc : "",
+                                     cJSON_IsNumber(st) ? (int64_t)st->valuedouble : 0,
+                                     cJSON_IsNumber(et) ? (int64_t)et->valuedouble : 0,
+                                     cJSON_IsNumber(lm) ? lm->valueint : 0,
+                                     cal ? cal : "principal",
+                                     rec ? rec : "",
+                                     cJSON_IsNumber(ua) ? (int64_t)ua->valuedouble : 0);
+                s_rx++;
+            }
+        }
+        cJSON_Delete(j);
+    }
+    free(plain);
+}
+
+static void on_conflict_msg(const char *key, const char *payload, size_t len)
+{
+    char *plain = heap_caps_malloc(len + 1, MALLOC_CAP_SPIRAM);
+    if (!plain) return;
+    char from[16] = "";
+    if (sm_open(key, payload, plain, len + 1, from, sizeof(from))) {
+        cJSON *j = cJSON_Parse(plain);
+        if (j) {
+            const char *etype = cJSON_GetStringValue(cJSON_GetObjectItem(j, "entity_type"));
+            const char *eid = cJSON_GetStringValue(cJSON_GetObjectItem(j, "entity_id"));
+            cJSON *ua = cJSON_GetObjectItem(j, "updated_at");
+            int64_t updated_at = cJSON_IsNumber(ua) ? (int64_t)ua->valuedouble : 0;
+
+            if (etype && eid && !strcmp(etype, "calendar_event")) {
+                agenda_record_conflict(eid, plain, updated_at);
+                s_rx++;
+            }
+            cJSON_Delete(j);
+        }
+    }
+    free(plain);
+}
+
 static void on_notif_msg(const char *key, const char *payload, size_t len)
 {
     char *plain = heap_caps_malloc(len + 1, MALLOC_CAP_SPIRAM);
@@ -220,6 +283,14 @@ static void handle_msg(const char *topic, const char *payload, size_t len)
         } else {
             on_task_msg(sub + 8, key, payload, len);
         }
+    } else if (strncmp(sub, "agenda/", 7) == 0) {
+        if (len == 0) {
+            if (agenda_delete_remote(sub + 7)) s_rx++;
+        } else {
+            on_agenda_msg(sub + 7, key, payload, len);
+        }
+    } else if (strcmp(sub, "revisao/conflito") == 0 && len > 0) {
+        on_conflict_msg(key, payload, len);
     } else if (strcmp(sub, "presenca/lumen") == 0) {
         // sem cifra; retida, LWT "0"; vazio ou outro valor = desconhecido
         if (len > 0 && payload[0] == '1') {
@@ -269,7 +340,7 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg; (void)base;
     esp_mqtt_event_handle_t ev = data;
-    char t[48], room[16];
+    char t[64], room[16];
     switch ((esp_mqtt_event_id_t)id) {
     case MQTT_EVENT_CONNECTED:
         xSemaphoreTake(s_mtx, portMAX_DELAY);
@@ -279,6 +350,10 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         esp_mqtt_client_publish(ev->client, t, "1", 1, 1, 1);
         snprintf(t, sizeof(t), "sm/%s/tarefas/+", room);
         s_sub_id = esp_mqtt_client_subscribe(ev->client, t, 1);
+        snprintf(t, sizeof(t), "sm/%s/agenda/+", room);
+        esp_mqtt_client_subscribe(ev->client, t, 1);
+        snprintf(t, sizeof(t), "sm/%s/revisao/conflito", room);
+        esp_mqtt_client_subscribe(ev->client, t, 1);
         snprintf(t, sizeof(t), "sm/%s/notif", room);
         esp_mqtt_client_subscribe(ev->client, t, 1);
         snprintf(t, sizeof(t), "sm/%s/presenca/lumen", room);
@@ -292,7 +367,6 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         tasks_clear_seen();
         s_suback_ok = false;
         s_pruned = false;
-        // so as pendentes sao enviadas; o reenvio completo fica com tasks_prune_unseen (sem retidas)
         s_fails = 0;
         s_conn_us = esp_timer_get_time();
         s_connected = true;
@@ -409,9 +483,33 @@ bool mqtt_link_publish_sealed(const char *subtopic, const char *plain_json, bool
     return ok;
 }
 
+bool mqtt_link_publish_conflict(const char *entity_type, const char *entity_id, const char *conflict_json)
+{
+    if (!entity_type || !entity_id) return false;
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddNumberToObject(root, "contract_version", 1);
+    cJSON_AddStringToObject(root, "entity_type", entity_type);
+    cJSON_AddStringToObject(root, "entity_id", entity_id);
+    cJSON_AddStringToObject(root, "origin_role", "esp32");
+    cJSON_AddNumberToObject(root, "updated_at", (double)time(NULL));
+    cJSON_AddStringToObject(root, "notice", "Revisar no Segunda Mente ou Lumen");
+    if (conflict_json && conflict_json[0]) {
+        cJSON *cj = cJSON_Parse(conflict_json);
+        if (cj) cJSON_AddItemToObject(root, "conflict_data", cj);
+    }
+    char *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!out) return false;
+    bool ok = mqtt_link_publish_sealed("revisao/conflito", out, false);
+    free(out);
+    return ok;
+}
+
 static void pump_tx(void)
 {
     char uid[40], sub[64], json[1024];
+
+    // 1. Manutencao de Tarefas
     if (!s_pruned && s_suback_ok) {  // janela das retidas fechou com a conexao de pe
         s_pruned = true;
         int p = tasks_prune_unseen();
@@ -434,6 +532,26 @@ static void pump_tx(void)
             break;
         }
         tasks_mark_published(uid);
+    }
+
+    // 2. Manutencao de Agenda (Fila Offline Idempotente)
+    for (int n = 0; n < 4 && agenda_peek_tombstone(uid, sizeof(uid)); n++) {
+        char room[16], topic[96];
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        strlcpy(room, s_room, sizeof(room));
+        xSemaphoreGive(s_mtx);
+        snprintf(topic, sizeof(topic), "sm/%s/agenda/%s", room, uid);
+        if (esp_mqtt_client_publish(s_client, topic, "", 0, 1, 1) < 0) break;
+        s_tx++;
+        agenda_tombstone_done(uid);
+    }
+    for (int n = 0; n < 4 && agenda_pop_unsynced_json(uid, sizeof(uid), json, sizeof(json)); n++) {
+        snprintf(sub, sizeof(sub), "agenda/%s", uid);
+        if (!mqtt_link_publish_sealed(sub, json, true)) {
+            agenda_mark_unsynced(uid);
+            break;
+        }
+        agenda_mark_published(uid);
     }
 }
 
@@ -562,6 +680,7 @@ void mqtt_link_revoke(void)
     xSemaphoreGive(s_mtx);
     hub_mqtt_invalidar();
     tasks_unsynced_count(true);  // o laco de envio republica tudo com a chave nova
+    agenda_unsynced_count(true);
     ESP_LOGI(TAG, "chave da sala renovada");
 }
 
