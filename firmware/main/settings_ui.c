@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "esp_heap_caps.h"
+#include "esp_log.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "sdkconfig.h"
@@ -25,6 +26,10 @@
 #include "wifi_ui.h"
 
 #include "esp_app_desc.h"
+#include "esp_lcd_touch.h"
+#include "esp_lv_adapter_input.h"
+
+static const char *TAG = "settings";
 
 static const char *versao_firmware(void)
 {
@@ -45,10 +50,66 @@ static lv_timer_t *s_sobre_timer = NULL;
 static lv_obj_t *s_con_lbl[7] = {0};   // [0] resumo; [1..3] títulos; [4..6] detalhes
 static lv_obj_t *s_sobre_lbl[2] = {0}; // memória, tempo ligado
 static int s_brightness = 80;
-static settings_charger_pos_t s_charger_pos = SETTINGS_CHARGER_RIGHT;
 
 static void on_eco(lv_event_t *e);
 static lv_obj_t *av_bloco(lv_obj_t *p, int y_titulo, const char *titulo, lv_event_cb_t cb);
+
+static settings_charger_pos_t s_charger_pos = SETTINGS_CHARGER_RIGHT;
+
+// Toque. A calibração de base do BSP (swap_xy=1, mirror_x=0, mirror_y=1) casa
+// com o MADCTL 0xA0 da init, não com o 0x00 do padrão. Em duas etapas:
+//  1) ponto calibrado -> espaço da imagem em 0x00: x' = y, y' = N - x
+//     (o espelho do driver usa x_max = 480, então x vem em 1..480);
+//  2) o inverso do giro que o MADCTL aplica à imagem em relação a 0x00.
+// Corre dentro de lvgl_touch_read (esp_lvgl_adapter), antes de gravar last_point.
+// Escrito no task do LVGL (ou no boot, antes do primeiro toque).
+static volatile int s_touch_deg;
+static bool s_touch_hooked;
+
+static int32_t touch_clamp(int32_t v)
+{
+    const int32_t n = BSP_LCD_H_RES;
+    return v < 0 ? 0 : (v > n - 1 ? n - 1 : v);
+}
+
+static esp_err_t touch_read_rotated(esp_lcd_touch_handle_t tp, esp_lcd_touch_point_data_t *pts,
+                                    uint8_t *count, uint8_t max_count, void *user_ctx)
+{
+    (void)user_ctx;
+    esp_lcd_touch_read_data(tp);
+    esp_err_t ret = esp_lcd_touch_get_data(tp, pts, count, max_count);
+    if (ret != ESP_OK) return ret;
+
+    const int32_t n = BSP_LCD_H_RES;
+    const int deg = s_touch_deg;
+    for (uint8_t i = 0; i < *count; i++) {
+        const int32_t x = touch_clamp(pts[i].y);
+        const int32_t y = touch_clamp(n - pts[i].x);
+        int32_t nx = x, ny = y;
+        switch (deg) {
+        case 90:  nx = y;         ny = n - 1 - x; break;  // MADCTL 0x60
+        case 180: nx = n - 1 - x; ny = n - 1 - y; break;  // MADCTL 0xC0
+        case 270: nx = n - 1 - y; ny = x;         break;  // MADCTL 0xA0
+        default: break;                                    // MADCTL 0x00
+        }
+        pts[i].x = (uint16_t)nx;
+        pts[i].y = (uint16_t)ny;
+    }
+    return ESP_OK;
+}
+
+static void touch_hook(void)
+{
+    if (s_touch_hooked) return;
+    lv_indev_t *indev = bsp_display_get_input_dev();
+    esp_err_t err = ESP_ERR_INVALID_STATE;
+    if (indev) {
+        const esp_lv_adapter_touch_callbacks_t cbs = {.custom_touch_read = touch_read_rotated};
+        err = esp_lv_adapter_set_touch_callbacks(indev, &cbs);
+    }
+    s_touch_hooked = err == ESP_OK;
+    ESP_LOGI(TAG, "toque: custom_touch_read %s", esp_err_to_name(err));
+}
 
 settings_charger_pos_t settings_get_charger_pos(void)
 {
@@ -58,34 +119,27 @@ settings_charger_pos_t settings_get_charger_pos(void)
 void settings_apply_rotation(void)
 {
     bsp_display_rotation_t bsp_rot = BSP_DISPLAY_ROTATE_0;
-    lv_display_rotation_t lv_rot = LV_DISPLAY_ROTATION_0;
-
+    int deg = 0;
     switch (s_charger_pos) {
-    case SETTINGS_CHARGER_RIGHT:
-        bsp_rot = BSP_DISPLAY_ROTATE_0;
-        lv_rot = LV_DISPLAY_ROTATION_0;
-        break;
-    case SETTINGS_CHARGER_BOTTOM:
-        bsp_rot = BSP_DISPLAY_ROTATE_90;
-        lv_rot = LV_DISPLAY_ROTATION_90;
-        break;
-    case SETTINGS_CHARGER_LEFT:
-        bsp_rot = BSP_DISPLAY_ROTATE_180;
-        lv_rot = LV_DISPLAY_ROTATION_180;
-        break;
-    case SETTINGS_CHARGER_TOP:
-        bsp_rot = BSP_DISPLAY_ROTATE_270;
-        lv_rot = LV_DISPLAY_ROTATION_270;
-        break;
-    default:
-        break;
+    case SETTINGS_CHARGER_BOTTOM: bsp_rot = BSP_DISPLAY_ROTATE_90;  deg = 90;  break;
+    case SETTINGS_CHARGER_LEFT:   bsp_rot = BSP_DISPLAY_ROTATE_180; deg = 180; break;
+    case SETTINGS_CHARGER_TOP:    bsp_rot = BSP_DISPLAY_ROTATE_270; deg = 270; break;
+    default: break;
     }
 
+    // O painel gira no MADCTL. O LVGL fica em 0; o adapter SPI não gira o flush.
     bsp_display_rotation_set(bsp_rot);
     lv_display_t *disp = lv_display_get_default();
     if (disp) {
-        lv_display_set_rotation(disp, lv_rot);
+        lv_display_set_rotation(disp, LV_DISPLAY_ROTATION_0);
+        lv_obj_t *scr = lv_display_get_screen_active(disp);
+        if (scr) lv_obj_invalidate(scr);
+        lv_obj_invalidate(lv_layer_top());
     }
+
+    s_touch_deg = deg;
+    touch_hook();
+    ESP_LOGI(TAG, "orientação: charger_pos=%d rot=%d", (int)s_charger_pos, deg);
 }
 
 void settings_set_charger_pos(settings_charger_pos_t pos)
