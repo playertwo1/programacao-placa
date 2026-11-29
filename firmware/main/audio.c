@@ -205,12 +205,6 @@ static void play_float_mix_gain(const float *mix, int total_n, float base_peak, 
     free(pcm);
 }
 
-// Toca uma mistura de notas normalizada pelo pico (sem saturar): o volume vem só do codec.
-static void play_float_mix(const float *mix, int total_n, float peak_target)
-{
-    play_float_mix_gain(mix, total_n, peak_target, 100);
-}
-
 // Gera o som específico de acordo com tone_id (0 a 4) e reproduz com gain_percent (0-200%)
 static void do_play_tone(int tone_id, int gain_percent)
 {

@@ -47,9 +47,8 @@ static lv_obj_t *s_sobre_lbl[2] = {0}; // memória, tempo ligado
 static int s_brightness = 80;
 static settings_charger_pos_t s_charger_pos = SETTINGS_CHARGER_RIGHT;
 
-static const char *const s_charger_pos_names[SETTINGS_CHARGER_POS_COUNT] = {
-    "À direita (padrão)", "Embaixo", "À esquerda", "Em cima"
-};
+static void on_eco(lv_event_t *e);
+static lv_obj_t *av_bloco(lv_obj_t *p, int y_titulo, const char *titulo, lv_event_cb_t cb);
 
 settings_charger_pos_t settings_get_charger_pos(void)
 {
