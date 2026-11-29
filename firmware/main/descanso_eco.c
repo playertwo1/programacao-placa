@@ -245,7 +245,7 @@ static void atualizar(bool tem_pmu)
     bool disponivel = hub_contar_trabalhando(contagem);
     for (unsigned i = 0; i < 3; i++) {
         if (disponivel && contagem[i] > 0) snprintf(buf, sizeof(buf), "%u", contagem[i]);
-        else snprintf(buf, sizeof(buf), "");
+        else buf[0] = '\0';
         rotulo(agentes[i], buf);
         lv_obj_set_hidden(agentes[i], !disponivel || contagem[i] == 0);
     }
