@@ -4,16 +4,45 @@
 #include <stdint.h>
 #include <time.h>
 
+// Modos de repetição de alarmes
+typedef enum {
+    ALARM_REP_ONCE = 0,         // Uma vez
+    ALARM_REP_DAILY,            // Todos os dias
+    ALARM_REP_WEEKDAYS,         // Dias úteis (Seg a Sex)
+    ALARM_REP_WEEKENDS,         // Fins de semana (Sáb e Dom)
+    ALARM_REP_CUSTOM_DAYS,      // Dias da semana escolhidos (máscara de bits: bit 0=Dom..bit 6=Sáb)
+    ALARM_REP_WEEKLY_DAY,       // Semanal em um dia específico (segunda, terça, etc.)
+    ALARM_REP_MONTHLY_DAY,      // Mensal por dia do mês (ex.: todo dia 15, ou dia 31 tocando no último dia do mês)
+    ALARM_REP_MONTHLY_POS,      // Mensal por posição na semana (ex.: 1ª segunda, última sexta)
+} alarm_repeat_mode_t;
+
 void alarms_init(void);
 bool alarms_add(int hour, int min, uint8_t days_mask, const char *label);
+bool alarms_add_full(int hour, int min, alarm_repeat_mode_t mode, uint8_t days_mask,
+                     uint8_t month_day, int8_t pos_week, uint8_t pos_wday, const char *label);
+bool alarms_update(uint32_t id, int hour, int min, alarm_repeat_mode_t mode, uint8_t days_mask,
+                   uint8_t month_day, int8_t pos_week, uint8_t pos_wday, const char *label);
+bool alarms_set_enabled(uint32_t id, bool enabled);
+bool alarms_toggle_enabled(uint32_t id);
 bool alarms_remove_match(const char *query);
 int alarms_count(void);
 void alarms_format_for_prompt(char *buf, size_t len);
 int alarms_dump_lines(char *buf, size_t len);
 void alarms_clear_all(void);
+
+// Polling de alarmes disparados
 bool alarms_poll_due(time_t now, uint32_t *out_id, char *out_label, size_t len,
                      char *out_repeat, size_t rep_len);
 bool alarms_complete_id(uint32_t id);
+
+// Snooze (adiar) e configurações
+bool alarms_snooze_occurrence(uint32_t id, bool *out_limit_reached);
+int alarms_get_snooze_duration_sec(void);
+void alarms_set_snooze_duration_sec(int sec);
+
+// Checagem pós-boot se a ocorrência passou enquanto o Bento estava desligado
+bool alarms_has_missed_occurrence(void);
+void alarms_clear_missed_occurrence(void);
 
 void alarms_ui_open(void);
 void alarms_ui_close(void);
