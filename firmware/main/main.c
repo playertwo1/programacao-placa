@@ -102,6 +102,8 @@ static bool s_short_hint_shown = false;
 
 static lv_obj_t *s_face;
 static EXT_RAM_BSS_ATTR lv_obj_t *s_faixa_descanso, *s_faixa_conversa, *s_wifi_btn;
+static lv_obj_t *s_agentes_contagem_faixa = NULL;
+static lv_obj_t *s_agentes_cnt_lbl[3] = {0};
 static lv_obj_t *s_idle_view, *s_active_view, *s_task_view, *s_rem_view, *s_err_view;
 static lv_obj_t *s_wifi, *s_batt, *s_clock, *s_date, *s_weather_lbl;
 static lv_obj_t *s_act_badge, *s_act_show_bento_btn, *s_meter, *s_act_scroll, *s_act_body, *s_chat_scroll;
@@ -604,7 +606,7 @@ static void update_idle_widgets(bool preview_idle)
         lv_label_set_text(s_date, "sex, 27 de nov");
         lv_obj_set_style_text_color(s_weather_lbl, lv_color_hex(COL_MUTED), 0);
         lv_label_set_text(s_weather_lbl, "São Paulo · 22° Limpo");
-        lv_label_set_text(s_wifi, "Wi-Fi · SD");
+        lv_label_set_text(s_wifi, LV_SYMBOL_WIFI);
         s_short_hint_shown = false;
     } else {
         time_t now = time(NULL);
@@ -634,10 +636,7 @@ static void update_idle_widgets(bool preview_idle)
             lv_label_set_text(s_weather_lbl, wsum);
         }
 
-        char ip[16];
-        net_ip(ip, sizeof(ip));
-        s_has_sd = sdcard_is_mounted();
-        lv_label_set_text_fmt(s_wifi, "%s%s", ip[0] ? "Wi-Fi" : "Sem Wi-Fi", s_has_sd ? " · SD" : "");
+        lv_label_set_text(s_wifi, net_connected() ? LV_SYMBOL_WIFI : "");
     }
 
     battery_status_t b;
@@ -653,6 +652,25 @@ static void update_idle_widgets(bool preview_idle)
         lv_label_set_text(s_batt, "85%");
     } else {
         lv_label_set_text(s_batt, "--%");
+    }
+
+    // Ao lado da bateria: contagens de agentes ativos (Claude âmbar 0xD97757, Codex violeta 0xA855F7, Antigravity verde 0x3FB950)
+    unsigned contagem[3] = {0};
+    bool disponivel = hub_contar_trabalhando(contagem);
+    if (s_agentes_contagem_faixa) {
+        if (disponivel && (contagem[0] > 0 || contagem[1] > 0 || contagem[2] > 0)) {
+            char buf[8];
+            for (int i = 0; i < 3; i++) {
+                if (s_agentes_cnt_lbl[i]) {
+                    snprintf(buf, sizeof(buf), "%u", contagem[i]);
+                    lv_label_set_text(s_agentes_cnt_lbl[i], buf);
+                    lv_obj_set_hidden(s_agentes_cnt_lbl[i], contagem[i] == 0);
+                }
+            }
+            lv_obj_set_hidden(s_agentes_contagem_faixa, false);
+        } else {
+            lv_obj_set_hidden(s_agentes_contagem_faixa, true);
+        }
     }
 }
 
@@ -1013,9 +1031,25 @@ static void build_idle_view(lv_obj_t *scr)
     lv_obj_remove_flag(s_faixa_descanso, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_align(s_faixa_descanso, LV_ALIGN_TOP_MID, 0, 21);
 
-    // Direita: bateria alinhada a x=456.
+    // Direita: bateria alinhada a x=456 e números de agentes em atividade nas cores da marca:
+    // Claude em âmbar (0xD97757), Codex em violeta (0xA855F7) e Antigravity em verde (0x3FB950)
     s_batt = ui_label(s_idle_view, &font_inter_20, COL_MUTED, NULL);
     lv_obj_align(s_batt, LV_ALIGN_TOP_RIGHT, -24, 24);
+
+    s_agentes_contagem_faixa = lv_obj_create(s_idle_view);
+    lv_obj_remove_style_all(s_agentes_contagem_faixa);
+    lv_obj_set_size(s_agentes_contagem_faixa, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(s_agentes_contagem_faixa, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(s_agentes_contagem_faixa, 8, 0);
+    lv_obj_align(s_agentes_contagem_faixa, LV_ALIGN_TOP_RIGHT, -96, 24);
+    lv_obj_add_flag(s_agentes_contagem_faixa, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_agentes_contagem_faixa, on_agentes_tap, LV_EVENT_CLICKED, NULL);
+
+    static const uint32_t cores_marca[3] = {0xD97757, 0xA855F7, 0x3FB950};
+    for (int i = 0; i < 3; i++) {
+        s_agentes_cnt_lbl[i] = ui_label(s_agentes_contagem_faixa, &font_inter_20, cores_marca[i], "");
+    }
+    lv_obj_set_hidden(s_agentes_contagem_faixa, true);
 
     // Hora sem alvo de toque.
     s_clock = ui_label(s_idle_view, &font_inter_80, COL_IVORY, NULL);
