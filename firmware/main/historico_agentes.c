@@ -1,5 +1,6 @@
 #include "historico_agentes.h"
 
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -303,6 +304,25 @@ static const char *icone_resultado(uint8_t estado)
 // Detalhes da Sessão Encerrada
 // ----------------------------------------------------------------------------
 
+static lv_obj_t *rotulo_dots(lv_obj_t *pai, const lv_font_t *fonte, uint32_t cor, const char *texto,
+                             int x, int y, int largura)
+{
+    lv_obj_t *l = ui_label(pai, fonte, cor, texto);
+    lv_obj_set_width(l, largura);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_height(l, lv_font_get_line_height(fonte));
+    lv_obj_set_pos(l, x, y);
+    return l;
+}
+
+static lv_obj_t *cabecalho_v2(lv_obj_t *pai, const char *titulo, const char *sub, uint32_t cor_sub)
+{
+    rotulo_dots(pai, &font_inter_36, COL_IVORY, titulo, 24, 31, 432);
+    lv_obj_t *s = rotulo_dots(pai, &font_inter_20, cor_sub, sub, 24, 81, 432);
+    ui_divider(pai, 24, 114, 432);
+    return s;
+}
+
 void hist_ag_abrir_detalhe(const hist_registro_t *reg)
 {
     if (!reg) return;
@@ -334,9 +354,9 @@ void hist_ag_abrir_detalhe(const hist_registro_t *reg)
     char horario[32], duracao[32], info_tempo[80];
     escrever_hora(horario, sizeof(horario), reg->fim, "%H:%M");
     if (reg->duracao_s >= 60) {
-        snprintf(duracao, sizeof(duracao), "%um %us", reg->duracao_s / 60, reg->duracao_s % 60);
+        snprintf(duracao, sizeof(duracao), "%" PRIu32 "m %" PRIu32 "s", reg->duracao_s / 60, reg->duracao_s % 60);
     } else if (reg->duracao_s > 0) {
-        snprintf(duracao, sizeof(duracao), "%us", reg->duracao_s);
+        snprintf(duracao, sizeof(duracao), "%" PRIu32 "s", reg->duracao_s);
     } else {
         snprintf(duracao, sizeof(duracao), "duração n/d");
     }

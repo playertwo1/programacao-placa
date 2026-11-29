@@ -1267,8 +1267,9 @@ char s_res_projeto[48] = {0};
 void draw_x_eye(uint16_t *fb, int w, int h, float cx, float cy, float r, float thickness)
 {
     const float d = r * 0.7071f;
-    stroke_line_aa(fb, w, h, cx - d, cy - d, cx + d, cy + d, thickness, 36, 20, 16);
-    stroke_line_aa(fb, w, h, cx - d, cy + d, cx + d, cy - d, thickness, 36, 20, 16);
+    const float half_w = thickness * 0.5f;
+    stroke_segment_aa(fb, w, h, cx - d, cy - d, cx + d, cy + d, half_w, 36, 20, 16);
+    stroke_segment_aa(fb, w, h, cx - d, cy + d, cx + d, cy - d, half_w, 36, 20, 16);
 }
 
 void render_resultado_frame(float progresso_s)
@@ -1342,10 +1343,10 @@ void render_resultado_frame(float progresso_s)
             draw_x_eye(s_res_fb, kAnimW, kAnimH, ex, cy, 26.0f, 4.5f);
         }
 
-        stroke_line_aa(s_res_fb, kAnimW, kAnimH,
-                       cx - 22.0f, cy + 62.0f,
-                       cx + 22.0f, cy + 62.0f,
-                       3.8f, 36, 20, 16);
+        stroke_segment_aa(s_res_fb, kAnimW, kAnimH,
+                          cx - 22.0f, cy + 62.0f,
+                          cx + 22.0f, cy + 62.0f,
+                          1.9f, 36, 20, 16);
     }
 
     if (s_res_img) lv_obj_invalidate(s_res_img);
