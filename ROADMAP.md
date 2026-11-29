@@ -2,6 +2,7 @@
 
 | Etapa | Estado | Índice |
 |---|---|---|
+| Refinamento do Bento | Definição e referências encerradas em 29/11/2026. Implementação e aceite na placa pendentes | [Especificação](docs/roadmap/REFINAMENTO-BENTO.md) · [Mapa e referências](docs/design/referencias/refinamento/README.md) |
 | Assistente de voz | V0, V1 (relay bloqueado para ChatGPT; ativo para hub/ponte/agenda) e V2 concluídas; V3–V12 implementadas neste repositório e validadas pela USB/autotestes na `COM7`, aguardando testes presenciais, decisões abertas e integrações em apps externos (27/11/2026) | [docs/roadmap/ASSISTENTE-DE-VOZ.md](docs/roadmap/ASSISTENTE-DE-VOZ.md) |
 | Ligação por MQTT (placa, Lumen e Segunda Mente; substitui BLE, pareamento na rede local e sala do relay) | Q0 (broker EMQX) concluída; placa, Lumen 0.7.33 e Segunda Mente 1.0.21 conectados pelo broker; Q1.8 e o aceite real de Q2/Q3 em andamento; Q4 (ponta a ponta e limpeza do caminho antigo) depois disso (28/11/2026) | [docs/roadmap/MQTT.md](docs/roadmap/MQTT.md) |
 | Firmware enxuto (pendências da revisão de 27/11) | R0 e R2 concluídas; R3 com builds de teste e de uso separados (falta decidir o do dia a dia, R3.5); R4 em andamento (R4.1 e R4.3 pendentes); R1 (conferências físicas) não iniciada (28/11/2026) | [docs/roadmap/FIRMWARE.md](docs/roadmap/FIRMWARE.md) |
