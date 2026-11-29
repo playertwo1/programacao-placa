@@ -1284,10 +1284,10 @@ static void render_detail(const task_item_t *t, bool confirm)
     if (confirm) {
         make_header("Apagar tarefa?", t->title);
     } else {
-        char sub[96];
+        char sub[128];
         char upd[32];
         format_updated(t->updated_at, upd, sizeof(upd));
-        char hm[24] = "";
+        char hm[48] = "";
         if (t->due_ts > 0) {
             char dstr[16], h[8];
             format_date_short(t->due_ts, dstr, sizeof(dstr));
