@@ -201,6 +201,7 @@ static EXT_RAM_BSS_ATTR hub_mqtt_dados_t s_mqtt;
 static EXT_RAM_BSS_ATTR int64_t s_lan_us;
 // Presenca retida do Lumen: -1 nunca recebida, 0 offline, 1 online (sob s_lock).
 static int s_presenca = -1;
+static bool s_reconectado_lumen = false;
 
 typedef enum { FONTE_NENHUMA, FONTE_LAN, FONTE_MQTT } fonte_t;
 
@@ -491,7 +492,6 @@ static uint8_t s_sessoes_count = 0;
 
 static nav_page_t s_nav_anterior_anim = NAV_DESCANSO;
 static bool s_anim_em_curso = false;
-static bool s_reconectado_lumen = false;
 
 static bool sessao_ja_encerrada(const char *session_id)
 {
