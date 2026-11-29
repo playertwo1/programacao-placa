@@ -30,6 +30,9 @@
 #include "ui_common.h"
 #include "hub.h"
 #include "historico_agentes.h"
+#include "bento_ui.h"
+#include "descanso_eco.h"
+#include "ui_state.h" 
 
 #include <ctype.h>
 #include <math.h>
@@ -229,6 +232,11 @@ void hub_lumen_presenca(bool online)
 {
     if (!s_lock) return;
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (!s_presenca && online) {
+        s_reconectado_lumen = true;
+    } else if (!online) {
+        s_reconectado_lumen = false;
+    }
     s_presenca = online ? 1 : 0;
     if (!online) s_mqtt.recebidos = 0;
     xSemaphoreGive(s_lock);
@@ -453,6 +461,141 @@ static void copiar_rotulo(char *destino, size_t capacidade, const char *texto)
     destino[n] = '\0';
 }
 
+
+
+// ============================================================================
+// Identidade contínua da sessão e Animações de encerramento ao vivo
+// ============================================================================
+
+#define SESSAO_ENCERRO_MAX 8
+typedef struct {
+    char session_id[33];
+    uint8_t provedor;
+    uint8_t resultado; // 0=concluido, 1=cancelado, 2=falhou
+    char projeto[48];
+} encerro_item_t;
+
+static encerro_item_t s_fila_encerro[SESSAO_ENCERRO_MAX];
+static uint8_t s_fila_head = 0;
+static uint8_t s_fila_tail = 0;
+static uint8_t s_fila_count = 0;
+
+#define SESSAO_SEEN_MAX 32
+static struct {
+    char session_id[33];
+    uint8_t provedor;
+    uint8_t estado_final;
+    bool encerrada;
+} s_sessoes_rastreadas[SESSAO_SEEN_MAX];
+static uint8_t s_sessoes_count = 0;
+
+static nav_page_t s_nav_anterior_anim = NAV_DESCANSO;
+static bool s_anim_em_curso = false;
+static bool s_reconectado_lumen = false;
+
+static bool sessao_ja_encerrada(const char *session_id)
+{
+    if (!session_id || !session_id[0]) return false;
+    for (uint8_t i = 0; i < s_sessoes_count; i++) {
+        if (!strcmp(s_sessoes_rastreadas[i].session_id, session_id)) {
+            return s_sessoes_rastreadas[i].encerrada;
+        }
+    }
+    return false;
+}
+
+static void registrar_sessao_encerrada(const char *session_id, uint8_t prov, uint8_t estado)
+{
+    if (!session_id || !session_id[0]) return;
+    for (uint8_t i = 0; i < s_sessoes_count; i++) {
+        if (!strcmp(s_sessoes_rastreadas[i].session_id, session_id)) {
+            s_sessoes_rastreadas[i].encerrada = true;
+            s_sessoes_rastreadas[i].estado_final = estado;
+            return;
+        }
+    }
+    if (s_sessoes_count < SESSAO_SEEN_MAX) {
+        strlcpy(s_sessoes_rastreadas[s_sessoes_count].session_id, session_id, sizeof(s_sessoes_rastreadas[0].session_id));
+        s_sessoes_rastreadas[s_sessoes_count].provedor = prov;
+        s_sessoes_rastreadas[s_sessoes_count].estado_final = estado;
+        s_sessoes_rastreadas[s_sessoes_count].encerrada = true;
+        s_sessoes_count++;
+    }
+}
+
+void hub_agente_encerrar_ao_vivo(const char *session_id, uint8_t provedor, uint8_t resultado, const char *projeto)
+{
+    if (sessao_ja_encerrada(session_id)) return;
+    registrar_sessao_encerrada(session_id, provedor, resultado);
+
+    // Se recebido logo apos reconectar, entra so no historico, sem animacao
+    if (s_reconectado_lumen) return;
+
+    if (s_fila_count < SESSAO_ENCERRO_MAX) {
+        encerro_item_t *item = &s_fila_encerro[s_fila_tail];
+        if (session_id && session_id[0]) strlcpy(item->session_id, session_id, sizeof(item->session_id));
+        else item->session_id[0] = '\0';
+        item->provedor = provedor;
+        item->resultado = resultado;
+        if (projeto && projeto[0]) strlcpy(item->projeto, projeto, sizeof(item->projeto));
+        else item->projeto[0] = '\0';
+
+        s_fila_tail = (s_fila_tail + 1) % SESSAO_ENCERRO_MAX;
+        s_fila_count++;
+    }
+}
+
+bool hub_animacao_ativa(void)
+{
+    return s_anim_em_curso || bento_resultado_anim_ativa();
+}
+
+static void tick_fila_animacao(void)
+{
+    bento_resultado_anim_tick();
+
+    if (bento_resultado_anim_ativa()) {
+        s_anim_em_curso = true;
+        return;
+    }
+
+    if (s_anim_em_curso) {
+        // Acabou a animacao anterior
+        s_anim_em_curso = false;
+        if (s_fila_count == 0) {
+            // Retorna ao contexto original salvo, salvo se houver aviso aguardando
+            if (!ui_alert_active() && !hub_alert_active() && !hub_pedido_pendente()) {
+                if (nav_current() != s_nav_anterior_anim) {
+                    nav_goto(s_nav_anterior_anim);
+                }
+            }
+            return;
+        }
+    }
+
+    if (s_fila_count > 0) {
+        // Se houver pedido pendente ou aviso do sistema ativo, espera terminar antes de iniciar animacao
+        if (ui_alert_active() || hub_alert_active() || hub_pedido_pendente()) {
+            return;
+        }
+
+        // Desenfileira proximo encerramento
+        encerro_item_t item = s_fila_encerro[s_fila_head];
+        s_fila_head = (s_fila_head + 1) % SESSAO_ENCERRO_MAX;
+        s_fila_count--;
+
+        s_nav_anterior_anim = nav_current();
+
+        // Acorda do relogio economico se ativo
+        if (descanso_eco_ativo()) {
+            descanso_eco_acordar();
+        }
+
+        s_anim_em_curso = true;
+        bento_resultado_anim_tocar(item.provedor, (bento_result_type_t)item.resultado, item.projeto);
+    }
+}
+
 static bool parse_status_agentes(const char *json, status_agentes_t *saida)
 {
     cJSON *raiz = cJSON_ParseWithOpts(json, NULL, true);
@@ -479,8 +622,21 @@ static bool parse_status_agentes(const char *json, status_agentes_t *saida)
                 status_job_t *job = &saida->jobs[saida->total];
                 if (!strcmp(estado, "working")) job->estado = 1;
                 else if (!strcmp(estado, "waiting")) job->estado = 2;
-                else if (!strcmp(estado, "error")) job->estado = 3;
-                else continue;
+                else if (!strcmp(estado, "error") || !strcmp(estado, "failed")) {
+                    job->estado = 3;
+                } else if (!strcmp(estado, "done")) {
+                    const char *task_id = texto_json(item, "task_id");
+                    if (task_id && task_id[0]) {
+                        hub_agente_encerrar_ao_vivo(task_id, p, 0, texto_json(item, "project"));
+                    }
+                    continue;
+                } else if (!strcmp(estado, "canceled") || !strcmp(estado, "cancelled") || !strcmp(estado, "interrupted")) {
+                    const char *task_id = texto_json(item, "task_id");
+                    if (task_id && task_id[0]) {
+                        hub_agente_encerrar_ao_vivo(task_id, p, 1, texto_json(item, "project"));
+                    }
+                    continue;
+                } else continue;
                 job->idade_ms = idade->valuedouble;
                 job->provedor = p;
                 copiar_rotulo(job->projeto, sizeof(job->projeto), texto_json(item, "project"));
@@ -1581,6 +1737,50 @@ static void abrir_historico_agentes(lv_event_t *e)
     if (!nav_gesture_consumed()) hist_ag_abrir();
 }
 
+
+static void ao_toque_encerrada(lv_event_t *e)
+{
+    if (nav_gesture_consumed()) return;
+    hist_registro_t *r = (hist_registro_t *)lv_event_get_user_data(e);
+    if (r) hist_ag_abrir_detalhe(r);
+}
+
+static EXT_RAM_BSS_ATTR hist_registro_t s_encerradas_mem[10];
+
+static void linha_sessao_encerrada(lv_obj_t *lista, const hist_registro_t *r)
+{
+    static unsigned s_mem_idx = 0;
+    unsigned idx = s_mem_idx % 10;
+    s_encerradas_mem[idx] = *r;
+    s_mem_idx++;
+
+    lv_obj_t *w = envoltorio_linha(lista, 80);
+    lv_obj_t *c = cartao_base(w, 2, 74, COL_SURFACE, COL_DIVIDER, ao_toque_encerrada, &s_encerradas_mem[idx]);
+
+    rotulo_dots(c, &font_inter_24, COL_IVORY, r->projeto[0] ? r->projeto : "Projeto", 12, 6, 380);
+
+    uint32_t cor_prov = (r->provedor == 1) ? 0xA855F7 : (r->provedor == 2) ? 0x3FB950 : 0xD97757;
+    const char *nome_prov = (r->provedor == 1) ? "Codex" : (r->provedor == 2) ? "Antigravity" : "Claude";
+    lv_obj_t *prov = ui_label(c, &font_inter_20, cor_prov, nome_prov);
+    lv_obj_set_pos(prov, 12, 41);
+
+    char hora[24];
+    time_t t = r->fim;
+    struct tm tm_info;
+    localtime_r(&t, &tm_info);
+    strftime(hora, sizeof(hora), "%H:%M", &tm_info);
+    rotulo_dots(c, &font_inter_20, COL_MUTED, hora, r->provedor == 2 ? 124 : 94, 41, 100);
+
+    const char *rot_res = (r->estado == 0) ? LV_SYMBOL_OK " Concluído" :
+                          (r->estado == 1) ? LV_SYMBOL_PAUSE " Cancelado" : LV_SYMBOL_WARNING " Falhou";
+    uint32_t cor_res = (r->estado == 0) ? COL_IVORY : (r->estado == 1) ? COL_MUTED : COL_RED;
+    lv_obj_t *st = ui_label(c, &font_inter_20, cor_res, rot_res);
+    lv_obj_align(st, LV_ALIGN_TOP_RIGHT, -40, 41);
+
+    lv_obj_t *ch = ui_label(c, &font_inter_20, COL_MUTED, LV_SYMBOL_RIGHT);
+    lv_obj_align(ch, LV_ALIGN_RIGHT_MID, -14, 0);
+}
+
 static void renderizar_agentes(void)
 {
     int rolagem = s_lista_agentes ? lv_obj_get_scroll_y(s_lista_agentes) : 0;
@@ -1595,7 +1795,10 @@ static void renderizar_agentes(void)
     lv_obj_set_pos(historico, 295, 25);
     lv_obj_set_ext_click_area(historico, 14);
 
-    if (!v->total && !v->pedido) {
+    hist_registro_t ultimas[10];
+    unsigned num_ultimas = hist_ag_ultimas_encerradas(ultimas, 10);
+
+    if (!v->total && !v->pedido && num_ultimas == 0) {
         // O rosto procedural do Bento é um singleton na raiz; aqui só texto.
         lv_obj_t *t = ui_label(s_painel_agentes, &font_inter_24, COL_IVORY, "Nenhum agente agora");
         lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 248);
@@ -1613,8 +1816,18 @@ static void renderizar_agentes(void)
         lv_obj_set_scrollbar_mode(lista, LV_SCROLLBAR_MODE_OFF);
         lv_obj_set_flex_flow(lista, LV_FLEX_FLOW_COLUMN);
         lv_obj_set_style_pad_row(lista, 0, 0);
+
         if (v->pedido) cartao_pedido(lista, v);
         for (unsigned i = 0; i < v->total; i++) linha_job(lista, &v->jobs[i], i, v->antigo);
+
+        if (num_ultimas > 0) {
+            lv_obj_t *w_div = envoltorio_linha(lista, 36);
+            ui_label(w_div, &font_inter_20, COL_MUTED, "Encerradas recentemente");
+            for (unsigned k = 0; k < num_ultimas; k++) {
+                linha_sessao_encerrada(lista, &ultimas[k]);
+            }
+        }
+
         if (rolagem > 0) {
             lv_obj_update_layout(lista);
             lv_obj_scroll_to_y(lista, rolagem, LV_ANIM_OFF);
@@ -2902,6 +3115,7 @@ void hub_tick_lvgl(void)
     atualizar_agentes();
     hist_ag_tick();
     atualizar_pedido();
+    tick_fila_animacao();
 }
 
 #ifdef CONFIG_APP_DEV_TOOLS

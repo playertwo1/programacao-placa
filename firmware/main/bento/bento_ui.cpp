@@ -1241,4 +1241,236 @@ void bento_showcase_set(int char_idx, bento_face_state_t st)
     }
 }
 
+
+
+// ============================================================================
+// Animacoes de Encerramento dos Agentes (Tela Inteira)
+// ============================================================================
+
+namespace {
+
+constexpr int kAnimW = 480;
+constexpr int kAnimH = 340;
+
+lv_obj_t *s_res_panel = nullptr;
+lv_obj_t *s_res_img = nullptr;
+lv_obj_t *s_res_lbl_titulo = nullptr;
+lv_obj_t *s_res_lbl_sub = nullptr;
+uint16_t *s_res_fb = nullptr;
+uint16_t *s_res_bg = nullptr;
+lv_image_dsc_t s_res_dsc{};
+int64_t s_res_start_us = 0;
+uint8_t s_res_prov = 0;
+bento_result_type_t s_res_type = BENTO_RESULT_DONE;
+char s_res_projeto[48] = {0};
+
+void draw_x_eye(uint16_t *fb, int w, int h, float cx, float cy, float r, float thickness)
+{
+    const float d = r * 0.7071f;
+    stroke_line_aa(fb, w, h, cx - d, cy - d, cx + d, cy + d, thickness, 36, 20, 16);
+    stroke_line_aa(fb, w, h, cx - d, cy + d, cx + d, cy - d, thickness, 36, 20, 16);
+}
+
+void render_resultado_frame(float progresso_s)
+{
+    if (!s_res_fb || !s_res_bg) return;
+    std::memcpy(s_res_fb, s_res_bg, static_cast<size_t>(kAnimW) * kAnimH * sizeof(uint16_t));
+
+    const float cx = kAnimW * 0.5f;
+    float dome_offset_y = 0.0f;
+
+    // Na falha, Bento abaixa apos aparecer (entrada 240ms, depois abaixa)
+    if (s_res_type == BENTO_RESULT_FAILED) {
+        if (progresso_s > 0.24f) {
+            float t_abaixa = std::clamp((progresso_s - 0.24f) / 0.6f, 0.0f, 1.0f);
+            float smooth = t_abaixa * t_abaixa * (3.0f - 2.0f * t_abaixa);
+            dome_offset_y = 28.0f * smooth;
+        }
+    }
+
+    const float cy = 190.0f + dome_offset_y;
+    const float eye_dx = 109.0f;
+    const float eye_r = 40.5f;
+
+    if (s_res_type == BENTO_RESULT_DONE) {
+        // Concluido: Rosto feliz (^ ^), bochechas coradas, sorriso largo
+        fill_ellipse_aa(s_res_fb, kAnimW, kAnimH, cx - 140.0f, cy + 24.0f, 24.0f, 15.0f, 0.0f, 245, 140, 110, 0.55f);
+        fill_ellipse_aa(s_res_fb, kAnimW, kAnimH, cx + 140.0f, cy + 24.0f, 24.0f, 15.0f, 0.0f, 245, 140, 110, 0.55f);
+
+        for (int side = -1; side <= 1; side += 2) {
+            const float ex = cx + side * eye_dx;
+            const float w_lid = eye_r * 0.90f;
+            stroke_quad_bezier_aa(s_res_fb, kAnimW, kAnimH,
+                                  ex - w_lid, cy + 6.0f,
+                                  ex, cy - 22.0f,
+                                  ex + w_lid, cy + 6.0f,
+                                  4.5f, 36, 20, 16);
+        }
+
+        const float mw = 36.0f;
+        const float mh = 28.0f;
+        stroke_quad_bezier_aa(s_res_fb, kAnimW, kAnimH,
+                              cx - mw, cy + 48.0f,
+                              cx, cy + 48.0f + mh,
+                              cx + mw, cy + 48.0f,
+                              4.0f, 36, 20, 16);
+
+    } else if (s_res_type == BENTO_RESULT_FAILED) {
+        // Falhou: Bento triste se abaixando, olhos caidos/tristes, boquinha triste para baixo
+        for (int side = -1; side <= 1; side += 2) {
+            const float ex = cx + side * eye_dx;
+            const float w_lid = eye_r * 0.88f;
+            stroke_quad_bezier_aa(s_res_fb, kAnimW, kAnimH,
+                                  ex - w_lid, cy - 4.0f,
+                                  ex, cy + 18.0f,
+                                  ex + w_lid, cy - 4.0f,
+                                  4.5f, 36, 20, 16);
+        }
+
+        const float mw = 26.0f;
+        const float mh = 16.0f;
+        stroke_quad_bezier_aa(s_res_fb, kAnimW, kAnimH,
+                              cx - mw, cy + 66.0f + mh,
+                              cx, cy + 66.0f,
+                              cx + mw, cy + 66.0f + mh,
+                              3.8f, 36, 20, 16);
+
+    } else { // BENTO_RESULT_CANCELED
+        // Cancelado: Olhos em X (X X) e boca reta/neutra
+        for (int side = -1; side <= 1; side += 2) {
+            const float ex = cx + side * eye_dx;
+            draw_x_eye(s_res_fb, kAnimW, kAnimH, ex, cy, 26.0f, 4.5f);
+        }
+
+        stroke_line_aa(s_res_fb, kAnimW, kAnimH,
+                       cx - 22.0f, cy + 62.0f,
+                       cx + 22.0f, cy + 62.0f,
+                       3.8f, 36, 20, 16);
+    }
+
+    if (s_res_img) lv_obj_invalidate(s_res_img);
+}
+
+void ao_toque_resultado(lv_event_t * /*e*/)
+{
+    bento_resultado_anim_avancar();
+}
+
+} // namespace
+
+void bento_resultado_anim_fechar(void)
+{
+    if (s_res_panel) {
+        lv_obj_delete(s_res_panel);
+        s_res_panel = nullptr;
+    }
+    s_res_img = nullptr;
+    s_res_lbl_titulo = nullptr;
+    s_res_lbl_sub = nullptr;
+    if (s_res_fb) { heap_caps_free(s_res_fb); s_res_fb = nullptr; }
+    if (s_res_bg) { heap_caps_free(s_res_bg); s_res_bg = nullptr; }
+    s_res_dsc = {};
+    s_res_start_us = 0;
+}
+
+void bento_resultado_anim_tocar(uint8_t provedor, bento_result_type_t resultado, const char *projeto)
+{
+    bento_resultado_anim_fechar();
+
+    s_res_prov = provedor;
+    s_res_type = resultado;
+    if (projeto && projeto[0]) strlcpy(s_res_projeto, projeto, sizeof(s_res_projeto));
+    else s_res_projeto[0] = '\0';
+
+    s_res_panel = ui_panel_fullscreen(lv_layer_top());
+    lv_obj_set_scrollable(s_res_panel, false);
+    lv_obj_set_clickable(s_res_panel, true);
+    lv_obj_add_event_cb(s_res_panel, ao_toque_resultado, LV_EVENT_CLICKED, nullptr);
+
+    // Claude ambar 0xD97757, Codex violeta 0xA855F7, Antigravity verde 0x3FB950
+    uint32_t cor_agente = 0xD97757;
+    const char *nome_agente = "Claude";
+    if (provedor == 1) {
+        cor_agente = 0xA855F7;
+        nome_agente = "Codex";
+    } else if (provedor == 2) {
+        cor_agente = 0x3FB950;
+        nome_agente = "Antigravity";
+    }
+
+    const char *titulo_resultado = "Concluido";
+    if (resultado == BENTO_RESULT_FAILED) titulo_resultado = "Falhou";
+    else if (resultado == BENTO_RESULT_CANCELED) titulo_resultado = "Cancelado";
+
+    // Textos no topo centralizados
+    s_res_lbl_titulo = ui_label(s_res_panel, &font_inter_36, cor_agente, titulo_resultado);
+    lv_obj_set_style_text_align(s_res_lbl_titulo, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(s_res_lbl_titulo, LV_ALIGN_TOP_MID, 0, 36);
+
+    char sub[96];
+    if (s_res_projeto[0]) snprintf(sub, sizeof(sub), "%s · %s", nome_agente, s_res_projeto);
+    else snprintf(sub, sizeof(sub), "%s", nome_agente);
+    s_res_lbl_sub = ui_label(s_res_panel, &font_inter_24, COL_MUTED, sub);
+    lv_obj_set_style_text_align(s_res_lbl_sub, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(s_res_lbl_sub, LV_ALIGN_TOP_MID, 0, 82);
+
+    // Framebuffer alocado na PSRAM para o domo do Bento
+    s_res_fb = static_cast<uint16_t *>(
+        heap_caps_calloc(static_cast<size_t>(kAnimW) * kAnimH, sizeof(uint16_t), MALLOC_CAP_SPIRAM));
+    s_res_bg = static_cast<uint16_t *>(
+        heap_caps_calloc(static_cast<size_t>(kAnimW) * kAnimH, sizeof(uint16_t), MALLOC_CAP_SPIRAM));
+
+    if (!s_res_fb || !s_res_bg) {
+        ESP_LOGE("bento_ui", "Falha ao alocar framebuffers de animacao de resultado na PSRAM");
+        bento_resultado_anim_fechar();
+        return;
+    }
+
+    bake_dome_backdrop(s_res_bg, kAnimW, kAnimH, kAnimW * 0.5f, 320.0f, 316.0f, 290.0f);
+
+    s_res_dsc = {};
+    s_res_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    s_res_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+    s_res_dsc.header.flags = 0;
+    s_res_dsc.header.w = kAnimW;
+    s_res_dsc.header.h = kAnimH;
+    s_res_dsc.header.stride = kAnimW * sizeof(uint16_t);
+    s_res_dsc.data_size = static_cast<uint32_t>(kAnimW) * kAnimH * sizeof(uint16_t);
+    s_res_dsc.data = reinterpret_cast<const uint8_t *>(s_res_fb);
+
+    s_res_img = lv_image_create(s_res_panel);
+    lv_obj_set_size(s_res_img, kAnimW, kAnimH);
+    lv_image_set_src(s_res_img, &s_res_dsc);
+    lv_obj_set_pos(s_res_img, 0, 480 - kAnimH);
+    lv_obj_set_scrollable(s_res_img, false);
+    lv_obj_set_clickable(s_res_img, false);
+
+    s_res_start_us = esp_timer_get_time();
+    render_resultado_frame(0.0f);
+}
+
+void bento_resultado_anim_avancar(void)
+{
+    if (s_res_panel) {
+        bento_resultado_anim_fechar();
+    }
+}
+
+bool bento_resultado_anim_ativa(void)
+{
+    return s_res_panel != nullptr;
+}
+
+void bento_resultado_anim_tick(void)
+{
+    if (!s_res_panel) return;
+    int64_t agora = esp_timer_get_time();
+    float decorrido_s = static_cast<float>(agora - s_res_start_us) * 1e-6f;
+    if (decorrido_s >= 3.0f) {
+        bento_resultado_anim_avancar();
+        return;
+    }
+    render_resultado_frame(decorrido_s);
+}
+
 }  // extern "C"

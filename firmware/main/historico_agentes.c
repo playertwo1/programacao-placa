@@ -17,6 +17,7 @@
 #include "nav.h"
 #include "net.h"
 #include "persist.h"
+#include "sdcard_store.h"
 #include "ui_common.h"
 
 #define CAPACIDADE 64
@@ -25,16 +26,10 @@
 #define CACHE "agentes-h24"
 
 typedef struct {
-    uint32_t fim;
-    char id[25];
-    uint8_t provedor, estado;
-} registro_t;
-
-typedef struct {
     uint32_t gerado;
     uint8_t total;
     bool parcial;
-    registro_t itens[CAPACIDADE];
+    hist_registro_t itens[CAPACIDADE];
 } snapshot_t;
 
 static SemaphoreHandle_t s_lock;
@@ -50,6 +45,33 @@ static EXT_RAM_BSS_ATTR snapshot_t s_render;
 static EXT_RAM_BSS_ATTR snapshot_t s_previa;
 #endif
 
+// Painel de detalhe de uma sessão encerrada
+static lv_obj_t *s_painel_detalhe;
+static bool s_detalhe_pushed;
+
+static void fechar_detalhe_interno(void)
+{
+    if (s_painel_detalhe) {
+        lv_obj_delete(s_painel_detalhe);
+        s_painel_detalhe = NULL;
+    }
+}
+
+static void voltar_detalhe(void)
+{
+    s_detalhe_pushed = false;
+    fechar_detalhe_interno();
+}
+
+static void descartar_detalhe(void)
+{
+    fechar_detalhe_interno();
+    if (s_detalhe_pushed) {
+        s_detalhe_pushed = false;
+        nav_pop_back(voltar_detalhe);
+    }
+}
+
 static bool inteiro(const cJSON *v, uint32_t min, uint32_t max, uint32_t *out)
 {
     if (!cJSON_IsNumber(v) || !(v->valuedouble >= min && v->valuedouble <= max)) return false;
@@ -63,16 +85,28 @@ static int estado(const char *s)
 {
     if (!s) return -1;
     if (!strcmp(s, "done")) return 0;
-    if (!strcmp(s, "interrupted")) return 1;
-    if (!strcmp(s, "error")) return 2;
+    if (!strcmp(s, "interrupted") || !strcmp(s, "canceled") || !strcmp(s, "cancelled")) return 1;
+    if (!strcmp(s, "error") || !strcmp(s, "failed")) return 2;
     return -1;
 }
 
 static int comparar(const void *a, const void *b)
 {
-    const registro_t *x = a, *y = b;
+    const hist_registro_t *x = a, *y = b;
     if (x->fim != y->fim) return x->fim > y->fim ? -1 : 1;
     return strcmp(x->id, y->id);
+}
+
+static void copiar_campo(char *dst, size_t cap, const char *src)
+{
+    if (!src) { dst[0] = '\0'; return; }
+    size_t n = strlen(src);
+    if (n >= cap) {
+        n = cap - 1;
+        while (n && ((unsigned char)src[n] & 0xc0) == 0x80) n--;
+    }
+    memcpy(dst, src, n);
+    dst[n] = '\0';
 }
 
 static bool ler(const char *json, snapshot_t *out)
@@ -89,24 +123,37 @@ static bool ler(const char *json, snapshot_t *out)
     out->parcial = cJSON_IsTrue(parcial);
     cJSON *item;
     cJSON_ArrayForEach(item, itens) {
-        registro_t *r = &out->itens[out->total];
+        hist_registro_t *r = &out->itens[out->total];
         const char *id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(item, "id"));
         const char *p = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(item, "provider"));
         int e = estado(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(item, "state")));
         if (!id || strlen(id) != 24 || strspn(id, "0123456789abcdef") != 24 || !p || e < 0) goto fim;
         if (!strcmp(p, "claude")) r->provedor = 0;
         else if (!strcmp(p, "codex")) r->provedor = 1;
+        else if (!strcmp(p, "antigravity")) r->provedor = 2;
         else goto fim;
         r->estado = e;
         if (!inteiro(cJSON_GetObjectItemCaseSensitive(item, "ended_at"),
                     out->gerado - JANELA_S, out->gerado, &r->fim)) goto fim;
         memcpy(r->id, id, sizeof(r->id));
+
+        uint32_t dur = 0;
+        const cJSON *dur_node = cJSON_GetObjectItemCaseSensitive(item, "duration_s");
+        if (dur_node && cJSON_IsNumber(dur_node) && dur_node->valuedouble >= 0) {
+            dur = (uint32_t)dur_node->valuedouble;
+        }
+        r->duracao_s = dur;
+
+        copiar_campo(r->projeto, sizeof(r->projeto), cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(item, "project")));
+        copiar_campo(r->resumo, sizeof(r->resumo), cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(item, "summary")));
+        copiar_campo(r->motivo_falha, sizeof(r->motivo_falha), cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(item, "failure_reason")));
+
         for (unsigned i = 0; i < out->total; i++) {
             if (!strcmp(r->id, out->itens[i].id)) goto fim;
         }
         out->total++;
     }
-    qsort(out->itens, out->total, sizeof(registro_t), comparar);
+    qsort(out->itens, out->total, sizeof(hist_registro_t), comparar);
     ok = true;
 fim:
     cJSON_Delete(root);
@@ -177,7 +224,7 @@ bool hist_ag_receber(const char *key, const char *envelope)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     ok = !strcmp(id, s_identidade);
     bool mesma_janela = s_cache.gerado && s_cache.total == snap->total && s_cache.parcial == snap->parcial &&
-                        !memcmp(s_cache.itens, snap->itens, snap->total * sizeof(registro_t));
+                        !memcmp(s_cache.itens, snap->itens, snap->total * sizeof(hist_registro_t));
     if (ok && s_cache.gerado <= snap->gerado && (s_cache.gerado != snap->gerado || mesma_janela)) {
         s_cache = *snap;
         s_online = !s_fonte_ausente;
@@ -188,7 +235,6 @@ bool hist_ag_receber(const char *key, const char *envelope)
     bool salvar = ok && (!mesma_janela || !s_gravado);
     xSemaphoreGive(s_lock);
     if (salvar) {
-        // O FAT recebe só o envelope cifrado. Não segure a trava de UI durante I/O.
         bool gravado = persist_save(CACHE, envelope);
         xSemaphoreTake(s_lock, portMAX_DELAY);
         if (!strcmp(id, s_identidade) && s_cache.gerado == snap->gerado) s_gravado = gravado;
@@ -218,12 +264,125 @@ static void escrever_hora(char *buf, size_t len, uint32_t ts, const char *fmt)
     strftime(buf, len, fmt, &tm);
 }
 
-static void linha_registro(const registro_t *r)
+static const char *nome_provedor(uint8_t p)
 {
-    static const char *const nomes[] = {"Claude", "Codex"};
-    static const char *const desfechos[] = {"Turno concluído", "Turno interrompido", "Turno falhou"};
-    static const char *const icones[] = {LV_SYMBOL_OK, LV_SYMBOL_PAUSE, LV_SYMBOL_WARNING};
-    static const uint32_t cores[] = {COL_IVORY, COL_MUTED, COL_RED};
+    if (p == 1) return "Codex";
+    if (p == 2) return "Antigravity";
+    return "Claude";
+}
+
+static uint32_t cor_provedor(uint8_t p)
+{
+    if (p == 1) return 0xA855F7; // violeta
+    if (p == 2) return 0x3FB950; // verde
+    return 0xD97757;             // âmbar
+}
+
+static const char *rotulo_resultado(uint8_t estado)
+{
+    if (estado == 0) return "Concluído";
+    if (estado == 1) return "Cancelado";
+    return "Falhou";
+}
+
+static uint32_t cor_resultado(uint8_t estado)
+{
+    if (estado == 0) return COL_IVORY;
+    if (estado == 1) return COL_MUTED;
+    return COL_RED;
+}
+
+static const char *icone_resultado(uint8_t estado)
+{
+    if (estado == 0) return LV_SYMBOL_OK;
+    if (estado == 1) return LV_SYMBOL_PAUSE;
+    return LV_SYMBOL_WARNING;
+}
+
+// ----------------------------------------------------------------------------
+// Detalhes da Sessão Encerrada
+// ----------------------------------------------------------------------------
+
+void hist_ag_abrir_detalhe(const hist_registro_t *reg)
+{
+    if (!reg) return;
+    descartar_detalhe();
+
+    s_painel_detalhe = ui_panel_fullscreen(lv_layer_top());
+    lv_obj_set_scrollable(s_painel_detalhe, false);
+    lv_obj_set_clickable(s_painel_detalhe, true);
+    s_detalhe_pushed = true;
+    nav_push_back(voltar_detalhe);
+
+    // Cabeçalho
+    char sub[64];
+    snprintf(sub, sizeof(sub), "Sessão encerrada · %s", nome_provedor(reg->provedor));
+    cabecalho_v2(s_painel_detalhe, "Detalhe", sub, COL_MUTED);
+
+    // Projeto
+    rotulo_dots(s_painel_detalhe, &font_inter_36, COL_IVORY,
+                reg->projeto[0] ? reg->projeto : "Projeto", 24, 120, 432);
+
+    // Agente e resultado
+    lv_obj_t *l_prov = ui_label(s_painel_detalhe, &font_inter_24, cor_provedor(reg->provedor), nome_provedor(reg->provedor));
+    lv_obj_set_pos(l_prov, 24, 163);
+
+    lv_obj_t *l_res = ui_label(s_painel_detalhe, &font_inter_24, cor_resultado(reg->estado), rotulo_resultado(reg->estado));
+    lv_obj_set_pos(l_res, 170, 163);
+
+    // Horário e Duração
+    char horario[32], duracao[32], info_tempo[80];
+    escrever_hora(horario, sizeof(horario), reg->fim, "%H:%M");
+    if (reg->duracao_s >= 60) {
+        snprintf(duracao, sizeof(duracao), "%um %us", reg->duracao_s / 60, reg->duracao_s % 60);
+    } else if (reg->duracao_s > 0) {
+        snprintf(duracao, sizeof(duracao), "%us", reg->duracao_s);
+    } else {
+        snprintf(duracao, sizeof(duracao), "duração n/d");
+    }
+    snprintf(info_tempo, sizeof(info_tempo), "%s · %s", horario, duracao);
+    lv_obj_t *l_tempo = ui_label(s_painel_detalhe, &font_inter_20, COL_MUTED, info_tempo);
+    lv_obj_set_pos(l_tempo, 24, 195);
+
+    // Divisor
+    ui_divider(s_painel_detalhe, 24, 225, 432);
+
+    // Resumo do que foi feito
+    lv_obj_t *l_resumo_tit = ui_label(s_painel_detalhe, &font_inter_20, COL_MUTED, "Resumo");
+    lv_obj_set_pos(l_resumo_tit, 24, 235);
+
+    const char *txt_resumo = reg->resumo[0] ? reg->resumo : "Nenhum resumo curto informado.";
+    lv_obj_t *lbl_resumo = ui_label(s_painel_detalhe, &font_inter_20, COL_IVORY, txt_resumo);
+    lv_obj_set_pos(lbl_resumo, 24, 260);
+    lv_obj_set_width(lbl_resumo, 432);
+    lv_label_set_long_mode(lbl_resumo, LV_LABEL_LONG_WRAP);
+
+    // Se falhou, exibir motivo da falha
+    if (reg->estado == 2) {
+        ui_divider(s_painel_detalhe, 24, 345, 432);
+
+        lv_obj_t *l_falha_tit = ui_label(s_painel_detalhe, &font_inter_20, COL_RED, "Motivo da falha");
+        lv_obj_set_pos(l_falha_tit, 24, 355);
+
+        const char *txt_falha = reg->motivo_falha[0] ? reg->motivo_falha : "Erro durante a execução do agente.";
+        lv_obj_t *lbl_falha = ui_label(s_painel_detalhe, &font_inter_20, COL_IVORY, txt_falha);
+        lv_obj_set_pos(lbl_falha, 24, 380);
+        lv_obj_set_width(lbl_falha, 432);
+        lv_label_set_long_mode(lbl_falha, LV_LABEL_LONG_WRAP);
+    }
+}
+
+static void ao_clique_item_historico(lv_event_t *e)
+{
+    if (nav_gesture_consumed()) return;
+    uintptr_t idx = (uintptr_t)lv_event_get_user_data(e);
+    if (idx < s_render.total) {
+        hist_ag_abrir_detalhe(&s_render.itens[idx]);
+    }
+}
+
+static void linha_registro(const hist_registro_t *r, unsigned idx)
+{
     lv_obj_t *linha = lv_obj_create(s_lista);
     lv_obj_remove_style_all(linha);
     lv_obj_set_size(linha, 432, 80);
@@ -233,13 +392,22 @@ static void linha_registro(const registro_t *r)
     lv_obj_set_style_radius(linha, 15, 0);
     lv_obj_set_style_border_color(linha, lv_color_hex(COL_DIVIDER), 0);
     lv_obj_set_style_border_width(linha, 1, 0);
+    lv_obj_set_clickable(linha, true);
+    lv_obj_add_event_cb(linha, ao_clique_item_historico, LV_EVENT_CLICKED, (void *)(uintptr_t)idx);
+
     char hora[24];
     escrever_hora(hora, sizeof(hora), r->fim, "%d/%m · %H:%M");
-    lv_obj_set_pos(ui_label(linha, &font_inter_20, r->provedor ? COL_CODEX : COL_AMBER, nomes[r->provedor]), 14, 11);
+    lv_obj_set_pos(ui_label(linha, &font_inter_20, cor_provedor(r->provedor), nome_provedor(r->provedor)), 14, 11);
     lv_obj_t *t = ui_label(linha, &font_inter_20, COL_MUTED, hora);
     lv_obj_align(t, LV_ALIGN_TOP_RIGHT, -14, 11);
-    lv_obj_set_pos(ui_label(linha, &font_inter_20, cores[r->estado], icones[r->estado]), 14, 44);
-    lv_obj_set_pos(ui_label(linha, &font_inter_20, cores[r->estado], desfechos[r->estado]), 43, 44);
+
+    lv_obj_set_pos(ui_label(linha, &font_inter_20, cor_resultado(r->estado), icone_resultado(r->estado)), 14, 44);
+    char texto_res[64];
+    snprintf(texto_res, sizeof(texto_res), "Sessão %s", rotulo_resultado(r->estado));
+    lv_obj_set_pos(ui_label(linha, &font_inter_20, cor_resultado(r->estado), texto_res), 43, 44);
+
+    lv_obj_t *ch = ui_label(linha, &font_inter_20, COL_MUTED, LV_SYMBOL_RIGHT);
+    lv_obj_align(ch, LV_ALIGN_RIGHT_MID, -14, 12);
 }
 
 static void renderizar(time_t agora, bool online)
@@ -259,16 +427,29 @@ static void renderizar(time_t agora, bool online)
     escrever_hora(hora, sizeof(hora), s_render.gerado, "%d/%m · %H:%M");
     snprintf(label, sizeof(label), "Última atualização: %s", hora);
     lv_label_set_text(s_atualizado, label);
+
+    bool tem_sd = sdcard_is_mounted();
+    unsigned limite_exibicao = tem_sd ? CAPACIDADE : 10;
     unsigned visiveis = 0;
+
     for (unsigned i = 0; i < s_render.total; i++) {
-        const registro_t *r = &s_render.itens[i];
-        if (na_janela(r->fim, agora)) { linha_registro(r); visiveis++; }
+        const hist_registro_t *r = &s_render.itens[i];
+        if (na_janela(r->fim, agora)) {
+            if (visiveis < limite_exibicao) {
+                linha_registro(r, i);
+            }
+            visiveis++;
+        }
     }
-    if (s_render.parcial || !online) {
+
+    if (!tem_sd) {
+        lv_label_set_text(s_status, "Sem microSD · últimas 10 sessões");
+    } else if (s_render.parcial || !online) {
         lv_label_set_text(s_status, s_render.parcial ? "Histórico parcial" : "Último histórico recebido");
     } else {
         lv_label_set_text(s_status, visiveis ? "Últimas 24 h" : "Nenhuma atividade nas últimas 24 h");
     }
+
     if (visiveis && rolagem > 0) {
         lv_obj_update_layout(s_lista);
         lv_obj_scroll_to_y(s_lista, rolagem, LV_ANIM_OFF);
@@ -313,6 +494,7 @@ void hist_ag_tick(void)
 
 void hist_ag_fechar(void)
 {
+    descartar_detalhe();
     if (!s_painel) return;
     nav_pop_back(hist_ag_fechar);
     lv_obj_delete(s_painel);
@@ -325,6 +507,7 @@ void hist_ag_fechar(void)
 void hist_ag_abrir(void)
 {
     if (s_painel) return;
+    descartar_detalhe();
     s_painel = ui_panel_fullscreen(lv_layer_top());
     lv_obj_set_clickable(s_painel, true);
     lv_obj_set_scrollable(s_painel, false);
@@ -346,14 +529,34 @@ void hist_ag_abrir(void)
     hist_ag_tick();
 }
 
+unsigned hist_ag_ultimas_encerradas(hist_registro_t *dst, unsigned max_itens)
+{
+    if (!dst || !max_itens || !s_lock) return 0;
+    unsigned coletados = 0;
+    time_t agora = net_time_synced() ? time(NULL) : 0;
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    const snapshot_t *src = &s_cache;
+#ifdef CONFIG_APP_DEV_TOOLS
+    if (s_previa.gerado) src = &s_previa;
+#endif
+    for (unsigned i = 0; i < src->total && coletados < max_itens && coletados < 10; i++) {
+        if (!agora || na_janela(src->itens[i].fim, agora)) {
+            dst[coletados++] = src->itens[i];
+        }
+    }
+    xSemaphoreGive(s_lock);
+    return coletados;
+}
+
 #ifdef CONFIG_APP_DEV_TOOLS
 bool hist_ag_teste(void)
 {
     static const char *const bom =
         "{\"v\":1,\"generated_at\":1800000000,\"partial\":false,\"records\":["
-        "{\"id\":\"000000000000000000000001\",\"provider\":\"claude\",\"state\":\"done\",\"ended_at\":1799999000},"
-        "{\"id\":\"000000000000000000000002\",\"provider\":\"claude\",\"state\":\"done\",\"ended_at\":1799999100},"
-        "{\"id\":\"000000000000000000000003\",\"provider\":\"codex\",\"state\":\"error\",\"ended_at\":1799999900}]}";
+        "{\"id\":\"000000000000000000000001\",\"provider\":\"claude\",\"state\":\"done\",\"ended_at\":1799999000,\"project\":\"Bento\",\"summary\":\"Concluiu refatoracao\",\"duration_s\":120},"
+        "{\"id\":\"000000000000000000000002\",\"provider\":\"claude\",\"state\":\"interrupted\",\"ended_at\":1799999100,\"project\":\"Lumen\",\"summary\":\"Cancelado pelo usuario\",\"duration_s\":45},"
+        "{\"id\":\"000000000000000000000003\",\"provider\":\"codex\",\"state\":\"error\",\"ended_at\":1799999900,\"project\":\"Backend\",\"summary\":\"Tentativa de build\",\"failure_reason\":\"Timeout no teste\"}]}";
     snapshot_t *s = heap_caps_calloc(1, sizeof(*s), MALLOC_CAP_SPIRAM);
     if (!s) return false;
     bool ok = ler(bom, s) && s->total == 3 && s->itens[0].estado == 2 &&
@@ -375,12 +578,28 @@ void hist_ag_previa(void)
 {
     hist_ag_fechar();
     time_t agora = time(NULL);
-    if (agora < DATA_MINIMA) return;
+    if (agora < DATA_MINIMA) agora = 1800000000;
     s_previa.gerado = agora;
     s_previa.total = 3;
-    s_previa.itens[0] = (registro_t){.fim = agora - 120, .provedor = 0, .estado = 0};
-    s_previa.itens[1] = (registro_t){.fim = agora - 600, .provedor = 1, .estado = 2};
-    s_previa.itens[2] = (registro_t){.fim = agora - 1800, .provedor = 0, .estado = 0};
+
+    s_previa.itens[0] = (hist_registro_t){
+        .fim = agora - 120, .duracao_s = 240, .provedor = 0, .estado = 0,
+        .projeto = "Bento", .resumo = "Refatorou firmware e historico de 24h", .motivo_falha = ""
+    };
+    strlcpy(s_previa.itens[0].id, "000000000000000000000001", sizeof(s_previa.itens[0].id));
+
+    s_previa.itens[1] = (hist_registro_t){
+        .fim = agora - 600, .duracao_s = 95, .provedor = 1, .estado = 2,
+        .projeto = "Lumen", .resumo = "Compilação de release", .motivo_falha = "Falha no linking de dependências"
+    };
+    strlcpy(s_previa.itens[1].id, "000000000000000000000002", sizeof(s_previa.itens[1].id));
+
+    s_previa.itens[2] = (hist_registro_t){
+        .fim = agora - 1800, .duracao_s = 30, .provedor = 2, .estado = 1,
+        .projeto = "Docs", .resumo = "Pesquisa e revisão", .motivo_falha = ""
+    };
+    strlcpy(s_previa.itens[2].id, "000000000000000000000003", sizeof(s_previa.itens[2].id));
+
     hist_ag_abrir();
 }
 #endif
