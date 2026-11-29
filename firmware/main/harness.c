@@ -29,6 +29,7 @@
 #include "extras.h"
 #include "fonts.h"
 #include "hub.h"
+#include "historico_agentes.h"
 #include "nav.h"
 #include "agenda_ui.h"
 #include "crypto_box.h"
@@ -843,8 +844,20 @@ static void handle_line(const char *line)
         bento_showcase_set(x1, (bento_face_state_t)y1);
         bsp_display_unlock();
         usj_printf("OK bento %d %d %s\n", x1, y1, bento_character_name(x1));
+    } else if (!strcmp(line, "agent_history selftest")) {
+        usj_printf(hist_ag_teste() ? "OK agent_history selftest\n" : "FAIL agent_history selftest\n");
     } else if (strncmp(line, "ui ", 3) == 0) {
         const char *m = line + 3;
+        if (!strcmp(m, "agent_history_preview")) {
+            bsp_display_lock(-1);
+            fechar_telas_de_previa();
+            ui_set_preview(UI_PREVIEW_IDLE);
+            nav_goto(NAV_AGENTES);
+            hist_ag_previa();
+            bsp_display_unlock();
+            usj_printf("OK ui agent_history_preview\n");
+            return;
+        }
         if (strncmp(m, "agent ", 6) == 0) {
             // ui agent <claude|codex|antigravity> <modelo>|<esforço>
             char buf[96];

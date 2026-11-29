@@ -111,6 +111,8 @@ bool hub_approval_gate_allows(bool dangerous, int held_ms);
 
 lv_obj_t *hub_faixa_agentes(lv_obj_t *pai, int x, int y, int largura);
 bool hub_atualizar_faixa(lv_obj_t *faixa);
+// Ordem: Claude, Codex e Antigravity. False quando a fonte está indisponível.
+bool hub_contar_trabalhando(unsigned contagem[3]);
 #ifdef CONFIG_APP_DEV_TOOLS
 void hub_preview_agentes(unsigned quantidade);
 void hub_preview_agente(unsigned agente, const char *modelo, const char *esforco);

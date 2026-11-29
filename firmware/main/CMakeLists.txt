@@ -4,7 +4,7 @@ if(CONFIG_APP_DEV_TOOLS)
 endif()
 
 idf_component_register(
-    SRCS "main.c" "ui_common.c" "audio.c" "battery.c" "net.c" "ai.c" "wifi_ui.c" "tasks_ui.c" "memory.c" "alarms.c" "weather.c" "portal.c" "sdcard_store.c" "hub.c" "extras.c" "notif_ui.c" "settings_ui.c" ${fontes_dev} "persist.c" "http_util.c" "util.c" "crypto_box.c" "mqtt_link.c" "nav.c" "agenda_ui.c" "lv_mem_psram.c"
+    SRCS "main.c" "ui_common.c" "audio.c" "battery.c" "net.c" "ai.c" "wifi_ui.c" "tasks_ui.c" "memory.c" "alarms.c" "weather.c" "portal.c" "sdcard_store.c" "hub.c" "extras.c" "notif_ui.c" "settings_ui.c" ${fontes_dev} "persist.c" "http_util.c" "util.c" "crypto_box.c" "mqtt_link.c" "nav.c" "agenda_ui.c" "descanso_eco.c" "historico_agentes.c" "lv_mem_psram.c"
          "fonts/font_inter_20.c" "fonts/font_inter_24.c"
          "fonts/font_inter_36.c" "fonts/font_inter_80.c"
          "bento/bento_ui.cpp"

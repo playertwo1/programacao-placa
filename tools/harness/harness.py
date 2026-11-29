@@ -307,6 +307,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers.add_parser("mqtt", help="Executa o autoteste MQTT").add_argument("action", choices=("selftest",))
     subparsers.add_parser("ping", help="Send !ping and verify pong response")
+    subparsers.add_parser("agent-history-test", help="Verifica o parser, corte e envelope de histórico")
 
     tap_p = subparsers.add_parser("tap", help="Send !tap x y [ms]")
     tap_p.add_argument("x", type=int, help="X coordinate")
@@ -351,7 +352,7 @@ def build_parser() -> argparse.ArgumentParser:
     ui_p = subparsers.add_parser("ui", help="Send !ui <mode> to force or reset UI mode")
     ui_p.add_argument(
         "mode",
-        choices=("idle", "listening", "thinking", "speaking", "tasks", "task_added", "reminder", "alarms", "sd_info", "usage", "usage_forecast_preview", "agents_preview", "agents_multi_preview", "agents_chat_preview", "agents_usage_preview", "agent_turn", "agent_approve", "needs_you_question", "needs_you_permission", "needs_you_pc_only", "needs_you_private", "agentes", "agenda", "history", "pair", "notif", "settings", "err_wifi", "err_ai", "err_limit", "page", "auto"),
+        choices=("idle", "listening", "thinking", "speaking", "tasks", "task_added", "reminder", "alarms", "sd_info", "usage", "usage_forecast_preview", "agents_preview", "agents_multi_preview", "agents_chat_preview", "agents_usage_preview", "agent_turn", "agent_approve", "needs_you_question", "needs_you_permission", "needs_you_pc_only", "needs_you_private", "agentes", "agenda", "history", "agent_history_preview", "pair", "notif", "settings", "err_wifi", "err_ai", "err_limit", "page", "auto"),
         help="Target UI mode ('page' precisa do numero 0-5)",
     )
     ui_p.add_argument("pagina", nargs="?", type=int, choices=range(6), metavar="0-5", help="Pagina para 'ui page': 0 Uso, 1 Agentes, 2 Descanso, 3 Tarefas, 4 Alarmes, 5 Agenda")
@@ -418,6 +419,10 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "swipe":
             send_command(ser, f"!swipe {args.x1} {args.y1} {args.x2} {args.y2} {args.ms}")
             print(expect_ok(ser, "OK swipe ", args.timeout))
+        elif args.command == "agent-history-test":
+            send_command(ser, "!h agent_history selftest")
+            print(expect_ok(ser, "OK agent_history selftest", args.timeout))
+
         elif args.command == "snap":
             print(cmd_snap(ser, args.output, args.timeout))
         elif args.command == "sd":
