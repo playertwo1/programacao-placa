@@ -126,13 +126,21 @@ static void on_task_msg(const char *topic_id, const char *key, const char *paylo
         cJSON *pl = j ? cJSON_GetObjectItem(j, "payload") : NULL;
         const char *eid = j ? cJSON_GetStringValue(cJSON_GetObjectItem(j, "entity_id")) : NULL;
         const char *txt = pl ? cJSON_GetStringValue(cJSON_GetObjectItem(pl, "text")) : NULL;
+        const char *desc = pl ? cJSON_GetStringValue(cJSON_GetObjectItem(pl, "description")) : NULL;
         cJSON *due = pl ? cJSON_GetObjectItem(pl, "due_ts") : NULL;
+        cJSON *rem = pl ? cJSON_GetObjectItem(pl, "reminder") : NULL;
+        cJSON *rep = pl ? cJSON_GetObjectItem(pl, "repeat") : NULL;
         cJSON *ua = j ? cJSON_GetObjectItem(j, "updated_at") : NULL;
         const char *uid = (eid && eid[0]) ? eid : topic_id;
         if (txt && txt[0] && strlen(uid) < 40) {
-            tasks_upsert_remote(uid, txt, cJSON_IsTrue(cJSON_GetObjectItem(pl, "done")),
-                                cJSON_IsNumber(due) ? (int64_t)due->valuedouble : 0,
-                                cJSON_IsNumber(ua) ? (int64_t)ua->valuedouble : 0);
+            // Campo ausente = o outro produto nao conhece: mantem o valor local (-1)
+            int lembrete = cJSON_IsBool(rem) ? cJSON_IsTrue(rem) : -1;
+            int repeticao = (cJSON_IsNumber(rep) && rep->valueint >= TASK_REC_NONE && rep->valueint <= TASK_REC_MONTHLY)
+                                ? rep->valueint : -1;
+            tasks_upsert_remote_full(uid, txt, desc, cJSON_IsTrue(cJSON_GetObjectItem(pl, "done")),
+                                     cJSON_IsNumber(due) ? (int64_t)due->valuedouble : 0, lembrete, repeticao,
+                                     cJSON_IsNumber(ua) ? (int64_t)ua->valuedouble : 0,
+                                     cJSON_IsTrue(cJSON_GetObjectItem(pl, "conflict")));
             s_rx++;
         }
         cJSON_Delete(j);
@@ -161,15 +169,24 @@ static void on_agenda_msg(const char *topic_id, const char *key, const char *pay
             cJSON *st = cJSON_GetObjectItem(pl, "start_ts");
             cJSON *et = cJSON_GetObjectItem(pl, "end_ts");
             cJSON *lm = cJSON_GetObjectItem(pl, "lead_time_min");
+            cJSON *un = cJSON_GetObjectItem(pl, "until_ts");
             cJSON *ua = j ? cJSON_GetObjectItem(j, "updated_at") : NULL;
+            int64_t exd[AGENDA_EXDATE_MAX];
+            int exn = 0;
+            const cJSON *x;
+            cJSON_ArrayForEach(x, cJSON_GetObjectItem(pl, "exdates")) {
+                if (exn < AGENDA_EXDATE_MAX && cJSON_IsNumber(x) && x->valuedouble > 0) exd[exn++] = (int64_t)x->valuedouble;
+            }
 
             if (title && title[0]) {
                 agenda_upsert_remote(uid, title, desc ? desc : "",
                                      cJSON_IsNumber(st) ? (int64_t)st->valuedouble : 0,
                                      cJSON_IsNumber(et) ? (int64_t)et->valuedouble : 0,
-                                     cJSON_IsNumber(lm) ? lm->valueint : 0,
+                                     cJSON_IsNumber(lm) ? lm->valueint : AGENDA_LEAD_KEEP,
                                      cal ? cal : "principal",
                                      rec ? rec : "",
+                                     cJSON_IsNumber(un) ? (int64_t)un->valuedouble : 0,
+                                     exd, exn,
                                      cJSON_IsNumber(ua) ? (int64_t)ua->valuedouble : 0);
                 s_rx++;
             }
@@ -184,7 +201,8 @@ static void on_conflict_msg(const char *key, const char *payload, size_t len)
     char *plain = heap_caps_malloc(len + 1, MALLOC_CAP_SPIRAM);
     if (!plain) return;
     char from[16] = "";
-    if (sm_open(key, payload, plain, len + 1, from, sizeof(from))) {
+    // A placa ignora o proprio aviso de conflito (ela tambem assina este topico)
+    if (sm_open(key, payload, plain, len + 1, from, sizeof(from)) && strcmp(from, "placa") != 0) {
         cJSON *j = cJSON_Parse(plain);
         if (j) {
             const char *etype = cJSON_GetStringValue(cJSON_GetObjectItem(j, "entity_type"));

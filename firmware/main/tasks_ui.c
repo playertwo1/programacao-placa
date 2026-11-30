@@ -29,7 +29,8 @@ typedef struct {
     bool done;
     int64_t due_ts;
     int64_t updated_at;  // s Unix da ultima mudanca de conteudo (LWW)
-    bool reminder;      // lembrete ativo quando tem data/hora
+    int64_t synced_at;   // updated_at da ultima versao sincronizada com o broker (base de conflito)
+    bool reminder;     // lembrete ativo quando tem data/hora
     task_repeat_t rep;  // regra de recorrência
     bool conflict;      // em conflito de versão sincronizada
     bool notified;      // já tocou nesta ocorrência
@@ -100,6 +101,7 @@ static void on_save_timer(void)
         cJSON_AddNumberToObject(it, "d", s_tasks[i].done ? 1 : 0);
         if (s_tasks[i].due_ts > 0) cJSON_AddNumberToObject(it, "due", (double)s_tasks[i].due_ts);
         if (s_tasks[i].updated_at > 0) cJSON_AddNumberToObject(it, "ua", (double)s_tasks[i].updated_at);
+        if (s_tasks[i].synced_at > 0) cJSON_AddNumberToObject(it, "sa", (double)s_tasks[i].synced_at);
         if (s_tasks[i].notified) cJSON_AddNumberToObject(it, "not", 1);
         if (s_tasks[i].reminder) cJSON_AddNumberToObject(it, "rem", 1);
         if (s_tasks[i].rep != TASK_REC_NONE) cJSON_AddNumberToObject(it, "rep", (int)s_tasks[i].rep);
@@ -153,6 +155,7 @@ static void load_tasks_json(const char *json, bool *need_save)
             cJSON *cnf = cJSON_GetObjectItem(it, "cnf");
             cJSON *sf = cJSON_GetObjectItem(it, "sf");
             cJSON *ua = cJSON_GetObjectItem(it, "ua");
+            cJSON *sa = cJSON_GetObjectItem(it, "sa");
             if (t && t[0]) {
                 uint32_t tid = (cJSON_IsNumber(id) && id->valuedouble >= 1)
                                    ? (uint32_t)id->valuedouble
@@ -179,6 +182,9 @@ static void load_tasks_json(const char *json, bool *need_save)
                 s_tasks[s_count].rep = cJSON_IsNumber(rep) ? (task_repeat_t)rep->valueint : TASK_REC_NONE;
                 s_tasks[s_count].conflict = cJSON_IsNumber(cnf) && cnf->valueint != 0;
                 s_tasks[s_count].sync_flags = cJSON_IsNumber(sf) ? (uint8_t)sf->valueint & (TASK_SYNC_MQTT | TASK_PUBLISHED) : 0;
+                if (cJSON_IsNumber(sa)) s_tasks[s_count].synced_at = (int64_t)sa->valuedouble;
+                else if (s_tasks[s_count].sync_flags & TASK_SYNC_MQTT) s_tasks[s_count].synced_at = s_tasks[s_count].updated_at;  // gravado antes da base existir
+                else s_tasks[s_count].synced_at = 0;
                 strlcpy(s_tasks[s_count].title, t, sizeof(s_tasks[s_count].title));
                 if (dsc) {
                     strlcpy(s_tasks[s_count].desc, dsc, sizeof(s_tasks[s_count].desc));
@@ -344,6 +350,103 @@ static bool is_digits_only(const char *s)
     return true;
 }
 
+static int days_in_month(int year, int mon)  // year = tm_year, mon = 0..11
+{
+    static const int dim[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    int y = year + 1900;
+    if (mon == 1 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0)) return 29;
+    return dim[mon];
+}
+
+// Próxima ocorrência estritamente depois de max(due, now), mantendo hora:minuto locais. 0 se falhar.
+static int64_t next_due_ts(int64_t due, task_repeat_t rep, int64_t now)
+{
+    int64_t base = due > now ? due : now;
+    time_t t0 = (time_t)due;
+    struct tm src;
+    localtime_r(&t0, &src);
+    int step = (rep == TASK_REC_WEEKLY) ? 7 : 1;
+    int first = 0, last = 16;
+    if (rep == TASK_REC_MONTHLY) {
+        last = 1200;
+    } else if (base > due) {
+        first = (int)((base - due) / 86400 / step) - 1;  // pula os períodos já vencidos
+        if (first < 0) first = 0;
+        last = first + 16;
+    }
+    for (int n = first; n < last; n++) {
+        struct tm c = src;
+        if (rep == TASK_REC_MONTHLY) {
+            int m = src.tm_mon + n + 1;
+            c.tm_year = src.tm_year + m / 12;
+            c.tm_mon = m % 12;
+            int dim = days_in_month(c.tm_year, c.tm_mon);
+            c.tm_mday = src.tm_mday > dim ? dim : src.tm_mday;
+        } else {
+            c.tm_mday = src.tm_mday + (n + 1) * step;
+        }
+        c.tm_isdst = -1;
+        time_t ct = mktime(&c);  // normaliza (também tm_wday)
+        if (ct == (time_t)-1 || (int64_t)ct <= base) continue;
+        if (rep == TASK_REC_WEEKDAYS && (c.tm_wday == 0 || c.tm_wday == 6)) continue;
+        if (rep == TASK_REC_WEEKENDS && c.tm_wday != 0 && c.tm_wday != 6) continue;
+        return (int64_t)ct;
+    }
+    return 0;
+}
+
+// Tarefa recorrente concluída: a atual fica como histórico (sem repetição) e nasce uma nova pendente.
+// Chamar com s_lock tomado, logo depois de marcar t->done.
+static void spawn_next_recurrence(task_item_t *t)
+{
+    if (t->rep == TASK_REC_NONE || t->due_ts <= 0) return;
+    if (s_count >= MAX_TASKS) {
+        ESP_LOGW(TAG, "tarefas cheias: recorrência de '%s' não gerou a próxima", t->title);
+        return;
+    }
+    int64_t next = next_due_ts(t->due_ts, t->rep, (int64_t)time(NULL));
+    if (next <= 0) {
+        ESP_LOGW(TAG, "recorrência de '%s': sem próxima data", t->title);
+        return;
+    }
+    task_item_t *n = &s_tasks[s_count];
+    memset(n, 0, sizeof(*n));
+    n->id = s_next_id++;
+    make_uid(n->uid, sizeof(n->uid));
+    strlcpy(n->title, t->title, sizeof(n->title));
+    strlcpy(n->desc, t->desc, sizeof(n->desc));
+    n->due_ts = next;
+    n->reminder = t->reminder;
+    n->rep = t->rep;
+    touch(n);
+    s_count++;
+    t->rep = TASK_REC_NONE;
+    touch(t);
+}
+
+int tasks_list_due(int64_t from_ts, int64_t to_ts, task_brief_t *out, int max)
+{
+    if (!s_lock || !out || max <= 0) return 0;
+    int n = 0;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (int i = 0; i < s_count; i++) {
+        const task_item_t *t = &s_tasks[i];
+        if (t->done || t->due_ts <= 0 || t->due_ts < from_ts || t->due_ts > to_ts) continue;
+        int pos = n;  // inserção ordenada por due_ts (estável)
+        while (pos > 0 && out[pos - 1].due_ts > t->due_ts) pos--;
+        if (pos >= max) continue;
+        int last = (n < max) ? n : max - 1;
+        for (int k = last; k > pos; k--) out[k] = out[k - 1];
+        out[pos].id = t->id;
+        strlcpy(out[pos].title, t->title, sizeof(out[pos].title));
+        out[pos].due_ts = t->due_ts;
+        out[pos].reminder = t->reminder;
+        if (n < max) n++;
+    }
+    xSemaphoreGive(s_lock);
+    return n;
+}
+
 bool tasks_complete_match(const char *query, char *matched_title, size_t len)
 {
     if (matched_title && len > 0) matched_title[0] = '\0';
@@ -373,8 +476,10 @@ bool tasks_complete_match(const char *query, char *matched_title, size_t len)
         }
     }
     if (hit >= 0) {
+        bool was_done = s_tasks[hit].done;
         s_tasks[hit].done = true;
         touch(&s_tasks[hit]);
+        if (!was_done) spawn_next_recurrence(&s_tasks[hit]);
         if (matched_title && len > 0) strlcpy(matched_title, s_tasks[hit].title, len);
         s_ui_dirty = true;
     }
@@ -472,9 +577,11 @@ bool tasks_complete_id(uint32_t id)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     for (int i = 0; i < s_count; i++) {
         if (s_tasks[i].id == id) {
+            bool was_done = s_tasks[i].done;
             s_tasks[i].done = true;
             s_tasks[i].notified = true;
             touch(&s_tasks[i]);
+            if (!was_done) spawn_next_recurrence(&s_tasks[i]);
             s_ui_dirty = true;
             hit = true;
             break;
@@ -504,8 +611,20 @@ bool tasks_reopen_id(uint32_t id)
     return hit;
 }
 
+// Copia a versão remota para a tarefa; campo ausente (desc NULL, reminder/rep -1) mantém o valor local.
+static void apply_remote_fields(task_item_t *t, const char *title, const char *desc, bool done,
+                                int64_t due_ts, int reminder, int rep)
+{
+    strlcpy(t->title, title, sizeof(t->title));
+    if (desc) strlcpy(t->desc, desc, sizeof(t->desc));
+    t->done = done;
+    t->due_ts = due_ts > 0 ? due_ts : 0;
+    if (reminder >= 0) t->reminder = reminder != 0;
+    if (rep >= 0) t->rep = (rep <= (int)TASK_REC_MONTHLY) ? (task_repeat_t)rep : TASK_REC_NONE;
+}
+
 bool tasks_upsert_remote_full(const char *uid, const char *title, const char *desc, bool done,
-                              int64_t due_ts, bool reminder, task_repeat_t rep, int64_t updated_at, bool has_conflict)
+                              int64_t due_ts, int reminder, int rep, int64_t updated_at, bool has_conflict)
 {
     if (!s_lock || !uid || !uid[0] || !title || !title[0]) return false;
     while (*title == ' ') title++;
@@ -525,26 +644,29 @@ bool tasks_upsert_remote_full(const char *uid, const char *title, const char *de
     }
     if (idx >= 0) {
         task_item_t *t = &s_tasks[idx];
-        // Conflito de versão: se havia edição local pendente de envio e chega versão remota concorrente,
-        // o Bento mantém a versão sincronizada mais recente e marca conflito para "Revisar no Segunda Mente ou Lumen".
+        // Edição local pendente de envio, com base sincronizada conhecida:
+        //  - remota <= base: o broker reentregou a versão retida antiga; ignora e mantém a edição local;
+        //  - remota > base: edição concorrente real; marca conflito e mantém a versão mais recente (Bento).
+        // Sem base (nunca sincronizou) cai no LWW padrão abaixo, sem conflito.
         bool local_pending = !(t->sync_flags & TASK_SYNC_MQTT);
-        if (local_pending && updated_at != t->updated_at) {
-            t->conflict = true;
-            // Mantém a versão remota mais recente conforme contrato Bento
-            if (updated_at > t->updated_at) {
-                strlcpy(t->title, title, sizeof(t->title));
-                if (desc) strlcpy(t->desc, desc, sizeof(t->desc));
-                t->done = done;
-                t->due_ts = due_ts > 0 ? due_ts : 0;
-                t->reminder = reminder;
-                t->rep = rep;
-                t->updated_at = updated_at;
-                t->sync_flags = TASK_SYNC_MQTT | TASK_PUBLISHED;
+        if (local_pending && t->synced_at > 0) {
+            if (updated_at <= t->synced_at) {
+                xSemaphoreGive(s_lock);
+                return false;
             }
-            s_ui_dirty = true;
-            xSemaphoreGive(s_lock);
-            schedule_save();
-            return true;
+            if (updated_at != t->updated_at) {
+                t->conflict = true;
+                if (updated_at > t->updated_at) {
+                    apply_remote_fields(t, title, desc, done, due_ts, reminder, rep);
+                    t->updated_at = updated_at;
+                    t->synced_at = updated_at;
+                    t->sync_flags = TASK_SYNC_MQTT | TASK_PUBLISHED;
+                }
+                s_ui_dirty = true;
+                xSemaphoreGive(s_lock);
+                schedule_save();
+                return true;
+            }
         }
 
         // Sem conflito concorrente: regra LWW padrão
@@ -554,12 +676,7 @@ bool tasks_upsert_remote_full(const char *uid, const char *title, const char *de
             xSemaphoreGive(s_lock);
             return false;
         }
-        strlcpy(t->title, title, sizeof(t->title));
-        if (desc) strlcpy(t->desc, desc, sizeof(t->desc));
-        t->done = done;
-        t->due_ts = due_ts > 0 ? due_ts : 0;
-        t->reminder = reminder;
-        t->rep = rep;
+        apply_remote_fields(t, title, desc, done, due_ts, reminder, rep);
         t->conflict = has_conflict;
         if (done) t->notified = true;
         else if (t->due_ts > (int64_t)time(NULL)) t->notified = false;
@@ -571,29 +688,22 @@ bool tasks_upsert_remote_full(const char *uid, const char *title, const char *de
         task_item_t *t = &s_tasks[s_count++];
         t->id = s_next_id++;
         strlcpy(t->uid, uid, sizeof(t->uid));
-        strlcpy(t->title, title, sizeof(t->title));
-        if (desc) strlcpy(t->desc, desc, sizeof(t->desc));
-        else t->desc[0] = '\0';
-        t->done = done;
-        t->due_ts = due_ts > 0 ? due_ts : 0;
-        t->reminder = reminder;
-        t->rep = rep;
+        t->desc[0] = '\0';
+        t->reminder = due_ts > 0;
+        t->rep = TASK_REC_NONE;
+        apply_remote_fields(t, title, desc, done, due_ts, reminder, rep);
         t->conflict = has_conflict;
         t->notified = done;
         idx = s_count - 1;
     }
     s_tasks[idx].updated_at = updated_at;
+    s_tasks[idx].synced_at = updated_at;
     s_tasks[idx].sync_flags = TASK_SYNC_MQTT | TASK_PUBLISHED;
     s_tasks[idx].seen = true;
     s_ui_dirty = true;
     xSemaphoreGive(s_lock);
     schedule_save();
     return true;
-}
-
-bool tasks_upsert_remote(const char *uid, const char *title, bool done, int64_t due_ts, int64_t updated_at)
-{
-    return tasks_upsert_remote_full(uid, title, NULL, done, due_ts, (due_ts > 0), TASK_REC_NONE, updated_at, false);
 }
 
 bool tasks_delete_remote(const char *uid)
@@ -738,6 +848,10 @@ void tasks_mark_published(const char *uid)
     for (int i = 0; i < s_count; i++) {
         if (strcmp(s_tasks[i].uid, uid) == 0) {
             s_tasks[i].sync_flags |= TASK_PUBLISHED;
+            // só vira base se não foi editada depois de ser enviada (touch() limpa TASK_SYNC_MQTT)
+            if (s_tasks[i].sync_flags & TASK_SYNC_MQTT) {
+                s_tasks[i].synced_at = s_tasks[i].updated_at;  // a versão publicada vira a base
+            }
             break;
         }
     }

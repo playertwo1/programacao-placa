@@ -595,10 +595,10 @@ static void handle_line(const char *line)
             usj_printf("%s hmac panico\n", vetores & 2 ? "OK" : "FAIL");
             // LWW em tarefa temporaria: remoto mais novo vence, empate/velho mantem o local.
             const char *uid = "selftest-lww";
-            tasks_upsert_remote(uid, "lww base", false, 0, 1000);
-            bool a = !tasks_upsert_remote(uid, "lww velho", false, 0, 900);
-            bool b = !tasks_upsert_remote(uid, "lww empate", false, 0, 1000);
-            bool c = tasks_upsert_remote(uid, "lww novo", true, 0, 1100);
+            tasks_upsert_remote_full(uid, "lww base", NULL, false, 0, -1, -1, 1000, false);
+            bool a = !tasks_upsert_remote_full(uid, "lww velho", NULL, false, 0, -1, -1, 900, false);
+            bool b = !tasks_upsert_remote_full(uid, "lww empate", NULL, false, 0, -1, -1, 1000, false);
+            bool c = tasks_upsert_remote_full(uid, "lww novo", NULL, true, 0, -1, -1, 1100, false);
             usj_printf("%s lww velho=%d empate=%d novo=%d\n", (a && b && c) ? "OK" : "FAIL", a, b, c);
             bool d = tasks_delete_remote(uid) && !tasks_delete_remote(uid);
             usj_printf("%s apagar remoto sem tombstone (tomb=%d)\n",

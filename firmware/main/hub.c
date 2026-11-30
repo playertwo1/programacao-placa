@@ -201,7 +201,17 @@ static EXT_RAM_BSS_ATTR hub_mqtt_dados_t s_mqtt;
 static EXT_RAM_BSS_ATTR int64_t s_lan_us;
 // Presenca retida do Lumen: -1 nunca recebida, 0 offline, 1 online (sob s_lock).
 static int s_presenca = -1;
-static bool s_reconectado_lumen = false;
+// Protege fila de encerro, lista de sessoes vistas e s_reconectado_lumen (HTTP/MQTT/LVGL).
+static portMUX_TYPE s_encerro_mux = portMUX_INITIALIZER_UNLOCKED;
+// true ate o 1o snapshot real apos boot/(re)conexao: sessoes encerradas so vao ao historico.
+static bool s_reconectado_lumen = true;
+
+static void encerro_primeiro_snapshot_ok(void)
+{
+    taskENTER_CRITICAL(&s_encerro_mux);
+    s_reconectado_lumen = false;
+    taskEXIT_CRITICAL(&s_encerro_mux);
+}
 
 typedef enum { FONTE_NENHUMA, FONTE_LAN, FONTE_MQTT } fonte_t;
 
@@ -233,12 +243,14 @@ void hub_lumen_presenca(bool online)
 {
     if (!s_lock) return;
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (!s_presenca && online) {
+    int nova = online ? 1 : 0;
+    if (s_presenca != nova) {
+        // Qualquer mudanca de presenca: o proximo snapshot real vira so historico
+        taskENTER_CRITICAL(&s_encerro_mux);
         s_reconectado_lumen = true;
-    } else if (!online) {
-        s_reconectado_lumen = false;
+        taskEXIT_CRITICAL(&s_encerro_mux);
     }
-    s_presenca = online ? 1 : 0;
+    s_presenca = nova;
     if (!online) s_mqtt.recebidos = 0;
     xSemaphoreGive(s_lock);
 }
@@ -488,12 +500,14 @@ static struct {
     uint8_t estado_final;
     bool encerrada;
 } s_sessoes_rastreadas[SESSAO_SEEN_MAX];
-static uint8_t s_sessoes_count = 0;
+static uint8_t s_sessoes_count = 0;   // entradas validas (ate SESSAO_SEEN_MAX)
+static uint8_t s_sessoes_wr = 0;      // proxima posicao a escrever (anel)
 
 static nav_page_t s_nav_anterior_anim = NAV_DESCANSO;
 static bool s_anim_em_curso = false;
 
-static bool sessao_ja_encerrada(const char *session_id)
+// Chamar so com s_encerro_mux tomado.
+static bool sessao_ja_encerrada_locked(const char *session_id)
 {
     if (!session_id || !session_id[0]) return false;
     for (uint8_t i = 0; i < s_sessoes_count; i++) {
@@ -504,7 +518,8 @@ static bool sessao_ja_encerrada(const char *session_id)
     return false;
 }
 
-static void registrar_sessao_encerrada(const char *session_id, uint8_t prov, uint8_t estado)
+// Chamar so com s_encerro_mux tomado. Anel: cheio, sobrescreve a mais antiga.
+static void registrar_sessao_encerrada_locked(const char *session_id, uint8_t prov, uint8_t estado)
 {
     if (!session_id || !session_id[0]) return;
     for (uint8_t i = 0; i < s_sessoes_count; i++) {
@@ -514,24 +529,25 @@ static void registrar_sessao_encerrada(const char *session_id, uint8_t prov, uin
             return;
         }
     }
-    if (s_sessoes_count < SESSAO_SEEN_MAX) {
-        strlcpy(s_sessoes_rastreadas[s_sessoes_count].session_id, session_id, sizeof(s_sessoes_rastreadas[0].session_id));
-        s_sessoes_rastreadas[s_sessoes_count].provedor = prov;
-        s_sessoes_rastreadas[s_sessoes_count].estado_final = estado;
-        s_sessoes_rastreadas[s_sessoes_count].encerrada = true;
-        s_sessoes_count++;
-    }
+    strlcpy(s_sessoes_rastreadas[s_sessoes_wr].session_id, session_id, sizeof(s_sessoes_rastreadas[0].session_id));
+    s_sessoes_rastreadas[s_sessoes_wr].provedor = prov;
+    s_sessoes_rastreadas[s_sessoes_wr].estado_final = estado;
+    s_sessoes_rastreadas[s_sessoes_wr].encerrada = true;
+    s_sessoes_wr = (s_sessoes_wr + 1) % SESSAO_SEEN_MAX;
+    if (s_sessoes_count < SESSAO_SEEN_MAX) s_sessoes_count++;
 }
 
 void hub_agente_encerrar_ao_vivo(const char *session_id, uint8_t provedor, uint8_t resultado, const char *projeto)
 {
-    if (sessao_ja_encerrada(session_id)) return;
-    registrar_sessao_encerrada(session_id, provedor, resultado);
+    taskENTER_CRITICAL(&s_encerro_mux);
+    if (sessao_ja_encerrada_locked(session_id)) {
+        taskEXIT_CRITICAL(&s_encerro_mux);
+        return;
+    }
+    registrar_sessao_encerrada_locked(session_id, provedor, resultado);
 
-    // Se recebido logo apos reconectar, entra so no historico, sem animacao
-    if (s_reconectado_lumen) return;
-
-    if (s_fila_count < SESSAO_ENCERRO_MAX) {
+    // Se recebido logo apos (re)conectar, entra so no historico, sem animacao
+    if (!s_reconectado_lumen && s_fila_count < SESSAO_ENCERRO_MAX) {
         encerro_item_t *item = &s_fila_encerro[s_fila_tail];
         if (session_id && session_id[0]) strlcpy(item->session_id, session_id, sizeof(item->session_id));
         else item->session_id[0] = '\0';
@@ -543,6 +559,7 @@ void hub_agente_encerrar_ao_vivo(const char *session_id, uint8_t provedor, uint8
         s_fila_tail = (s_fila_tail + 1) % SESSAO_ENCERRO_MAX;
         s_fila_count++;
     }
+    taskEXIT_CRITICAL(&s_encerro_mux);
 }
 
 bool hub_animacao_ativa(void)
@@ -562,7 +579,10 @@ static void tick_fila_animacao(void)
     if (s_anim_em_curso) {
         // Acabou a animacao anterior
         s_anim_em_curso = false;
-        if (s_fila_count == 0) {
+        taskENTER_CRITICAL(&s_encerro_mux);
+        uint8_t fila_vazia = (s_fila_count == 0);
+        taskEXIT_CRITICAL(&s_encerro_mux);
+        if (fila_vazia) {
             // Retorna ao contexto original salvo, salvo se houver aviso aguardando
             if (!ui_alert_active() && !hub_alert_active() && !hub_pedido_pendente()) {
                 if (nav_current() != s_nav_anterior_anim) {
@@ -573,16 +593,28 @@ static void tick_fila_animacao(void)
         }
     }
 
-    if (s_fila_count > 0) {
+    taskENTER_CRITICAL(&s_encerro_mux);
+    uint8_t ha_fila = s_fila_count;
+    taskEXIT_CRITICAL(&s_encerro_mux);
+
+    if (ha_fila > 0) {
         // Se houver pedido pendente ou aviso do sistema ativo, espera terminar antes de iniciar animacao
         if (ui_alert_active() || hub_alert_active() || hub_pedido_pendente()) {
             return;
         }
 
-        // Desenfileira proximo encerramento
-        encerro_item_t item = s_fila_encerro[s_fila_head];
-        s_fila_head = (s_fila_head + 1) % SESSAO_ENCERRO_MAX;
-        s_fila_count--;
+        // Desenfileira proximo encerramento (copia sob o mux, age fora dele)
+        encerro_item_t item = {0};
+        bool tem_item = false;
+        taskENTER_CRITICAL(&s_encerro_mux);
+        if (s_fila_count > 0) {
+            item = s_fila_encerro[s_fila_head];
+            s_fila_head = (s_fila_head + 1) % SESSAO_ENCERRO_MAX;
+            s_fila_count--;
+            tem_item = true;
+        }
+        taskEXIT_CRITICAL(&s_encerro_mux);
+        if (!tem_item) return;
 
         s_nav_anterior_anim = nav_current();
 
@@ -710,6 +742,7 @@ static bool consultar_status_agentes(void)
     int http = http_request_psram(url, HTTP_METHOD_GET, NULL, NULL, NULL, 0, 900, &resp, HTTP_SMALL_MAX);
     status_agentes_t status;
     bool ok = http == 200 && resp && parse_status_agentes(resp, &status);
+    if (ok) encerro_primeiro_snapshot_ok();
     pedido_t pedido = ok ? ler_pedido(resp, true, time(NULL)) : (pedido_t){0};
     free(resp);
     if (ok) {
@@ -785,6 +818,7 @@ bool hub_mqtt_receber(hub_mqtt_dados_t *teste, hub_mqtt_topico_t topico,
     case HUB_MQTT_STATUS:
         ok = parse_status_agentes(json, &status);
         if (ok) status.recebido_us = agora_us;
+        if (ok && !teste) encerro_primeiro_snapshot_ok();
         break;
     case HUB_MQTT_PEDIDO:
         pedido = ler_pedido(json, false, agora);

@@ -40,9 +40,9 @@ bool alarms_snooze_occurrence(uint32_t id, bool *out_limit_reached);
 int alarms_get_snooze_duration_sec(void);
 void alarms_set_snooze_duration_sec(int sec);
 
-// Checagem pós-boot se a ocorrência passou enquanto o Bento estava desligado
-bool alarms_has_missed_occurrence(void);
-void alarms_clear_missed_occurrence(void);
+// Ocorrência que passou com o Bento desligado. Devolve cada uma uma única vez (depois de a hora estar
+// válida), com o id do alarme, o rótulo e o horário (s Unix) da ocorrência perdida.
+bool alarms_take_missed(uint32_t *out_id, char *out_label, size_t len, int64_t *out_when_ts);
 
 void alarms_ui_open(void);
 void alarms_ui_close(void);

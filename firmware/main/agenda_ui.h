@@ -42,20 +42,28 @@ typedef struct {
     int default_lead_time_min; // -1 = desligado, 0 = na hora (padrao), >0 minutos
 } agenda_prefs_t;
 
+#define AGENDA_EXDATE_MAX 16
+#define AGENDA_LEAD_KEEP  (-1000)  // lead_time_min ausente no payload: mantem o valor local
+
 // Estrutura de dados de um Evento
 typedef struct {
     char uid[40];
     char cal_id[32];
     char title[64];
     char desc[128];
-    int64_t start_ts;          // timestamp de inicio
+    int64_t start_ts;          // timestamp de inicio (primeira ocorrencia, se recorrente)
     int64_t end_ts;            // timestamp de fim
     int lead_time_min;         // antecedencia de aviso (-1 = off, 0 = na hora)
-    char recurrence[32];       // ex: "", "daily", "weekly", etc.
+    char recurrence[32];       // "", "daily", "weekdays", "weekly", "monthly", "yearly" (ou RRULE FREQ=...)
     int64_t recurrence_id;     // se for uma instancia especifica de serie
+    int64_t until_ts;          // fim da serie (0 = sem fim)
+    int64_t exdates[AGENDA_EXDATE_MAX]; // inicios de ocorrencias excluidas
+    uint8_t exdate_count;
     int64_t updated_at;
+    int64_t synced_at;         // updated_at da ultima versao sincronizada (base para conflito)
+    int64_t notified_occ;      // inicio da ultima ocorrencia que ja avisou
     bool has_conflict;         // se esta em conflito com versao remota
-    char remote_conflict_json[384]; // versao concorrente para revisao
+    char remote_conflict_json[768]; // versao concorrente para revisao
     uint8_t sync_flags;        // 1=sincronizado, 0=pendente
 } agenda_event_t;
 
@@ -70,17 +78,22 @@ void agenda_ui_refresh_if_dirty(void);
 void agenda_prefs_get(agenda_prefs_t *out);
 void agenda_prefs_set(const agenda_prefs_t *in);
 
-// Operacoes CRUD de eventos no Bento (com suporte a offline e recorrencia)
+// Operacoes CRUD de eventos no Bento (com suporte a offline e recorrencia).
+// occ_ts e o inicio da ocorrencia escolhida (usado nos escopos "so este" e "este e os proximos").
 bool agenda_event_create(const char *title, int64_t start_ts, int64_t end_ts, int lead_time_min, const char *cal_id, const char *recurrence);
-bool agenda_event_edit(const char *uid, const char *new_title, int64_t new_start, int64_t new_end, int lead_time_min, agenda_serie_scope_t scope);
-bool agenda_event_delete(const char *uid, agenda_serie_scope_t scope);
+bool agenda_event_edit(const char *uid, int64_t occ_ts, const char *new_title, int64_t new_start, int64_t new_end, int lead_time_min, agenda_serie_scope_t scope);
+bool agenda_event_delete(const char *uid, int64_t occ_ts, agenda_serie_scope_t scope);
+
+// Proximo aviso de evento vencido (uma vez por ocorrencia). Chamado pela tarefa da UI.
+bool agenda_poll_due(int64_t now_ts, char *title, size_t len, int64_t *occ_ts);
 
 // Resolucao de conflito no Bento (qual versao manter: true=versao do Bento, false=versao externa)
 bool agenda_conflict_resolve(const char *uid, bool keep_local);
 
 // Integracao de sincronizacao (usado pelo mqtt_link / broker)
 bool agenda_upsert_remote(const char *uid, const char *title, const char *desc, int64_t start_ts, int64_t end_ts,
-                          int lead_time_min, const char *cal_id, const char *recurrence, int64_t updated_at);
+                          int lead_time_min, const char *cal_id, const char *recurrence, int64_t until_ts,
+                          const int64_t *exdates, int exdate_count, int64_t updated_at);
 bool agenda_delete_remote(const char *uid);
 bool agenda_record_conflict(const char *uid, const char *remote_json, int64_t updated_at);
 

@@ -122,12 +122,14 @@ static lv_point_t s_face_hold_pt;
 static lv_indev_t *s_face_hold_indev = NULL;
 static EXT_RAM_BSS_ATTR memory_turn_t s_chat_turns[8];
 
-typedef enum { ALERT_NONE = 0, ALERT_TASK, ALERT_ALARM } alert_kind_t;
+typedef enum { ALERT_NONE = 0, ALERT_TASK, ALERT_ALARM, ALERT_EVENT } alert_kind_t;
 static alert_kind_t s_alert_kind = ALERT_NONE;
 static uint32_t s_alert_id = 0;
 static char s_alert_hhmm[8] = "";
 static char s_alert_title[96] = "";
 static char s_alert_sub[64] = "";
+static int64_t s_ev_adiado_ts = 0;      // evento adiado: volta a tocar nesta hora (so na placa)
+static char s_ev_adiado_titulo[96] = "";
 static int64_t s_alert_chime_us = 0;
 static int s_alert_chimes = 0;
 static time_t s_last_poll_s = 0;
@@ -449,8 +451,11 @@ static void on_rem_snooze(lv_event_t *e)
     } else if (s_alert_kind == ALERT_TASK) {
         tasks_snooze(s_alert_id, 600);
     } else if (s_alert_kind == ALERT_ALARM) {
-        tasks_add_timed(s_alert_title, (int64_t)time(NULL) + 600);
-        alarms_complete_id(s_alert_id);
+        bool limite = false;
+        alarms_snooze_occurrence(s_alert_id, &limite);  // no limite, silencia e preserva as próximas
+    } else if (s_alert_kind == ALERT_EVENT) {
+        s_ev_adiado_ts = (int64_t)time(NULL) + 600;
+        strlcpy(s_ev_adiado_titulo, s_alert_title, sizeof(s_ev_adiado_titulo));
     }
     s_alert_kind = ALERT_NONE;
     refresh_ui(NULL);
@@ -470,6 +475,27 @@ static void on_rem_done(lv_event_t *e)
     refresh_ui(NULL);
 }
 
+static void tocar_aviso(alert_kind_t kind)
+{
+    switch (kind) {
+    case ALERT_ALARM: audio_play_category(AUDIO_CAT_ALARMES); break;
+    case ALERT_TASK: audio_play_category(AUDIO_CAT_TAREFAS); break;
+    case ALERT_EVENT: audio_play_category(AUDIO_CAT_AGENDA); break;
+    default: audio_chime(); break;
+    }
+}
+
+static void abrir_aviso(alert_kind_t kind, uint32_t id, int64_t now_us)
+{
+    s_alert_kind = kind;
+    s_alert_id = id;
+    s_alert_chimes = 1;
+    s_alert_chime_us = now_us;
+    s_dismissed = false;
+    ui_close_all_overlays();  // o alerta fica na raiz: nada da faixa ou de Ajustes pode cobri-lo
+    tocar_aviso(kind);
+}
+
 static void poll_alerts_1s(int64_t now_us)
 {
     if (s_alert_kind != ALERT_NONE) {
@@ -478,7 +504,7 @@ static void poll_alerts_1s(int64_t now_us)
             (now_us - s_alert_chime_us) >= 1800000LL) {
             s_alert_chimes++;
             s_alert_chime_us = now_us;
-            audio_chime();
+            tocar_aviso(s_alert_kind);
         }
         return;
     }
@@ -488,7 +514,32 @@ static void poll_alerts_1s(int64_t now_us)
 
     if (now_s <= 1700000000 || !MODO_PREVIA(UI_PREVIEW_NONE) ||
         audio_state() != AUDIO_IDLE || wifi_ui_is_open() ||
-        hub_alert_active() || notif_ui_is_open()) {
+        hub_alert_active() || notif_ui_is_open() || hub_animacao_ativa()) {
+        return;
+    }
+
+    // Ordem quando vencem juntos: alarme, tarefa, evento (um de cada vez)
+    uint32_t aid = 0;
+    char alabel[96] = "";
+    char arep[64] = "";
+    int64_t awhen = 0;
+    if (alarms_take_missed(&aid, alabel, sizeof(alabel), &awhen)) {
+        time_t wts = (time_t)awhen;
+        struct tm tm;
+        localtime_r(&wts, &tm);
+        snprintf(s_alert_hhmm, sizeof(s_alert_hhmm), "%02d:%02d", tm.tm_hour, tm.tm_min);
+        strlcpy(s_alert_title, alabel, sizeof(s_alert_title));
+        snprintf(s_alert_sub, sizeof(s_alert_sub), "Passou às %s, com o Bento desligado", s_alert_hhmm);
+        abrir_aviso(ALERT_ALARM, aid, now_us);
+        return;
+    }
+    if (alarms_poll_due(now_s, &aid, alabel, sizeof(alabel), arep, sizeof(arep))) {
+        struct tm tm;
+        localtime_r(&now_s, &tm);
+        snprintf(s_alert_hhmm, sizeof(s_alert_hhmm), "%02d:%02d", tm.tm_hour, tm.tm_min);
+        strlcpy(s_alert_title, alabel, sizeof(s_alert_title));
+        strlcpy(s_alert_sub, arep, sizeof(s_alert_sub));
+        abrir_aviso(ALERT_ALARM, aid, now_us);
         return;
     }
 
@@ -507,32 +558,31 @@ static void poll_alerts_1s(int64_t now_us)
         } else {
             strlcpy(s_alert_sub, "Agora", sizeof(s_alert_sub));
         }
-        s_alert_kind = ALERT_TASK;
-        s_alert_id = tid;
-        s_alert_chimes = 1;
-        s_alert_chime_us = now_us;
-        s_dismissed = false;
-        ui_close_all_overlays();  // o alerta fica na raiz: nada da faixa ou de Ajustes pode cobri-lo
-        audio_chime();
+        abrir_aviso(ALERT_TASK, tid, now_us);
         return;
     }
 
-    uint32_t aid = 0;
-    char alabel[96] = "";
-    char arep[64] = "";
-    if (alarms_poll_due(now_s, &aid, alabel, sizeof(alabel), arep, sizeof(arep))) {
+    if (s_ev_adiado_ts > 0 && (int64_t)now_s >= s_ev_adiado_ts) {
+        s_ev_adiado_ts = 0;
         struct tm tm;
         localtime_r(&now_s, &tm);
         snprintf(s_alert_hhmm, sizeof(s_alert_hhmm), "%02d:%02d", tm.tm_hour, tm.tm_min);
-        strlcpy(s_alert_title, alabel, sizeof(s_alert_title));
-        strlcpy(s_alert_sub, arep, sizeof(s_alert_sub));
-        s_alert_kind = ALERT_ALARM;
-        s_alert_id = aid;
-        s_alert_chimes = 1;
-        s_alert_chime_us = now_us;
-        s_dismissed = false;
-        ui_close_all_overlays();  // o alerta fica na raiz: nada da faixa ou de Ajustes pode cobri-lo
-        audio_chime();
+        strlcpy(s_alert_title, s_ev_adiado_titulo, sizeof(s_alert_title));
+        strlcpy(s_alert_sub, "Adiado", sizeof(s_alert_sub));
+        abrir_aviso(ALERT_EVENT, 0, now_us);
+        return;
+    }
+
+    char etitle[96] = "";
+    int64_t eocc = 0;
+    if (agenda_poll_due((int64_t)now_s, etitle, sizeof(etitle), &eocc)) {
+        time_t ots = (time_t)eocc;
+        struct tm tm;
+        localtime_r(&ots, &tm);
+        snprintf(s_alert_hhmm, sizeof(s_alert_hhmm), "%02d:%02d", tm.tm_hour, tm.tm_min);
+        strlcpy(s_alert_title, etitle, sizeof(s_alert_title));
+        strlcpy(s_alert_sub, eocc > (int64_t)now_s ? "Em breve" : "Agora", sizeof(s_alert_sub));
+        abrir_aviso(ALERT_EVENT, 0, now_us);
     }
 }
 
@@ -748,6 +798,7 @@ static void refresh_ui(lv_timer_t *t)
         notif_ui_tick_lvgl();
     }
     tasks_ui_refresh_if_dirty();
+    agenda_ui_refresh_if_dirty();  // mudanças do MQTT só marcam; o redesenho é aqui, na tarefa do LVGL
 
     audio_state_t ast = audio_state();
     ai_state_t st = ai_state();
@@ -948,8 +999,9 @@ static void refresh_ui(lv_timer_t *t)
             set_text_if_changed(s_rem_title, "Tomar remédio");
             set_text_if_changed(s_rem_sub, "Todos os dias");
         } else {
-            set_text_if_changed(s_rem_badge, s_alert_kind == ALERT_ALARM ? LV_SYMBOL_BELL " Alarme"
-                                                                       : LV_SYMBOL_BELL " Lembrete");
+            set_text_if_changed(s_rem_badge, s_alert_kind == ALERT_ALARM   ? LV_SYMBOL_BELL " Alarme"
+                                             : s_alert_kind == ALERT_EVENT ? LV_SYMBOL_BELL " Evento"
+                                                                           : LV_SYMBOL_BELL " Lembrete");
             set_text_if_changed(s_rem_time, s_alert_hhmm);
             set_text_if_changed(s_rem_title, s_alert_title);
             set_text_if_changed(s_rem_sub, s_alert_sub);
@@ -1492,9 +1544,13 @@ void app_main(void)
     disp_cfg.lv_adapter_cfg.task_stack_size = 16 * 1024;
     disp_cfg.lv_adapter_cfg.stack_in_psram = true;
     lv_display_t *disp = bsp_display_start_with_config(&disp_cfg);
+    // A tarefa do LVGL já está rodando: tudo que mexe no LVGL aqui precisa do lock, senão os eventos
+    // desta tarefa e os dela se cruzam e o event_head do LVGL fica apontando para esta pilha.
+    bsp_display_lock(-1);
     if (disp) use_internal_draw_buffers(disp);
     settings_ui_init();
     descanso_eco_init();
+    bsp_display_unlock();
 
     s_has_pmu = battery_init(bsp_i2c_get_handle()) == ESP_OK;
     battery_status_t b;
@@ -1548,6 +1604,7 @@ void app_main(void)
 
     bento_init();
     tasks_init();
+    agenda_ui_init();
     memory_init();
     alarms_init();
     weather_start();

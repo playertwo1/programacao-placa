@@ -46,9 +46,19 @@ static const persist_legacy_t k_legacy = { .ns = "alarms", .key = "list", .is_bl
 // Preferência persistida de duração do Snooze em segundos (padrão 600s = 10 min)
 static int s_snooze_duration_sec = 600;
 
-// Flag se houve ocorrência perdida enquanto desligado
-static bool s_has_missed_occurrence = false;
-static time_t s_last_saved_time = 0;
+// Ocorrências perdidas enquanto o Bento estava desligado (fila pequena, devolvida por alarms_take_missed)
+#define MAX_MISSED 4
+typedef struct {
+    uint32_t id;
+    int64_t when_ts;
+    char label[64];
+} missed_item_t;
+
+static time_t s_last_saved_time = 0;   // último "saved_time" persistido (lido no boot)
+static bool s_missed_scanned = false;  // varredura já feita (só roda uma vez, com a hora válida)
+static missed_item_t s_missed[MAX_MISSED];
+static int s_missed_n = 0;
+static int s_missed_pos = 0;
 
 static lv_obj_t *s_panel = NULL;
 
@@ -157,7 +167,10 @@ static void on_save_timer(void)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     cJSON_AddNumberToObject(root, "next", (double)s_next_id);
     cJSON_AddNumberToObject(root, "snooze_sec", s_snooze_duration_sec);
-    cJSON_AddNumberToObject(root, "saved_time", (double)time(NULL));
+    // Sem hora válida (relógio ainda não sincronizado), preserva o saved_time anterior em vez de gravar lixo
+    time_t save_now = time(NULL);
+    if (save_now <= 1700000000) save_now = s_last_saved_time;
+    cJSON_AddNumberToObject(root, "saved_time", (double)save_now);
 
     cJSON *arr = cJSON_AddArrayToObject(root, "items");
     for (int i = 0; i < s_count; i++) {
@@ -200,8 +213,10 @@ void alarms_init(void)
 
     s_count = 0;
     s_next_id = 1;
-    s_has_missed_occurrence = false;
     s_last_saved_time = 0;
+    s_missed_scanned = false;
+    s_missed_n = 0;
+    s_missed_pos = 0;
 
     char *json = persist_load("alarms", JSON_MAX, &k_legacy);
     if (json) {
@@ -281,30 +296,8 @@ void alarms_init(void)
         free(json);
     }
 
-    // Se o Bento estava desligado no horário do alarme, detectar que a ocorrência passou
-    time_t now = time(NULL);
-    if (s_last_saved_time > 1700000000 && now > s_last_saved_time + 120) {
-        // Intervalo desligado: verificar se algum alarme habilitado deveria ter tocado
-        for (int i = 0; i < s_count; i++) {
-            if (s_alarms[i].enabled) {
-                s_has_missed_occurrence = true;
-                // Preserva recorrência normalmente
-                break;
-            }
-        }
-    }
-
-    ESP_LOGI(TAG, "alarmes carregados: %d, missed=%d", s_count, s_has_missed_occurrence);
-}
-
-bool alarms_has_missed_occurrence(void)
-{
-    return s_has_missed_occurrence;
-}
-
-void alarms_clear_missed_occurrence(void)
-{
-    s_has_missed_occurrence = false;
+    // A detecção de ocorrências perdidas é preguiçosa (alarms_take_missed): aqui a hora costuma estar inválida
+    ESP_LOGI(TAG, "alarmes carregados: %d", s_count);
 }
 
 int alarms_get_snooze_duration_sec(void)
@@ -593,6 +586,7 @@ bool alarms_poll_due(time_t now, uint32_t *out_id, char *out_label, size_t len,
     }
 
     bool fired = false;
+    bool fired_dirty = false; // mudou estado persistido sem disparar (ex.: snooze limpo)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     for (int k = span; k >= 0 && !fired; k--) {
         time_t t = now - (time_t)k * 60;
@@ -608,6 +602,11 @@ bool alarms_poll_due(time_t now, uint32_t *out_id, char *out_label, size_t len,
 
             // Se está adiado por snooze, verifica se o snooze venceu
             if (a->snooze_until > 0) {
+                // Relógio voltou para trás: um adiamento muito além da duração configurada não pode travar o alarme
+                if (a->snooze_until > (int64_t)now + s_snooze_duration_sec + 60) {
+                    a->snooze_until = (int64_t)now; // toca agora, na mesma passada
+                    fired_dirty = true;
+                }
                 if (now >= a->snooze_until) {
                     a->snooze_until = 0;
                     a->last_key = cur_key;
@@ -636,8 +635,110 @@ bool alarms_poll_due(time_t now, uint32_t *out_id, char *out_label, size_t len,
     if (!fired) s_last_poll = now;
     xSemaphoreGive(s_lock);
 
-    if (fired) schedule_save();
+    if (fired || fired_dirty) schedule_save();
     return fired;
+}
+
+// Chave de ocorrência (mesma fórmula de alarms_poll_due)
+static int64_t occurrence_key(const struct tm *tm)
+{
+    return (int64_t)(tm->tm_year + 1900) * 1000000LL
+           + (int64_t)tm->tm_yday * 1440LL
+           + (int64_t)tm->tm_hour * 60LL
+           + (int64_t)tm->tm_min;
+}
+
+// Varre (saved_time, now-60], no máximo 7 dias, atrás de ocorrências que não tocaram. Chamar com s_lock tomado.
+static void scan_missed_locked(time_t now)
+{
+    time_t from = s_last_saved_time;
+    time_t to = now - 60;
+    if (from < now - 7 * 86400) from = now - 7 * 86400;
+    s_missed_n = 0;
+    s_missed_pos = 0;
+    if (to <= from) return;
+
+    for (int i = 0; i < s_count; i++) {
+        alarm_item_t *a = &s_alarms[i];
+        if (!a->enabled) continue;
+        if (a->snooze_until > 0) continue; // adiado: já tem ocorrência em andamento
+
+        struct tm base;
+        localtime_r(&from, &base);
+        for (int d = 0; d <= 8; d++) {
+            struct tm tm = base;
+            tm.tm_mday += d;
+            tm.tm_hour = a->hour;
+            tm.tm_min = a->min;
+            tm.tm_sec = 0;
+            tm.tm_isdst = -1;
+            time_t occ = mktime(&tm); // normaliza e recalcula wday/yday
+            if (occ == (time_t)-1) continue;
+            if (occ <= from || occ > to) continue;
+            if (tm.tm_hour != a->hour || tm.tm_min != a->min) continue; // hora inexistente (salto de DST)
+            if (!check_repeat_match(a, &tm)) continue;
+            int64_t key = occurrence_key(&tm);
+            if (a->last_key >= key) continue;
+
+            // Insere ordenado por horário; se a fila encher, descarta a mais antiga
+            missed_item_t it = { .id = a->id, .when_ts = (int64_t)occ };
+            strlcpy(it.label, a->label, sizeof(it.label));
+            if (s_missed_n == MAX_MISSED) {
+                if (it.when_ts <= s_missed[0].when_ts) continue;
+                memmove(&s_missed[0], &s_missed[1], sizeof(s_missed[0]) * (MAX_MISSED - 1));
+                s_missed_n--;
+            }
+            int pos = s_missed_n;
+            while (pos > 0 && s_missed[pos - 1].when_ts > it.when_ts) {
+                s_missed[pos] = s_missed[pos - 1];
+                pos--;
+            }
+            s_missed[pos] = it;
+            s_missed_n++;
+        }
+    }
+}
+
+bool alarms_take_missed(uint32_t *out_id, char *out_label, size_t len, int64_t *out_when_ts)
+{
+    if (out_id) *out_id = 0;
+    if (out_label && len > 0) out_label[0] = '\0';
+    if (out_when_ts) *out_when_ts = 0;
+    if (!s_lock) return false;
+
+    bool got = false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (!s_missed_scanned) {
+        time_t now = time(NULL);
+        if (now <= 1700000000) { // hora ainda inválida: tenta de novo mais tarde
+            xSemaphoreGive(s_lock);
+            return false;
+        }
+        s_missed_scanned = true;
+        if (s_last_saved_time > 1700000000) scan_missed_locked(now);
+    }
+    if (s_missed_pos < s_missed_n) {
+        missed_item_t *m = &s_missed[s_missed_pos++];
+        if (out_id) *out_id = m->id;
+        if (out_label && len > 0) strlcpy(out_label, m->label, len);
+        if (out_when_ts) *out_when_ts = m->when_ts;
+        // Marca como já reportada (evita repetir); ONCE continua habilitado até a UI chamar alarms_complete_id
+        for (int i = 0; i < s_count; i++) {
+            if (s_alarms[i].id == m->id) {
+                struct tm tm;
+                time_t occ = (time_t)m->when_ts;
+                localtime_r(&occ, &tm);
+                int64_t key = occurrence_key(&tm);
+                if (s_alarms[i].last_key < key) s_alarms[i].last_key = key;
+                break;
+            }
+        }
+        got = true;
+    }
+    xSemaphoreGive(s_lock);
+
+    if (got) schedule_save();
+    return got;
 }
 
 // Concluir/Parar alarme: desliga se 'Uma vez', zera snooze e preserva ocorrências futuras se repetitivo
@@ -1066,7 +1167,7 @@ static void build_row(lv_obj_t *list, const alarm_item_t *a)
 
 static void render_list(void)
 {
-    const char *sub = s_has_missed_occurrence ? "Ocorrência passou enquanto desligado" : "Alarmes e lembretes";
+    const char *sub = "Alarmes e lembretes";
     make_header("Alarmes", sub);
 
     uint32_t ids[MAX_ALARMS];
