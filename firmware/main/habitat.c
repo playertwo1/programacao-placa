@@ -239,8 +239,16 @@ static void tarefa(void *arg)
             continue;
         }
 
+        size_t ulen = strlen(url);
+        while (ulen > 0 && url[ulen - 1] == '/') url[--ulen] = 0;
+        const char *suf = "/api/device/summary";
+        size_t slen = strlen(suf);
         char rota[200];
-        snprintf(rota, sizeof rota, "%s/api/device/summary", url);
+        if (ulen >= slen && strcmp(url + ulen - slen, suf) == 0) {
+            snprintf(rota, sizeof rota, "%s", url);
+        } else {
+            snprintf(rota, sizeof rota, "%s%s", url, suf);
+        }
         char *resp = NULL;
         int st = http_request_psram(rota, HTTP_METHOD_GET, chave, NULL, NULL, 0,
                                     HAB_HTTP_TIMEOUT_MS, &resp, MAX_BYTES + 1);
