@@ -18,6 +18,13 @@ No PowerShell, a partir de `tools/simulador`:
 .\executar.ps1
 ```
 
+Para simular o alvo `trabalho` do firmware (sem voz, tela Trabalho de início; build em `build-trabalho\`):
+
+```powershell
+.\compilar.ps1 -Produto trabalho
+.\executar.ps1 -Produto trabalho
+```
+
 Tarefas, alarmes e memória ficam em `sim-data/` e sobrevivem entre execuções. Apague a pasta para recomeçar.
 
 ## Atalhos

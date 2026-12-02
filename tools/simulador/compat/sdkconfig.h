@@ -1,7 +1,9 @@
 #pragma once
 /* Configuração do simulador: espelha o firmware com ferramentas de desenvolvimento ligadas (prévias). */
 #define CONFIG_APP_DEV_TOOLS 1
+#ifndef CONFIG_APP_PRODUTO
 #define CONFIG_APP_PRODUTO "simulador"
+#endif
 #define CONFIG_WIFI_SSID ""
 #define CONFIG_WIFI_PASSWORD ""
 #define CONFIG_CHATGPT_REFRESH_TOKEN ""

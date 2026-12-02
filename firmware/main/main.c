@@ -1469,6 +1469,9 @@ static void build_ui(void)
 
     refresh_ui(NULL);
     lv_timer_create(refresh_ui, 50, NULL);
+#ifdef CONFIG_APP_TRABALHO
+    trabalho_ui_open();  // no produto Trabalho esta tela é o início
+#endif
 }
 
 static void build_ui_async(void *arg)
@@ -1600,11 +1603,15 @@ void app_main(void)
     }
 
     net_start();
+#ifndef CONFIG_APP_TRABALHO
     mqtt_link_start();
+#endif
     extras_init();
     hub_init();
     orbit_iniciar();
-    s_has_ai = ai_start();
+#ifndef CONFIG_APP_TRABALHO
+    s_has_ai = ai_start();  // o produto Trabalho não tem voz (D7)
+#endif
 
     bento_init();
     tasks_init();

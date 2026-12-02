@@ -18,6 +18,13 @@ menu "Produto"
             Dois firmwares na mesma placa (docs/roadmap/DOIS-FIRMWARES.md). O
             identificador é conferido antes de uma troca de firmware (F4.2).
 
+    config APP_TRABALHO
+        bool "Produto Trabalho (Orbit): abre a tela Trabalho e desliga a conversa por voz"
+        default n
+        help
+            Ligado só pelo alvo trabalho (sdkconfig.trabalho). Sem voz (D7): o
+            assistente de IA não sobe. A tela Trabalho vira o início.
+
 endmenu
 
 menu "Rede Wi-Fi"

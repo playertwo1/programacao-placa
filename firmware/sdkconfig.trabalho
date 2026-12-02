@@ -1,0 +1,3 @@
+# Produto Trabalho (Orbit): sem voz (D7), tela Trabalho como início. Sobrepor ao sdkconfig local.
+CONFIG_APP_PRODUTO="trabalho"
+CONFIG_APP_TRABALHO=y
