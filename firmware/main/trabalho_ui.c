@@ -173,20 +173,41 @@ static void pagina_hoje(const orbit_resumo_t *r, orbit_estado_t e, time_t recebi
     }
 }
 
+// Linha de informação: rótulo à esquerda, valor à direita (cor opcional). n < 0 = "Indisponível".
+static void linha_info(int y, const char *rotulo, const char *valor, uint32_t cor_valor)
+{
+    lv_obj_t *c = caixa(s_conteudo, 20, y, 440, 46, 14);
+    lv_obj_align(texto(c, &font_inter_20, COL_MUTED, 0, 0, rotulo), LV_ALIGN_LEFT_MID, 16, 0);
+    lv_obj_align(texto(c, &font_inter_24, cor_valor, 0, 0, valor), LV_ALIGN_RIGHT_MID, -16, 0);
+}
+
+static void linha_num(int y, const char *rotulo, int n, bool atual, uint32_t cor_alerta)
+{
+    char b[16];
+    if (n < 0) snprintf(b, sizeof b, "—");
+    else snprintf(b, sizeof b, "%d", n);
+    uint32_t cor = !atual ? COL_MUTED : (n > 0 && cor_alerta ? cor_alerta : COL_IVORY);
+    linha_info(y, rotulo, b, cor);
+}
+
 static void pagina_mensagens(const orbit_resumo_t *r, bool atual)
 {
     cabecalho("CONVERSAS", "Mensagens");
     cartao_num(20, 100, 216, 100, r->sem_resposta, "Sem resposta", COL_LARANJA, atual);
     cartao_num(244, 100, 216, 100, r->rascunhos, "Rascunhos", 0, atual);
-    lv_obj_t *c = caixa(s_conteudo, 20, 214, 440, 150, 22);
-    const char *msg = r->sem_resposta == ORBIT_AUSENTE ? "Indisponível"
-                      : (r->sem_resposta == 0 && r->rascunhos == 0) ? "Nenhuma conversa esperando"
-                      : "Conversas e respostas ficam no notebook";
-    lv_obj_t *l = texto(c, &font_inter_24, COL_MUTED, 20, 0, msg);
-    lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
-    lv_obj_set_width(l, 400);
-    lv_obj_align(l, LV_ALIGN_CENTER, 0, 0);
-    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+    linha_num(210, "Envios agendados com falha", r->envios_falhas, atual, COL_RED);
+    linha_num(262, "Automações com falha", r->automacoes_falhas, atual, COL_RED);
+    linha_num(314, "Retornos vencidos", r->atrasados, atual, COL_LARANJA);
+    char b[24] = "—", h[8];
+    uint32_t cor = COL_MUTED;
+    if (r->prox_retorno_ok) {
+        if (r->prox_retorno) {
+            hhmm(r->prox_retorno, h, sizeof h);
+            snprintf(b, sizeof b, mesmo_dia(r->prox_retorno, time(NULL)) ? "Hoje %s" : "%s", h);
+            cor = atual ? COL_IVORY : COL_MUTED;
+        } else snprintf(b, sizeof b, "Nenhum");
+    }
+    linha_info(366, "Próximo retorno", b, cor);
 }
 
 static void marcar_feita(lv_event_t *ev)
