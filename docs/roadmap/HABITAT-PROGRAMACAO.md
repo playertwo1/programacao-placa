@@ -10,7 +10,7 @@
 |---|---|---|---|---|
 | H1 | Placa lê o Habitat direto por um acesso só leitura novo no Habitat (D5) | CPH1 | Em andamento (H1.2 no `agent-habitat` e H1.3 na placa/simulador prontos; falta CPH1 real na `COM7`) | [Programação / Habitat](dois-firmwares/H-HABITAT.md) |
 | H2 | Casa Viva: 8 cenas, artes atuais dos moradores, entrar, trabalhar, comemorar e voltar | CPH2 | Em andamento (máquina de estados e cenas 000–111 com formas simples, provadas no simulador; faltam as artes convertidas, H2.1, e a medição de FPS na placa) | [Programação / Habitat](dois-firmwares/H-HABITAT.md) |
-| H3 | Telas existentes ligadas à Casa Viva: Agentes, NEEDS YOU, Uso, histórico e avisos de conclusão | CPH3 | Não iniciada | [Programação / Habitat](dois-firmwares/H-HABITAT.md) |
+| H3 | Telas existentes ligadas à Casa Viva: Agentes, NEEDS YOU, Uso, histórico e avisos de conclusão | CPH3 | Concluída no simulador e build ESP-IDF (COM7 `NOT_RUN`) | [Programação / Habitat](dois-firmwares/H-HABITAT.md) |
 | H4 | Tela Saúde: ganchos, ligação com o PC e hora da última atualização | CPH4 | Não iniciada | [Programação / Habitat](dois-firmwares/H-HABITAT.md) |
 | H5 | Aceite real com Claude Code, Codex e Antigravity de verdade | CPH5 | Não iniciada | [Programação / Habitat](dois-firmwares/H-HABITAT.md) |
 | X1 | Depois do MVP: troca agendada, aprovar/negar pela placa, temas no microSD | — | Fora do MVP | [Programação / Habitat](dois-firmwares/H-HABITAT.md) |

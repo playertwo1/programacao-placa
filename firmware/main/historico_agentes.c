@@ -34,7 +34,15 @@ typedef struct {
 } snapshot_t;
 
 static SemaphoreHandle_t s_lock;
+
+static bool garantir_lock(void)
+{
+    if (!s_lock) s_lock = xSemaphoreCreateMutex();
+    return s_lock != NULL;
+}
 static EXT_RAM_BSS_ATTR snapshot_t s_cache;
+static EXT_RAM_BSS_ATTR hist_registro_t s_hab_itens[16];
+static uint8_t s_hab_total;
 static char s_identidade[65];
 static bool s_online, s_gravado, s_fonte_ausente;
 static unsigned s_revisao;
@@ -42,6 +50,8 @@ static lv_obj_t *s_painel, *s_lista, *s_status, *s_atualizado;
 static unsigned s_render_revisao;
 static int64_t s_render_minuto;
 static EXT_RAM_BSS_ATTR snapshot_t s_render;
+static EXT_RAM_BSS_ATTR hist_registro_t s_hab_render[16];
+static uint8_t s_hab_render_n;
 #ifdef CONFIG_APP_DEV_TOOLS
 static EXT_RAM_BSS_ATTR snapshot_t s_previa;
 #endif
@@ -194,8 +204,7 @@ void hist_ag_trocar_chave(const char *key)
 
 void hist_ag_init(const char *key)
 {
-    s_lock = xSemaphoreCreateMutex();
-    if (!s_lock) return;
+    if (!garantir_lock()) return;
     hist_ag_trocar_chave(key);
     char *envelope = persist_load(CACHE, HIST_AG_ENVELOPE_MAX, NULL);
     if (envelope) {
@@ -255,6 +264,41 @@ void hist_ag_presenca(bool online)
         s_revisao++;
     }
     xSemaphoreGive(s_lock);
+}
+
+static bool tem_proximo(const hist_registro_t *arr, unsigned n, uint8_t provedor, uint32_t fim_ts)
+{
+    for (unsigned i = 0; i < n; i++) {
+        if (arr[i].provedor != provedor) continue;
+        int64_t diff = (int64_t)fim_ts - (int64_t)arr[i].fim;
+        if (diff < 0) diff = -diff;
+        if (diff <= 60) return true;
+    }
+    return false;
+}
+
+bool hist_ag_registrar_habitat(uint8_t provedor, uint32_t fim_ts)
+{
+    if (!garantir_lock() || provedor > 2 || fim_ts < DATA_MINIMA) return false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (tem_proximo(s_cache.itens, s_cache.total, provedor, fim_ts) ||
+        tem_proximo(s_hab_itens, s_hab_total, provedor, fim_ts)) {
+        xSemaphoreGive(s_lock);
+        return false;
+    }
+    if (s_hab_total == 16) s_hab_total = 15;
+    if (s_hab_total > 0) memmove(&s_hab_itens[1], &s_hab_itens[0], s_hab_total * sizeof(s_hab_itens[0]));
+    hist_registro_t *r = &s_hab_itens[0];
+    memset(r, 0, sizeof(*r));
+    r->fim = fim_ts;
+    r->provedor = provedor;
+    r->estado = 0;
+    snprintf(r->id, sizeof(r->id), "hab%010lu%u", (unsigned long)fim_ts, (unsigned)provedor);
+    snprintf(r->resumo, sizeof(r->resumo), "Concluído (Habitat)");
+    s_hab_total++;
+    s_revisao++;
+    xSemaphoreGive(s_lock);
+    return true;
 }
 
 static void escrever_hora(char *buf, size_t len, uint32_t ts, const char *fmt)
@@ -341,7 +385,7 @@ void hist_ag_abrir_detalhe(const hist_registro_t *reg)
 
     // Projeto
     rotulo_dots(s_painel_detalhe, &font_inter_36, COL_IVORY,
-                reg->projeto[0] ? reg->projeto : "Projeto", 24, 120, 432);
+                reg->projeto[0] ? reg->projeto : "Sessão no PC", 24, 120, 432);
 
     // Agente e resultado
     lv_obj_t *l_prov = ui_label(s_painel_detalhe, &font_inter_24, cor_provedor(reg->provedor), nome_provedor(reg->provedor));
@@ -398,6 +442,8 @@ static void ao_clique_item_historico(lv_event_t *e)
     uintptr_t idx = (uintptr_t)lv_event_get_user_data(e);
     if (idx < s_render.total) {
         hist_ag_abrir_detalhe(&s_render.itens[idx]);
+    } else if (idx >= 100 && (idx - 100) < s_hab_render_n) {
+        hist_ag_abrir_detalhe(&s_hab_render[idx - 100]);
     }
 }
 
@@ -439,26 +485,44 @@ static void renderizar(time_t agora, bool online)
         lv_label_set_text(s_status, "Aguardando relógio sincronizar");
         return;
     }
-    if (!s_render.gerado) {
+    if (!s_render.gerado && s_hab_total == 0) {
         lv_label_set_text(s_status, mqtt_link_connected() ? "Histórico indisponível neste Lumen" : "Aguardando conexão");
         return;
     }
-    char hora[25], label[76];
-    escrever_hora(hora, sizeof(hora), s_render.gerado, "%d/%m · %H:%M");
-    snprintf(label, sizeof(label), "Última atualização: %s", hora);
-    lv_label_set_text(s_atualizado, label);
+    if (s_render.gerado) {
+        char hora[25], label[76];
+        escrever_hora(hora, sizeof(hora), s_render.gerado, "%d/%m · %H:%M");
+        snprintf(label, sizeof(label), "Última atualização: %s", hora);
+        lv_label_set_text(s_atualizado, label);
+    } else {
+        lv_label_set_text(s_atualizado, "Registrado via Habitat");
+    }
 
     bool tem_sd = sdcard_is_mounted();
     unsigned limite_exibicao = tem_sd ? CAPACIDADE : 10;
     unsigned visiveis = 0;
-
-    for (unsigned i = 0; i < s_render.total; i++) {
-        const hist_registro_t *r = &s_render.itens[i];
-        if (na_janela(r->fim, agora)) {
-            if (visiveis < limite_exibicao) {
-                linha_registro(r, i);
+    if (s_render.gerado) {
+        for (unsigned i = 0; i < s_render.total; i++) {
+            const hist_registro_t *r = &s_render.itens[i];
+            if (na_janela(r->fim, agora)) {
+                if (visiveis < limite_exibicao) linha_registro(r, i);
+                visiveis++;
             }
-            visiveis++;
+        }
+        for (unsigned i = 0; i < s_hab_render_n; i++) {
+            const hist_registro_t *r = &s_hab_render[i];
+            if (na_janela(r->fim, agora) && !tem_proximo(s_render.itens, s_render.total, r->provedor, r->fim)) {
+                if (visiveis < limite_exibicao) linha_registro(r, 100 + i);
+                visiveis++;
+            }
+        }
+    } else {
+        for (unsigned i = 0; i < s_hab_render_n; i++) {
+            const hist_registro_t *r = &s_hab_render[i];
+            if (na_janela(r->fim, agora)) {
+                if (visiveis < limite_exibicao) linha_registro(r, 100 + i);
+                visiveis++;
+            }
         }
     }
 
@@ -500,6 +564,8 @@ void hist_ag_tick(void)
 #endif
         {
             s_render = s_cache;
+            memcpy(s_hab_render, s_hab_itens, s_hab_total * sizeof(s_hab_itens[0]));
+            s_hab_render_n = s_hab_total;
             online = s_online && conectado;
         }
         xSemaphoreGive(s_lock);
@@ -551,21 +617,35 @@ void hist_ag_abrir(void)
 
 unsigned hist_ag_ultimas_encerradas(hist_registro_t *dst, unsigned max_itens)
 {
-    if (!dst || !max_itens || !s_lock) return 0;
+    if (!dst || !max_itens || !garantir_lock()) return 0;
     unsigned coletados = 0;
     time_t agora = net_time_synced() ? time(NULL) : 0;
+    hist_registro_t temp[CAPACIDADE];
+    unsigned temp_n = 0;
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
     const snapshot_t *src = &s_cache;
 #ifdef CONFIG_APP_DEV_TOOLS
     if (s_previa.gerado) src = &s_previa;
 #endif
-    for (unsigned i = 0; i < src->total && coletados < max_itens && coletados < 10; i++) {
+    for (unsigned i = 0; i < src->total && temp_n < CAPACIDADE; i++) {
         if (!agora || na_janela(src->itens[i].fim, agora)) {
-            dst[coletados++] = src->itens[i];
+            temp[temp_n++] = src->itens[i];
+        }
+    }
+    for (unsigned i = 0; i < s_hab_total && temp_n < CAPACIDADE; i++) {
+        if ((!agora || na_janela(s_hab_itens[i].fim, agora)) &&
+            !tem_proximo(src->itens, src->total, s_hab_itens[i].provedor, s_hab_itens[i].fim)) {
+            temp[temp_n++] = s_hab_itens[i];
         }
     }
     xSemaphoreGive(s_lock);
+
+    if (temp_n > 1) qsort(temp, temp_n, sizeof(hist_registro_t), comparar);
+    unsigned lim = max_itens < 10 ? max_itens : 10;
+    for (unsigned i = 0; i < temp_n && coletados < lim; i++) {
+        dst[coletados++] = temp[i];
+    }
     return coletados;
 }
 

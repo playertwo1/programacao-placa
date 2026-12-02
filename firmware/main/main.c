@@ -34,6 +34,7 @@
 #include "mqtt_link.h"
 #include "memory.h"
 #include "bento_ui.h"
+#include "casa_ui.h"
 #include "nav.h"
 #include "net.h"
 #include "portal.h"
@@ -180,7 +181,7 @@ static void on_recorded(const int16_t *pcm, int samples, int rate)
 
 static void begin_hold_talk(hold_src_t src, lv_indev_t *indev)
 {
-    if (!s_has_audio || s_hold_src != HOLD_NONE) return;
+    if (!s_has_ai || !s_has_audio || s_hold_src != HOLD_NONE) return;
     ai_state_t ast_ai = ai_state();
     if (s_has_ai && (ast_ai == AI_TRANSCRIBING || ast_ai == AI_THINKING || ast_ai == AI_SPEAKING)) {
         return;
@@ -658,9 +659,11 @@ static void update_idle_widgets(bool preview_idle)
 
     if (preview_idle) {
         lv_label_set_text(s_clock, "08:21");
-        lv_label_set_text(s_date, "sex, 27 de nov");
-        lv_obj_set_style_text_color(s_weather_lbl, lv_color_hex(COL_MUTED), 0);
-        lv_label_set_text(s_weather_lbl, "São Paulo · 22° Limpo");
+        if (s_date) lv_label_set_text(s_date, "sex, 27 de nov");
+        if (s_weather_lbl) {
+            lv_obj_set_style_text_color(s_weather_lbl, lv_color_hex(COL_MUTED), 0);
+            lv_label_set_text(s_weather_lbl, "São Paulo · 22° Limpo");
+        }
         lv_label_set_text(s_wifi, LV_SYMBOL_WIFI);
         s_short_hint_shown = false;
     } else {
@@ -669,26 +672,30 @@ static void update_idle_widgets(bool preview_idle)
         localtime_r(&now, &tm);
         if (net_time_synced()) {
             lv_label_set_text_fmt(s_clock, "%02d:%02d", tm.tm_hour, tm.tm_min);
-            lv_label_set_text_fmt(s_date, "%s, %d de %s", dias[tm.tm_wday],
-                                  tm.tm_mday, meses[tm.tm_mon]);
+            if (s_date) {
+                lv_label_set_text_fmt(s_date, "%s, %d de %s", dias[tm.tm_wday],
+                                      tm.tm_mday, meses[tm.tm_mon]);
+            }
         } else {
             lv_label_set_text(s_clock, "--:--");
-            lv_label_set_text(s_date, "aguardando hora");
+            if (s_date) lv_label_set_text(s_date, "aguardando hora");
         }
 
         bool short_hint = (s_short_hold_us > 0 && (esp_timer_get_time() - s_short_hold_us) < 3500000LL);
         s_short_hint_shown = short_hint;
-        if (short_hint) {
-            lv_obj_set_style_text_color(s_weather_lbl, lv_color_hex(COL_AMBER), 0);
-            lv_label_set_text(s_weather_lbl, "Segure enquanto fala e solte ao terminar");
-        } else {
-            char wsum[96];
-            weather_summary_idle(wsum, sizeof(wsum));
-            // Mantém a linha limpa no descanso: mostra apenas cidade + tempo atual se houver " · Am."
-            char *am = strstr(wsum, " · Am.");
-            if (am) *am = '\0';
-            lv_obj_set_style_text_color(s_weather_lbl, lv_color_hex(COL_MUTED), 0);
-            lv_label_set_text(s_weather_lbl, wsum);
+        if (s_weather_lbl) {
+            if (short_hint) {
+                lv_obj_set_style_text_color(s_weather_lbl, lv_color_hex(COL_AMBER), 0);
+                lv_label_set_text(s_weather_lbl, "Segure enquanto fala e solte ao terminar");
+            } else {
+                char wsum[96];
+                weather_summary_idle(wsum, sizeof(wsum));
+                // Mantém a linha limpa no descanso: mostra apenas cidade + tempo atual se houver " · Am."
+                char *am = strstr(wsum, " · Am.");
+                if (am) *am = '\0';
+                lv_obj_set_style_text_color(s_weather_lbl, lv_color_hex(COL_MUTED), 0);
+                lv_label_set_text(s_weather_lbl, wsum);
+            }
         }
 
         lv_label_set_text(s_wifi, net_connected() ? LV_SYMBOL_WIFI : "");
@@ -800,6 +807,7 @@ static void refresh_ui(lv_timer_t *t)
         poll_hold_inputs();
         poll_alerts_1s(now_us);
         hub_tick_lvgl();
+        casa_ui_tick();
         notif_ui_tick_lvgl();
     }
     tasks_ui_refresh_if_dirty();
@@ -868,26 +876,34 @@ static void refresh_ui(lv_timer_t *t)
     set_visible(s_task_view, is_task);
     set_visible(s_rem_view, is_rem);
     set_visible(s_err_view, is_err);
+#ifdef CONFIG_APP_PROGRAMACAO
+    set_visible(s_face, false);
+#else
     set_visible(s_face, !economico && !is_err && !is_task && !is_rem);
+#endif
     set_visible(s_hint_l, is_idle && !economico);
     set_visible(s_hint_r, is_idle && !economico);
     set_visible(s_dots, is_idle && !economico);
     set_visible(s_act_back_btn, is_act);
-    set_visible(s_act_mic_btn, is_act && s_has_audio);
+    set_visible(s_act_mic_btn, is_act && s_has_audio && s_has_ai);
 
     if (economico) return;
     if (is_idle) {
+#ifndef CONFIG_APP_PROGRAMACAO
         bento_face_set_compact(false);
         lv_obj_set_pos(s_face, 0, 180);
-        // d02: pedido pendente (P2) acende a dica da esquerda em ambar.
+#endif
+        // d02: pedido pendente (P2 ou Habitat) acende a dica da esquerda em ambar.
         static int8_t s_hint_amber = -1;
-        int8_t amber = hub_pedido_pendente() ? 1 : 0;
+        int8_t amber = (hub_pedido_pendente() || casa_ui_atencao_ativa()) ? 1 : 0;
         if (amber != s_hint_amber) {
             s_hint_amber = amber;
             lv_obj_set_style_bg_color(s_hint_l, lv_color_hex(amber ? COL_AMBER : COL_MUTED), 0);
         }
+#ifndef CONFIG_APP_PROGRAMACAO
         bool holding_face = (s_face_hold_active && (now_us - s_face_hold_start_us) >= 300000LL);
         bento_face_set_state(holding_face ? BENTO_FACE_LISTENING : BENTO_FACE_CALM, holding_face ? 40 : 0);
+#endif
 
         bool want_short = (MODO_PREVIA(UI_PREVIEW_NONE) && s_short_hold_us > 0 && (now_us - s_short_hold_us) < 3500000LL);
         if (mode_changed || t == NULL || want_short != s_short_hint_shown || (now_us - s_last_idle_us) >= 900000LL) {
@@ -1068,6 +1084,40 @@ static void build_idle_view(lv_obj_t *scr)
     // Esquerda: ícone de Wi-Fi (toque abre as redes).
     s_wifi_btn = lv_button_create(s_idle_view);
     lv_obj_remove_style_all(s_wifi_btn);
+#ifdef CONFIG_APP_PROGRAMACAO
+    lv_obj_set_size(s_wifi_btn, 128, 60);
+    lv_obj_set_pos(s_wifi_btn, 0, 0);
+    lv_obj_add_event_cb(s_wifi_btn, on_wifi, LV_EVENT_CLICKED, NULL);
+    s_wifi = ui_label(s_wifi_btn, &font_inter_20, COL_MUTED, NULL);
+    lv_obj_set_pos(s_wifi, 24, 16);
+
+    s_batt = ui_label(s_idle_view, &font_inter_20, COL_MUTED, NULL);
+    lv_obj_align(s_batt, LV_ALIGN_TOP_RIGHT, -24, 16);
+
+    s_agentes_contagem_faixa = lv_obj_create(s_idle_view);
+    lv_obj_remove_style_all(s_agentes_contagem_faixa);
+    lv_obj_set_size(s_agentes_contagem_faixa, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(s_agentes_contagem_faixa, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(s_agentes_contagem_faixa, 8, 0);
+    lv_obj_align(s_agentes_contagem_faixa, LV_ALIGN_TOP_RIGHT, -96, 16);
+    lv_obj_add_flag(s_agentes_contagem_faixa, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_agentes_contagem_faixa, on_agentes_tap, LV_EVENT_CLICKED, NULL);
+
+    static const uint32_t cores_marca[3] = {0xD97757, 0xA855F7, 0x3FB950};
+    for (int i = 0; i < 3; i++) {
+        s_agentes_cnt_lbl[i] = ui_label(s_agentes_contagem_faixa, &font_inter_20, cores_marca[i], "");
+    }
+    lv_obj_set_hidden(s_agentes_contagem_faixa, true);
+
+    s_clock = ui_label(s_idle_view, &font_inter_24, COL_IVORY, NULL);
+    lv_obj_set_size(s_clock, 180, 28);
+    lv_obj_set_style_text_align(s_clock, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(s_clock, 150, 14);
+    s_date = NULL;
+    s_weather_lbl = NULL;
+
+    casa_ui_embutir(s_idle_view);
+#else
     lv_obj_set_size(s_wifi_btn, 128, 80);
     lv_obj_set_pos(s_wifi_btn, 0, 0);
     lv_obj_add_event_cb(s_wifi_btn, on_wifi, LV_EVENT_CLICKED, NULL);
@@ -1110,6 +1160,7 @@ static void build_idle_view(lv_obj_t *scr)
     lv_label_set_long_mode(s_weather_lbl, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_style_text_align(s_weather_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_pos(s_weather_lbl, 24, 160);
+#endif
 }
 
 static lv_obj_t *make_hint(lv_obj_t *scr, int x)
@@ -1462,7 +1513,11 @@ static void build_ui(void)
     // Dicas de borda e pontos da faixa ficam acima do rosto (z-order).
     s_hint_l = make_hint(scr, 24);
     s_hint_r = make_hint(scr, 452);
+#ifdef CONFIG_APP_PROGRAMACAO
+    s_dots = nav_dots_create(scr, NAV_DESCANSO, false);
+#else
     s_dots = nav_dots_create(scr, NAV_DESCANSO, true);
+#endif
 
     build_active_overlay_buttons(scr);
     build_task_view(scr);
@@ -1615,8 +1670,8 @@ void app_main(void)
 #ifndef CONFIG_APP_TRABALHO
     habitat_iniciar();  // cache-habitat (desatualizado até chegar resumo novo)
 #endif
-#ifndef CONFIG_APP_TRABALHO
-    s_has_ai = ai_start();  // o produto Trabalho não tem voz (D7)
+#if !defined(CONFIG_APP_TRABALHO) && !defined(CONFIG_APP_PROGRAMACAO)
+    s_has_ai = ai_start();  // Trabalho e Programação não têm voz (D7)
 #endif
 
     bento_init();

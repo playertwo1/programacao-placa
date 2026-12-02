@@ -1,5 +1,5 @@
-# Compila o simulador com o MSYS2 UCRT64 (veja README.md). Uso: .\compilar.ps1 [-Produto trabalho]
-# Sem -Produto: firmware completo em build\. Com -Produto trabalho: main.c como o alvo trabalho, em build-trabalho\.
+# Compila o simulador com o MSYS2 UCRT64 (veja README.md). Uso: .\compilar.ps1 [-Produto trabalho|programacao]
+# Sem -Produto: firmware completo em build\. Com -Produto: build-<produto>\.
 param([string]$Produto = "")
 $ErrorActionPreference = "Stop"
 $env:MSYSTEM = "UCRT64"

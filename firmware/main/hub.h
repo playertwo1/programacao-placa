@@ -130,10 +130,12 @@ void hub_usage_ui_close(void);
 bool hub_usage_ui_is_open(void);
 
 void hub_agentes_ui_open(void);
+void hub_agentes_ui_open_filtrado(int provedor);
 void hub_agentes_ui_close(void);
 void hub_agente_encerrar_ao_vivo(const char *session_id, uint8_t provedor, uint8_t resultado, const char *projeto);
 bool hub_animacao_ativa(void);
 void hub_pedido_abrir(void);
+void hub_needs_you_habitat(int provedor);
 
 void hub_agent_ui_close(void);
 bool hub_agent_ui_is_open(void);

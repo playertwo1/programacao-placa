@@ -26,6 +26,7 @@
 void firmware_app_main(void);  // app_main() do firmware, renomeado na compilação
 extern int sim_botao_lateral, sim_botao_boot;
 extern bool sim_pc_ligado;
+extern bool sim_orbit_falha_envio, sim_orbit_falha_geracao;
 void sim_fixtures_gravar_agenda(void);
 
 static pthread_mutex_t s_lv_lock;
@@ -76,7 +77,7 @@ static bool orbit_carregar(const char *nome)
 
 static void orbit_tarefas_carregar(const char *nome)
 {
-    char caminho[200], json[3072];
+    char caminho[200], json[6200];
     snprintf(caminho, sizeof caminho, "../../tools/fixtures/orbit_tasks/%s.json", nome);
     FILE *f = fopen(caminho, "rb");
     if (!f) { fprintf(stderr, "fixture não encontrada: %s\n", caminho); return; }
@@ -84,6 +85,20 @@ static void orbit_tarefas_carregar(const char *nome)
     fclose(f);
     json[n] = 0;
     fprintf(stderr, "Orbit tarefas: %s %s\n", nome, orbit_tarefas_injetar(json) ? "aceita" : "RECUSADA");
+}
+
+// Última mensagem sem resposta (orbit.message v1): fixture sintética, sem dado de cliente real.
+static void orbit_mensagem_carregar(const char *nome)
+{
+    char caminho[200], json[1700];
+    snprintf(caminho, sizeof caminho, "../../tools/fixtures/orbit_message/%s.json", nome);
+    FILE *f = fopen(caminho, "rb");
+    if (!f) { printf("ERR fixture %s\n", caminho); fflush(stdout); return; }
+    size_t n = fread(json, 1, sizeof json - 1, f);
+    fclose(f);
+    json[n] = 0;
+    printf("%s orbit_msg %s\n", orbit_mensagem_injetar(json) ? "OK" : "ERR", nome);
+    fflush(stdout);
 }
 
 static void ajuda(void)
@@ -200,29 +215,46 @@ static bool salvar_bmp(const char *caminho)
     return true;
 }
 
-// Confere o leitor em C contra as fixtures do contrato: as válidas entram, as inválidas são recusadas.
+// Confere os leitores em C contra as fixtures dos contratos: as válidas entram, as inválidas são recusadas.
+// tipo 0 = orbit.summary, 1 = orbit.tasks (v1/v2), 2 = orbit.message.
+static bool orbit_aceita(int tipo, const char *json)
+{
+    if (tipo == 0) { orbit_resumo_t r; return orbit_ler(json, &r); }
+    if (tipo == 1) {
+        orbit_tarefas_t *t = orbit_tarefas_novo();
+        bool ok = t && orbit_tarefas_ler(json, t);
+        free(t);
+        return ok;
+    }
+    orbit_mensagem_t m;
+    return orbit_mensagem_ler(json, &m);
+}
+
 static int orbit_teste(void)
 {
-    static const char *const pastas[2] = {"../../tools/fixtures/orbit_summary", "../../tools/fixtures/orbit_summary/invalidos"};
+    static const struct { const char *pasta; int tipo; int valido; } pastas[] = {
+        {"../../tools/fixtures/orbit_summary", 0, 1}, {"../../tools/fixtures/orbit_summary/invalidos", 0, 0},
+        {"../../tools/fixtures/orbit_tasks", 1, 1}, {"../../tools/fixtures/orbit_tasks/invalidos", 1, 0},
+        {"../../tools/fixtures/orbit_message", 2, 1}, {"../../tools/fixtures/orbit_message/invalidos", 2, 0}};
     int falhas = 0;
-    for (int v = 0; v < 2; v++) {
+    for (unsigned v = 0; v < sizeof pastas / sizeof pastas[0]; v++) {
         char padrao[260];
-        snprintf(padrao, sizeof padrao, "%s/*.json", pastas[v]);
+        snprintf(padrao, sizeof padrao, "%s/*.json", pastas[v].pasta);
         WIN32_FIND_DATAA fd;
         HANDLE h = FindFirstFileA(padrao, &fd);
-        if (h == INVALID_HANDLE_VALUE) { printf("ERR pasta %s\n", pastas[v]); return 1; }
+        if (h == INVALID_HANDLE_VALUE) { printf("ERR pasta %s\n", pastas[v].pasta); return 1; }
         do {
-            char caminho[300], json[2048];
-            snprintf(caminho, sizeof caminho, "%s/%s", pastas[v], fd.cFileName);
+            char caminho[300], json[6300];
+            snprintf(caminho, sizeof caminho, "%s/%s", pastas[v].pasta, fd.cFileName);
             FILE *f = fopen(caminho, "rb");
             if (!f) { falhas++; continue; }
             size_t n = fread(json, 1, sizeof json - 1, f);
             fclose(f);
             json[n] = 0;
-            orbit_resumo_t r;
-            bool aceito = orbit_ler(json, &r);
-            bool certo = v == 0 ? aceito : !aceito;
-            printf("%s %s %s\n", certo ? "OK  " : "FALHA", v == 0 ? "valido  " : "invalido", fd.cFileName);
+            bool aceito = orbit_aceita(pastas[v].tipo, json);
+            bool certo = pastas[v].valido ? aceito : !aceito;
+            printf("%s %s %s/%s\n", certo ? "OK  " : "FALHA", pastas[v].valido ? "valido  " : "invalido",
+                   pastas[v].tipo == 0 ? "summary" : pastas[v].tipo == 1 ? "tasks" : "message", fd.cFileName);
             falhas += !certo;
         } while (FindNextFileA(h, &fd));
         FindClose(h);
@@ -357,6 +389,29 @@ static void *console_thread(void *arg)
             pthread_mutex_lock(&s_lv_lock);
             if (casa_ui_is_open()) casa_ui_close(); else casa_ui_open();
             pthread_mutex_unlock(&s_lv_lock);
+        } else if (!strncmp(l, "casa_tocar ", 11)) {
+            pthread_mutex_lock(&s_lv_lock);
+            if (!strcmp(l + 11, "janela")) casa_ui_tocar_janela();
+            else casa_ui_tocar_morador(atoi(l + 11));
+            pthread_mutex_unlock(&s_lv_lock);
+        } else if (!strncmp(l, "orbit_msg ", 10)) {  // "orbit_msg nome-da-fixture": última mensagem sem resposta
+            char nm[100];
+            snprintf(nm, sizeof nm, "%s", l + 10);
+            nm[strcspn(nm, "\r\n")] = 0;
+            orbit_mensagem_carregar(nm);
+        } else if (!strncmp(l, "orbit_tarefas ", 14)) {  // "orbit_tarefas nome-da-fixture": lista do Meu Dia
+            char nm[100];
+            snprintf(nm, sizeof nm, "%s", l + 14);
+            nm[strcspn(nm, "\r\n")] = 0;
+            orbit_tarefas_carregar(nm);
+        } else if (!strncmp(l, "rolar ", 6)) {  // "rolar N": rola a lista (ou o texto aberto) N px para baixo (negativo sobe)
+            pthread_mutex_lock(&s_lv_lock);
+            trabalho_ui_rolar(atoi(l + 6));
+            pthread_mutex_unlock(&s_lv_lock);
+        } else if (!strncmp(l, "orbit_falha_envio ", 18)) {  // 1 = o envio para aprovação falha ("Não enviado")
+            sim_orbit_falha_envio = atoi(l + 18) != 0;
+        } else if (!strncmp(l, "orbit_falha_geracao ", 20)) {  // 1 = a IA falha ao gerar o rascunho
+            sim_orbit_falha_geracao = atoi(l + 20) != 0;
         } else if (!strcmp(l, "orbit_teste")) {
             orbit_teste();
         } else if (!strcmp(l, "sair")) {
@@ -385,6 +440,8 @@ int main(void)
     else {
     orbit_carregar(k_orbit_fixtures[s_orbit++]);
     orbit_tarefas_carregar("completo");
+    orbit_mensagem_carregar("ultima");
+    orbit_definir_acesso("http://orbit-sim", "chave-sim");  // só para a resposta pela placa (ver sim_fixtures.c)
     }
     const char *hu = getenv("HABITAT_SIM_URL"), *hk = getenv("HABITAT_SIM_KEY");
     if (hu && hk) habitat_definir_acesso(hu, hk);

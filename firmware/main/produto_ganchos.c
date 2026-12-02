@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "casa_ui.h"
+#include "habitat.h"
 #include "hub.h"
 #include "mqtt_link.h"
 #include "portal.h"
@@ -14,6 +16,7 @@
 static void fechar_antes(void)
 {
     hub_jobs_fechar();
+    if (casa_ui_is_open()) casa_ui_close();
     if (hub_usage_ui_is_open()) hub_usage_ui_close();
     if (hub_agent_ui_is_open()) hub_agent_ui_close();
     if (hub_pair_ui_is_open()) hub_pair_ui_close();
@@ -49,6 +52,17 @@ static void conexoes(char *broker, size_t nb, char *titulo, size_t nt, char *det
     else snprintf(msgs, nm, "%lu recebidas · %lu enviadas", (unsigned long)st.rx, (unsigned long)st.tx);
 }
 
+static bool contar_trabalhando(unsigned contagem[3])
+{
+    if (hub_contar_trabalhando(contagem)) return true;
+    hab_resumo_t r;
+    if (habitat_obter(&r, NULL) == ORBIT_ATUAL) {
+        for (int i = 0; i < HAB_N; i++) contagem[i] = r.a[i].trabalhando == 1 ? 1u : 0u;
+        return true;
+    }
+    return false;
+}
+
 static const produto_ganchos_t k_ganchos = {
     .fechar_antes = fechar_antes,
     .fechar_depois = fechar_depois,
@@ -56,7 +70,7 @@ static const produto_ganchos_t k_ganchos = {
     .parear = parear,
     .conexoes = conexoes,
     .cidade = cidade,
-    .contar_trabalhando = hub_contar_trabalhando,
+    .contar_trabalhando = contar_trabalhando,
 };
 
 void produto_ganchos_registrar(void) { produto_registrar(&k_ganchos); }

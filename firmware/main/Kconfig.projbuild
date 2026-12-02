@@ -25,6 +25,13 @@ menu "Produto"
             Ligado só pelo alvo trabalho (sdkconfig.trabalho). Sem voz (D7): o
             assistente de IA não sobe. A tela Trabalho vira o início.
 
+    config APP_PROGRAMACAO
+        bool "Produto Programação (Agent Habitat): Casa Viva na tela inicial e sem voz"
+        default n
+        help
+            Ligado pelo alvo programacao (sdkconfig.programacao). Sem voz (D7): o
+            assistente de IA não sobe. A Casa Viva substitui o Descanso.
+
 endmenu
 
 menu "Rede Wi-Fi"

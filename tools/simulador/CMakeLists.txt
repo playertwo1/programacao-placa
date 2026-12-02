@@ -41,8 +41,10 @@ target_include_directories(simulador PRIVATE
 set_source_files_properties(${FW}/main.c PROPERTIES COMPILE_DEFINITIONS "app_main=firmware_app_main")
 target_compile_options(simulador PRIVATE -include ${CMAKE_CURRENT_LIST_DIR}/compat/sdkconfig.h
     -Wno-unused-function -Wno-unused-variable -Wno-format-truncation -Wno-stringop-truncation)
-# -DPRODUTO=trabalho compila o main.c como o alvo trabalho do firmware (F0.2): sem voz e com a tela Trabalho de início.
+# -DPRODUTO=trabalho ou programacao compila o main.c como o respectivo alvo do firmware (F0.2).
 if("${PRODUTO}" STREQUAL "trabalho")
     target_compile_definitions(simulador PRIVATE CONFIG_APP_TRABALHO=1 CONFIG_APP_PRODUTO="trabalho")
+elseif("${PRODUTO}" STREQUAL "programacao")
+    target_compile_definitions(simulador PRIVATE CONFIG_APP_PROGRAMACAO=1 CONFIG_APP_PRODUTO="programacao")
 endif()
 target_link_libraries(simulador PRIVATE lvgl PkgConfig::SDL2)

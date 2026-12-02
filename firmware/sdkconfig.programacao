@@ -1,2 +1,3 @@
-# Produto Programação (Agent Habitat): o firmware atual. Sobrepor ao sdkconfig local.
+# Produto Programação (Agent Habitat): Casa Viva na tela inicial, sem voz (D7). Sobrepor ao sdkconfig local.
 CONFIG_APP_PRODUTO="programacao"
+CONFIG_APP_PROGRAMACAO=y
