@@ -89,7 +89,7 @@ static void cartao_num(int x, int y, int w, int h, int v, const char *legenda, u
     lv_obj_align(num, LV_ALIGN_TOP_MID, 0, 0);
     lv_obj_t *lg = texto(c, &font_inter_20, COL_MUTED, 0, 0, legenda);
     lv_label_set_long_mode(lg, LV_LABEL_LONG_WRAP);
-    lv_obj_set_width(lg, w - 20);
+    lv_obj_set_width(lg, w - 4);
     lv_obj_set_style_text_align(lg, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(lg, LV_ALIGN_TOP_MID, 0, 44);
 }
@@ -148,7 +148,7 @@ static void pagina_hoje(const orbit_resumo_t *r, orbit_estado_t e, time_t recebi
 
     cartao_num(20, 238, 142, 100, r->sem_resposta, "Sem resposta", COL_LARANJA, atual);
     cartao_num(169, 238, 142, 100, r->rascunhos, "Rascunhos", 0, atual);
-    cartao_num(318, 238, 142, 100, r->pend_hoje, "Retornos hoje", 0, atual);
+    cartao_num(318, 238, 142, 100, r->pend_hoje, "Retornos", 0, atual);
 
     texto(s_conteudo, &font_inter_24, COL_IVORY, 24, 346, "Agenda");
     lv_obj_t *ag = caixa(s_conteudo, 20, 380, 440, 54, 16);
@@ -165,7 +165,7 @@ static void pagina_mensagens(const orbit_resumo_t *r, bool atual)
 {
     cabecalho("CONVERSAS", "Mensagens");
     cartao_num(20, 100, 216, 100, r->sem_resposta, "Sem resposta", COL_LARANJA, atual);
-    cartao_num(244, 100, 216, 100, r->rascunhos, "Rascunhos aguardando", 0, atual);
+    cartao_num(244, 100, 216, 100, r->rascunhos, "Rascunhos", 0, atual);
     lv_obj_t *c = caixa(s_conteudo, 20, 214, 440, 150, 22);
     const char *msg = r->sem_resposta == ORBIT_AUSENTE ? "Indisponível"
                       : (r->sem_resposta == 0 && r->rascunhos == 0) ? "Nenhuma conversa esperando"
