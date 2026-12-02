@@ -38,6 +38,10 @@ bool alarms_complete_id(uint32_t id);
 // Próximo alarme ativo depois de `now` (olha até 32 dias à frente, conta adiados). false se não houver.
 bool alarms_next(time_t now, time_t *when, char *label, size_t len);
 
+// Até `max` próximos alarmes ativos, do mais cedo ao mais tarde (conta adiados). Devolve quantos.
+typedef struct { time_t quando; char rotulo[64]; } alarm_proximo_t;
+int alarms_proximos(time_t now, alarm_proximo_t *out, int max);
+
 // Snooze (adiar) e configurações
 bool alarms_snooze_occurrence(uint32_t id, bool *out_limit_reached);
 int alarms_get_snooze_duration_sec(void);

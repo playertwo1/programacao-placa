@@ -338,11 +338,38 @@ static void pagina_agenda(const orbit_resumo_t *r)
 static void pagina_alarmes(void)
 {
     cabecalho("DESPERTADOR", "Alarmes");
-    lv_obj_t *c = caixa(s_conteudo, 20, 100, 440, 110, 22);
-    char b[32];
-    int n = alarms_count();
-    snprintf(b, sizeof b, n == 1 ? "1 alarme" : "%d alarmes", n);
-    lv_obj_center(texto(c, &font_inter_36, n ? COL_IVORY : COL_MUTED, 0, 0, n ? b : "Nenhum alarme"));
+    alarm_proximo_t p[4];
+    time_t agora = time(NULL);
+    int n = alarms_proximos(agora, p, 4);
+    if (n == 0) {
+        lv_obj_t *c = caixa(s_conteudo, 20, 100, 440, 110, 22);
+        lv_obj_center(texto(c, &font_inter_36, COL_MUTED, 0, 0, "Nenhum alarme"));
+        return;
+    }
+    lv_obj_t *c = caixa(s_conteudo, 20, 100, 440, n * 62 + 8, 22);
+    for (int i = 0; i < n; i++) {
+        char h[8], q[8];
+        hhmm(p[i].quando, h, sizeof h);
+        if (mesmo_dia(p[i].quando, agora)) snprintf(q, sizeof q, "hoje");
+        else if (mesmo_dia(p[i].quando, agora + 86400)) snprintf(q, sizeof q, "amanhã");
+        else {
+            struct tm tm_;
+            localtime_r(&p[i].quando, &tm_);
+            snprintf(q, sizeof q, "%s", k_dia[tm_.tm_wday]);
+        }
+        int y = 4 + i * 62;
+        texto(c, &font_inter_36, i == 0 ? COL_LARANJA : COL_IVORY, 18, y + 8, h);
+        lv_obj_t *r = texto(c, &font_inter_24, COL_IVORY, 138, y + 16, p[i].rotulo[0] ? p[i].rotulo : "Alarme");
+        lv_label_set_long_mode(r, LV_LABEL_LONG_DOT);
+        lv_obj_set_size(r, 190, 30);
+        lv_obj_t *d = texto(c, &font_inter_24, COL_MUTED, 0, y + 16, q);
+        lv_obj_align(d, LV_ALIGN_TOP_RIGHT, -18, y + 16);
+        if (i < n - 1) {
+            lv_obj_t *ln = caixa(c, 18, y + 62, 404, 1, -1);
+            lv_obj_set_style_bg_color(ln, lv_color_hex(COL_DIVIDER), 0);
+            lv_obj_set_style_bg_opa(ln, LV_OPA_COVER, 0);
+        }
+    }
 }
 
 static void linha_mais(lv_obj_t *c, int y, const char *nome, int v, uint32_t cor, bool atual)

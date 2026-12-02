@@ -259,6 +259,16 @@ static void *console_thread(void *arg)
             pthread_mutex_lock(&s_lv_lock);
             trabalho_ui_teste(atoi(l + 9));
             pthread_mutex_unlock(&s_lv_lock);
+        } else if (!strncmp(l, "alarme ", 7)) {  // "alarme HH MM rótulo": cria alarme diário
+            int h = 0, m = 0, off = 0;
+            if (sscanf(l + 7, "%d %d %n", &h, &m, &off) >= 2) {
+                char rot[64];
+                snprintf(rot, sizeof rot, "%s", l + 7 + off);
+                rot[strcspn(rot, "\r\n")] = 0;
+                pthread_mutex_lock(&s_lv_lock);
+                alarms_add(h, m, 0x7F, rot);
+                pthread_mutex_unlock(&s_lv_lock);
+            }
         } else if (!strncmp(l, "toque ", 6)) {  // "toque X Y": clique do mouse na janela
             int x = 0, y = 0;
             sscanf(l + 6, "%d %d", &x, &y);

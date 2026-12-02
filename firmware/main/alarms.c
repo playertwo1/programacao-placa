@@ -570,36 +570,50 @@ static bool check_repeat_match(const alarm_item_t *a, const struct tm *tm)
     }
 }
 
-bool alarms_next(time_t now, time_t *when, char *label, size_t len)
+// Próxima ocorrência do alarme depois de `now` (conta adiado); 0 se não houver em 32 dias.
+static time_t proxima_ocorrencia(const alarm_item_t *a, time_t now)
 {
-    if (!s_lock || now <= 1700000000) return false;
-    bool achou = false;
-    time_t melhor = 0;
+    if (a->snooze_until > now) return (time_t)a->snooze_until;
+    for (int d = 0; d < 32; d++) {
+        struct tm tm;
+        time_t dia = now + (time_t)d * 86400;
+        localtime_r(&dia, &tm);
+        tm.tm_hour = a->hour; tm.tm_min = a->min; tm.tm_sec = 0; tm.tm_isdst = -1;
+        time_t t = mktime(&tm);
+        if (t > now && check_repeat_match(a, &tm)) return t;
+    }
+    return 0;
+}
+
+int alarms_proximos(time_t now, alarm_proximo_t *out, int max)
+{
+    if (!s_lock || now <= 1700000000 || !out || max <= 0) return 0;
+    int n = 0;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     for (int i = 0; i < s_count; i++) {
         const alarm_item_t *a = &s_alarms[i];
         if (!a->enabled) continue;
-        time_t cand = 0;
-        if (a->snooze_until > now) cand = (time_t)a->snooze_until;
-        else {
-            for (int d = 0; d < 32 && !cand; d++) {
-                struct tm tm;
-                time_t dia = now + (time_t)d * 86400;
-                localtime_r(&dia, &tm);
-                tm.tm_hour = a->hour; tm.tm_min = a->min; tm.tm_sec = 0; tm.tm_isdst = -1;
-                time_t t = mktime(&tm);
-                if (t > now && check_repeat_match(a, &tm)) cand = t;
-            }
-        }
-        if (cand && (!achou || cand < melhor)) {
-            achou = true;
-            melhor = cand;
-            if (label && len) snprintf(label, len, "%s", a->label);
-        }
+        time_t t = proxima_ocorrencia(a, now);
+        if (!t) continue;
+        int k;
+        if (n < max) k = n++;
+        else if (t < out[max - 1].quando) k = max - 1;
+        else continue;
+        while (k > 0 && out[k - 1].quando > t) { out[k] = out[k - 1]; k--; }
+        out[k].quando = t;
+        snprintf(out[k].rotulo, sizeof out[k].rotulo, "%s", a->label);
     }
     xSemaphoreGive(s_lock);
-    if (achou && when) *when = melhor;
-    return achou;
+    return n;
+}
+
+bool alarms_next(time_t now, time_t *when, char *label, size_t len)
+{
+    alarm_proximo_t p;
+    if (alarms_proximos(now, &p, 1) < 1) return false;
+    if (when) *when = p.quando;
+    if (label && len) snprintf(label, len, "%s", p.rotulo);
+    return true;
 }
 
 bool alarms_poll_due(time_t now, uint32_t *out_id, char *out_label, size_t len,
