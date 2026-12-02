@@ -1,6 +1,6 @@
 # Bloco O — Firmware Trabalho / Orbit
 
-Volta ao [índice](../DOIS-FIRMWARES.md). Repositório do dado: `playertwo1/orbit-pj` (consultado em 01/12/2026, commit `935689d`).
+Volta ao [roadmap do Orbit/Trabalho](../ORBIT-TRABALHO.md). Repositório do dado: `playertwo1/orbit-pj` (consultado em 01/12/2026, commit `935689d`).
 
 **O que o Orbit já tem e serve à placa:**
 - `GET /api/today`: follow-ups do dia, agenda e oportunidades (`todayData` em `src/http_commercial.ts`).

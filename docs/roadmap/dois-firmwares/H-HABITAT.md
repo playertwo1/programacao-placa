@@ -1,6 +1,6 @@
 # Bloco H — Firmware Programação / Agent Habitat
 
-Volta ao [índice](../DOIS-FIRMWARES.md). Referência: `playertwo1/agent-habitat` 0.1.0 (Electron; não portar código nem Godot, só a lógica das cenas).
+Volta ao [roadmap do Habitat/Programação](../HABITAT-PROGRAMACAO.md). Referência: `playertwo1/agent-habitat` 0.1.0 (Electron; não portar código nem Godot, só a lógica das cenas).
 
 **O que o Habitat já tem e serve à placa:**
 - 8 cenas estáveis `000`–`111` (Claude, Codex, Antigravity). Sessão parada não tira o morador de casa; ele só sai com trabalho ativo confirmado ou ação pendente. Ao terminar, comemora e volta pela porta.
