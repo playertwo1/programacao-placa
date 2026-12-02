@@ -7,6 +7,8 @@
 #include "driver/gpio.h"
 #include "fonts.h"
 #include "alarms.h"
+#include "descanso_eco.h"
+#include "nav.h"
 #include "orbit.h"
 #include "tasks_ui.h"
 #include "ui_common.h"
@@ -271,11 +273,20 @@ static void pagina_meu_dia(void)
         hhmm(recebido, h, sizeof h);
         snprintf(b, sizeof b, "DESATUALIZADO ÀS %s", h);
     } else if (total) snprintf(b, sizeof b, "FEITAS %d DE %d", feitas, total);
+    else if (do_orbit && ot.com_cliente > 0) snprintf(b, sizeof b, "NO ORBIT");
     else snprintf(b, sizeof b, "SEM PENDÊNCIAS");
     cabecalho(b, "Meu Dia");
     lv_obj_t *c = caixa(s_conteudo, 20, 100, 440, 336, 24);
     if (n == 0) {
-        lv_obj_center(texto(c, &font_inter_24, COL_MUTED, 0, 0, do_orbit ? "Tudo feito por hoje" : "Sem tarefas hoje"));
+        char m[64];
+        if (do_orbit && ot.com_cliente > 0) {
+            snprintf(m, sizeof m, ot.com_cliente == 1 ? "1 tarefa de cliente" : "%d tarefas de clientes", ot.com_cliente);
+            lv_obj_t *l1 = texto(c, &font_inter_36, COL_IVORY, 0, 0, m);
+            lv_obj_align(l1, LV_ALIGN_CENTER, 0, -22);
+            lv_obj_align(texto(c, &font_inter_20, COL_MUTED, 0, 0, "ficam no notebook"), LV_ALIGN_CENTER, 0, 28);
+        } else {
+            lv_obj_center(texto(c, &font_inter_24, COL_MUTED, 0, 0, do_orbit ? "Tudo feito por hoje" : "Sem tarefas hoje"));
+        }
         return;
     }
     int linhas = n > 6 ? 6 : n;
@@ -506,15 +517,22 @@ static void abrir_detalhe(uint32_t id, const char *titulo, bool do_orbit)
     botao_largo(350, "Voltar", COL_BG, COL_MUTED, cb_fechar);
 }
 
+// Deslize lateral vindo da navegação (o mesmo detector do toque real): +1 avança, -1 volta uma página.
+static void deslize(int dir)
+{
+    if (s_overlay || !s_painel) return;
+    int p = s_pagina + dir;
+    if (p < 0 || p >= N_PAGINAS) return;
+    s_pagina = p;
+    montar();
+}
+
 static void gesto(lv_event_t *ev)
 {
     (void)ev;
-    if (s_overlay) return;
     lv_dir_t dir = lv_indev_get_gesture_dir(lv_indev_active());
-    if (dir == LV_DIR_LEFT && s_pagina < N_PAGINAS - 1) s_pagina++;
-    else if (dir == LV_DIR_RIGHT && s_pagina > 0) s_pagina--;
-    else return;
-    montar();
+    if (dir == LV_DIR_LEFT) deslize(1);
+    else if (dir == LV_DIR_RIGHT) deslize(-1);
 }
 
 // Botões de cima: BOOT (GPIO0) volta uma página, o lateral (GPIO18) avança. Dispara ao soltar.
@@ -529,6 +547,7 @@ static void botoes(lv_timer_t *t)
     if (lat == 1 && ant_lat == 0) dir = 1;
     ant_boot = boot;
     ant_lat = lat;
+    if (dir && descanso_eco_acordar()) return;  // o primeiro aperto só acorda a tela
     if (s_overlay) return;
     int p = s_pagina + dir;
     if (dir && p >= 0 && p < N_PAGINAS) trabalho_ui_ir(p);
@@ -560,8 +579,8 @@ void trabalho_ui_open(void)
     trabalho_ui_close();
     s_painel = ui_panel_fullscreen(lv_layer_top());
     lv_obj_add_flag(s_painel, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_remove_flag(s_painel, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_event_cb(s_painel, gesto, LV_EVENT_GESTURE, NULL);
+    lv_obj_remove_flag(s_painel, LV_OBJ_FLAG_SCROLLABLE);
     s_conteudo = caixa(s_painel, 0, 0, 480, 440, -1);
     lv_obj_remove_flag(s_conteudo, LV_OBJ_FLAG_GESTURE_BUBBLE);
     lv_obj_add_flag(s_conteudo, LV_OBJ_FLAG_GESTURE_BUBBLE);
@@ -578,10 +597,12 @@ void trabalho_ui_open(void)
                          .pull_down_en = GPIO_PULLDOWN_DISABLE, .intr_type = GPIO_INTR_DISABLE};
     gpio_config(&cfg);
     s_timer_botoes = lv_timer_create(botoes, 20, NULL);
+    nav_lateral_livre(true, deslize);
 }
 
 void trabalho_ui_close(void)
 {
+    nav_lateral_livre(false, NULL);
     if (s_timer) lv_timer_delete(s_timer);
     s_timer = NULL;
     if (s_timer_botoes) lv_timer_delete(s_timer_botoes);

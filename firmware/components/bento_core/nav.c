@@ -24,6 +24,8 @@ static nav_page_t s_cur = NAV_DESCANSO;
 static nav_back_fn s_stack[STACK_MAX];
 static int s_stack_n = 0;
 static int s_block = 0;
+static bool s_lateral_livre = false;
+static void (*s_lateral_fn)(int) = NULL;
 static bool (*s_idle_fn)(void) = NULL;
 static void (*s_down_fn)(void) = NULL;
 
@@ -46,6 +48,12 @@ nav_page_t nav_current(void) { return s_cur; }
 bool nav_in_detail(void) { return s_stack_n > 0; }
 bool nav_gesture_consumed(void) { return s_consumed; }
 void nav_mark_consumed(void) { s_consumed = true; }
+
+void nav_lateral_livre(bool on, void (*lateral)(int dir))
+{
+    s_lateral_livre = on;
+    s_lateral_fn = on ? lateral : NULL;
+}
 
 void nav_block(bool on)
 {
@@ -158,6 +166,11 @@ static bool dispatch(gesto_t g)
     if (s_block > 0 || descanso_eco_ativo()) return false;
     bool idle = s_idle_fn ? s_idle_fn() : true;
     if (s_cur == NAV_DESCANSO && s_stack_n == 0 && !idle) return false;
+
+    if (s_lateral_livre && s_stack_n == 0 && g != G_DOWN) {
+        if (s_lateral_fn) s_lateral_fn(g == G_LEFT ? 1 : -1);
+        return true;
+    }
 
     if (s_stack_n > 0) {
         // Vertical fica com a rolagem das listas do detalhe.

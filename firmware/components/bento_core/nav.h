@@ -62,6 +62,10 @@ bool nav_in_detail(void);
 // Contador: cada nav_block(true) precisa de um nav_block(false).
 void nav_block(bool on);
 
+// Tela do produto que usa os deslizes laterais por conta própria (ex.: Trabalho): com ela ligada, e sem detalhe
+// aberto, esquerda/direita não trocam a faixa e vão para o callback; "para baixo" e a volta de detalhes seguem valendo.
+void nav_lateral_livre(bool on, void (*lateral)(int dir));  // dir: +1 esquerda (avança), -1 direita (volta)
+
 // Volta ao Descanso: esvazia a pilha de volta e zera nav_block (o botao
 // lateral e os alertas fecham tudo por ui_close_all_overlays).
 void nav_reset(void);

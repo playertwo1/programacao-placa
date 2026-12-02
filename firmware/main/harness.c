@@ -37,6 +37,7 @@
 #include "mqtt_link.h"
 #include "bento_ui.h"
 #include "net.h"
+#include "orbit.h"
 #include "portal.h"
 #include "sdcard_store.h"
 #include "settings_ui.h"
@@ -648,6 +649,42 @@ static void handle_line(const char *line)
             r_url[ul] = '\0';
             hub_set_urls(NULL, NULL, r_url, sp + 1);
             usj_printf("OK hub relay r_url=%s\n", r_url);
+        }
+    } else if (strncmp(line, "orbit set ", 10) == 0) {
+        // "orbit set URL CHAVE": fixa o endereço e a chave do Orbit. A chave não é impressa.
+        const char *args = line + 10;
+        const char *sp = strchr(args, ' ');
+        char url[160] = "", chave[96] = "";
+        if (!sp || sp == args) {
+            usj_printf("ERR orbit_set_args\n");
+        } else {
+            size_t n = (size_t)(sp - args);
+            if (n >= sizeof(url)) n = sizeof(url) - 1;
+            memcpy(url, args, n);
+            url[n] = 0;
+            strlcpy(chave, sp + 1, sizeof(chave));
+            orbit_definir_acesso(url, chave[0] ? chave : NULL);
+            usj_printf("OK orbit set url=%s (chave omitida)\n", url);
+        }
+    } else if (strcmp(line, "orbit url") == 0) {
+        char url[160];
+        orbit_obter_url(url, sizeof(url));
+        usj_printf("OK orbit url=%s\n", url);
+    } else if (strncmp(line, "wifi set ", 9) == 0) {
+        // "wifi set SSID<TAB>SENHA": cadastra e conecta. A senha nunca é impressa nem registrada no log.
+        const char *args = line + 9;
+        const char *tab = strchr(args, '\t');
+        char ssid[33] = "", senha[65] = "";
+        if (!tab || tab == args) {
+            usj_printf("ERR wifi_set_args\n");
+        } else {
+            size_t n = (size_t)(tab - args);
+            if (n >= sizeof(ssid)) n = sizeof(ssid) - 1;
+            memcpy(ssid, args, n);
+            ssid[n] = '\0';
+            strlcpy(senha, tab + 1, sizeof(senha));
+            net_connect_new(ssid, senha);
+            usj_printf("OK wifi set ssid=%s (senha omitida)\n", ssid);
         }
     } else if (strcmp(line, "hub test") == 0) {
         char rep[256] = "";

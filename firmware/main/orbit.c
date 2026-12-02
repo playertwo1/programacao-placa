@@ -12,6 +12,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "http_util.h"
+#include "net.h"
 #include "nvs.h"
 #include "persist.h"
 #include "sdkconfig.h"
@@ -380,10 +381,15 @@ static void tarefa(void *arg)
             vTaskDelay(pdMS_TO_TICKS(5000));
             continue;
         }
+        if (!net_connected()) {  // sem rede não há o que consultar: espera subir e tenta logo, sem recuo
+            espera_s = 45;
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            continue;
+        }
         char rota[200];
         snprintf(rota, sizeof rota, "%s/api/device/summary", url);
         char *resp = NULL;
-        int st = http_request_psram(rota, HTTP_METHOD_GET, chave, NULL, NULL, 0, 2500, &resp, MAX_BYTES + 1);
+        int st = http_request_psram(rota, HTTP_METHOD_GET, chave, NULL, NULL, 0, 8000, &resp, MAX_BYTES + 1);
         orbit_resumo_t r;
         if (st == 200 && resp && orbit_ler(resp, &r)) {
             guardar(&r, true, resp);
@@ -396,7 +402,7 @@ static void tarefa(void *arg)
         free(resp);
         resp = NULL;
         snprintf(rota, sizeof rota, "%s/api/device/tasks", url);
-        st = http_request_psram(rota, HTTP_METHOD_GET, chave, NULL, NULL, 0, 2500, &resp, MAX_TAREFAS_BYTES + 1);
+        st = http_request_psram(rota, HTTP_METHOD_GET, chave, NULL, NULL, 0, 8000, &resp, MAX_TAREFAS_BYTES + 1);
         orbit_tarefas_t tr;
         if (st == 200 && resp && orbit_tarefas_ler(resp, &tr)) guardar_tarefas(&tr);
         free(resp);
