@@ -24,7 +24,7 @@ set(FIRMWARE_C
 list(TRANSFORM FIRMWARE_C PREPEND ${FW}/)
 
 add_executable(simulador
-    src/sim_main.c src/sim_rtos.c src/sim_stubs.c
+    src/sim_main.c src/sim_rtos.c src/sim_stubs.c src/sim_fixtures.c
     ${FIRMWARE_C}
     ${FW}/bento/bento_ui.cpp
     ${FW}/fonts/font_inter_20.c ${FW}/fonts/font_inter_24.c

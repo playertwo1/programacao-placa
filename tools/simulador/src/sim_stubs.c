@@ -91,12 +91,6 @@ esp_err_t esp_http_client_perform(esp_http_client_handle_t h) { (void)h; return 
 esp_err_t esp_http_client_set_post_field(esp_http_client_handle_t h, const char *d, int n) { (void)h; (void)d; (void)n; return ESP_OK; }
 esp_err_t esp_http_client_close(esp_http_client_handle_t h) { (void)h; return ESP_OK; }
 esp_err_t esp_http_client_cleanup(esp_http_client_handle_t h) { free(h); return ESP_OK; }
-int http_request_psram(const char *u, esp_http_client_method_t m, const char *b, const char *c, const char *body, int bl, int t, char **o, size_t mx)
-{
-    (void)u; (void)m; (void)b; (void)c; (void)body; (void)bl; (void)t; (void)mx;
-    if (o) *o = NULL;
-    return -1;
-}
 
 // ---- portal ----
 bool portal_start(bool s) { (void)s; return false; }

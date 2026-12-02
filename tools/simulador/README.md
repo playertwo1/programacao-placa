@@ -42,6 +42,15 @@ Linhas aceitas: `tecla X`, `snap arquivo.bmp`, `esperar ms`, `sair`. Exemplo:
 "esperar 2500`nsnap capturas/descanso.bmp`ntecla U`nesperar 1500`nsnap capturas/uso.bmp`nsair" | .\build\simulador.exe
 ```
 
-## O que ainda não tem dados
+## Dados de teste (PC de mentira)
 
-Uso, agentes reais, agenda e clima ficam vazios ("Sem dados"). Para ver estados com dados, use as prévias (`A`, `N`, `H`, `R`, `P`). Alimentar o Uso por conta (U3) e a agenda com fixtures é o próximo passo natural.
+`src/sim_fixtures.c` responde no lugar do Lumen e do Worker pelo mesmo caminho HTTP que o hub do firmware usa, então Uso, Agentes e a linha de agenda do Descanso vêm do código real:
+
+- **Uso:** Claude, Codex e Antigravity com 5 h e semana, o modelo mais pesado do Claude (Opus) e o ritmo (acaba antes do reset / chega a 58% no reset). As porcentagens de 5 h sobem devagar com o relógio.
+- **Agentes:** 2 do Claude, 2 do Codex (um esperando) e 1 do Antigravity.
+- **Histórico de 20 semanas** do uso e **agenda** do hub (4 compromissos de hoje).
+- **Tela Agenda:** 8 compromissos de hoje e dos próximos dias, gravados em `sim-data/agenda.json` a cada abertura, relativos à data atual.
+
+`K` desliga o PC de mentira: o Uso passa a "Sem conexão" e dá para conferir os estados de dado ausente e antigo.
+
+Ainda sem dados: o histórico de turnos da tela Agentes (vem só por MQTT), clima real, MQTT e o pedido do agente (use `N`). Para mudar os valores, edite `src/sim_fixtures.c`.

@@ -1,0 +1,130 @@
+// "PC de mentira": responde no lugar do Lumen e do Worker, com dados de teste que mudam com o relógio.
+// O hub do firmware consulta estas rotas pelo mesmo caminho HTTP de sempre.
+#include <direct.h>
+#include <stdbool.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "esp_http_client.h"
+#include "http_util.h"
+
+bool sim_pc_ligado = true;  // tecla K: desliga o "PC" (Lumen fora do ar)
+
+static int tempo_s(void) { return (int)time(NULL); }
+
+static char *copiar(const char *s) { return strdup(s); }
+
+// Uso: porcentagens sobem devagar durante a execução; renovação em minutos.
+static char *json_uso(void)
+{
+    int t = tempo_s() % 3600;
+    int cl5 = 38 + t / 240, cx5 = 12 + t / 400;
+    char b[1500];
+    snprintf(b, sizeof b,
+        "{\"claudeSessionPct\":%d,\"claudeSessionResetMin\":%d,\"claudeWeekPct\":63,\"claudeWeekResetMin\":3120,"
+        "\"codexSessionPct\":%d,\"codexSessionResetMin\":212,\"codexWeekPct\":27,\"codexWeekResetMin\":6240,"
+        "\"antigravitySessionPct\":55,\"antigravitySessionResetMin\":96,\"antigravityWeekPct\":34,\"antigravityWeekResetMin\":4800,"
+        "\"claudeModelWeekPct\":71,\"claudeModelWeekResetMin\":3120,\"claudeModelWeekLabel\":\"Opus\","
+        "\"claudeForecastState\":\"exhausts\",\"claudeForecastAt\":%d,\"claudeForecastOffsetMin\":-52,"
+        "\"codexForecastState\":\"at_reset\",\"codexForecastPctAtReset\":58,\"codexForecastPaceFactor\":0.8}",
+        cl5 > 99 ? 99 : cl5, 115 - t / 60 % 100, cx5 > 99 ? 99 : cx5, tempo_s() + 3600);
+    return copiar(b);
+}
+
+// Agentes: 2 do Claude, 2 do Codex (um esperando), 1 do Antigravity.
+static char *json_agentes(void)
+{
+    char b[2200];
+    snprintf(b, sizeof b,
+        "{\"v\":2,\"seq\":%d,\"agents\":{"
+        "\"claude\":{\"active_count\":2,\"jobs\":["
+        "{\"task_id\":\"c1\",\"state\":\"working\",\"project\":\"esp32-s3-amoled\",\"activity\":\"Editando hub.c\",\"model\":\"claude-opus-4\",\"effort\":\"alto\",\"updated_ms\":1200},"
+        "{\"task_id\":\"c2\",\"state\":\"working\",\"project\":\"segundamente\",\"activity\":\"Lendo o roadmap\",\"model\":\"claude-sonnet-4\",\"effort\":\"medio\",\"updated_ms\":4000}]},"
+        "\"codex\":{\"active_count\":2,\"jobs\":["
+        "{\"task_id\":\"x1\",\"state\":\"working\",\"project\":\"coucou\",\"activity\":\"Rodando testes\",\"model\":\"gpt-6\",\"effort\":\"alto\",\"updated_ms\":2500},"
+        "{\"task_id\":\"x2\",\"state\":\"waiting\",\"project\":\"orbit\",\"activity\":\"Esperando resposta\",\"model\":\"gpt-6\",\"effort\":\"medio\",\"updated_ms\":9000}]},"
+        "\"antigravity\":{\"active_count\":1,\"jobs\":["
+        "{\"task_id\":\"a1\",\"state\":\"working\",\"project\":\"lumen\",\"activity\":\"Compilando\",\"model\":\"gemini\",\"effort\":\"\",\"updated_ms\":3000}]}}}",
+        tempo_s());
+    return copiar(b);
+}
+
+// Histórico das últimas 20 semanas (7 dias cada), padrão pseudoaleatório fixo.
+static void hist_provedor(char *o, size_t n, unsigned semente, int ritmo)
+{
+    size_t k = 0;
+    k += snprintf(o + k, n - k, "{\"maxWeeks\":%d,\"maxDays\":%d,\"avgPeakPct\":%d,\"days\":[", 14, 31, 58);
+    for (int i = 0; i < 140; i++) {
+        semente = semente * 1103515245u + 12345u;
+        int r = (int)((semente >> 16) % 100);
+        int pico = r < ritmo ? 20 + (int)((semente >> 8) % 80) : -1;
+        int ativ = pico < 0 ? 0 : (pico > 70 ? 2 : 1);
+        k += snprintf(o + k, n - k, "%s[%d,%d]", i ? "," : "", pico, ativ);
+    }
+    snprintf(o + k, n - k, "]}");
+}
+static char *json_historico(void)
+{
+    static char c[4000], x[4000], b[8200];
+    hist_provedor(c, sizeof c, 7, 80);
+    hist_provedor(x, sizeof x, 99, 55);
+    snprintf(b, sizeof b, "{\"v\":1,\"weeks\":20,\"codingStreakDays\":12,\"stale\":false,\"claude\":%s,\"codex\":%s}", c, x);
+    return copiar(b);
+}
+
+static char *json_agenda_hub(void)
+{
+    return copiar("{\"events\":[{\"time\":\"09:30\",\"title\":\"Daily do time\"},{\"time\":\"11:00\",\"title\":\"Revisão do firmware\"},"
+               "{\"time\":\"15:30\",\"title\":\"Reunião ESP32\"},{\"time\":\"18:00\",\"title\":\"Academia\"}]}");
+}
+
+int http_request_psram(const char *url, esp_http_client_method_t m, const char *bearer, const char *ctype,
+                       const char *body, int body_len, int timeout_ms, char **out, size_t max)
+{
+    (void)m; (void)bearer; (void)ctype; (void)body; (void)body_len; (void)timeout_ms; (void)max;
+    if (out) *out = NULL;
+    if (!sim_pc_ligado) return -1;
+    char *resp = NULL;
+    if (strstr(url, "/v1/ping")) resp = copiar("{\"ok\":true,\"service\":\"lumen-sim\"}");
+    else if (strstr(url, "/api/tokens") || strstr(url, "/v1/usage")) resp = json_uso();
+    else if (strstr(url, "/api/agent-status")) resp = json_agentes();
+    else if (strstr(url, "/api/max-tracker")) resp = json_historico();
+    else if (strstr(url, "/v1/agenda")) resp = json_agenda_hub();
+    if (!resp) return 404;
+    if (out) *out = resp; else free(resp);
+    return 200;
+}
+
+// Calendário da tela Agenda: compromissos de hoje e dos próximos dias, relativos à hora atual.
+void sim_fixtures_gravar_agenda(void)
+{
+    time_t agora = time(NULL);
+    struct tm t;
+    localtime_s(&t, &agora);
+    t.tm_hour = 0; t.tm_min = 0; t.tm_sec = 0; t.tm_isdst = -1;
+    long long dia0 = (long long)mktime(&t);
+    static const struct { int dia, h, m, dur; const char *titulo, *cal, *desc; } ev[] = {
+        {0, 9, 30, 30, "Daily do time", "trabalho", "Meet"},
+        {0, 11, 0, 60, "Revisão do firmware", "trabalho", "Telas v2 do Bento"},
+        {0, 15, 30, 90, "Reunião ESP32", "principal", ""},
+        {0, 18, 0, 60, "Academia", "pessoal", ""},
+        {1, 10, 0, 45, "Dentista", "pessoal", "Rua das Flores, 120"},
+        {1, 14, 0, 60, "Planejamento da semana", "trabalho", ""},
+        {2, 19, 30, 120, "Jantar com a família", "pessoal", ""},
+        {4, 9, 0, 480, "Workshop de firmware", "trabalho", "Dia todo"},
+    };
+    FILE *f;
+    _mkdir("sim-data");
+    f = fopen("sim-data/agenda.json", "wb");
+    if (!f) return;
+    fprintf(f, "{\"prefs\":{\"def_cal\":\"principal\"},\"items\":[");
+    for (unsigned i = 0; i < sizeof ev / sizeof ev[0]; i++) {
+        long long st = dia0 + ev[i].dia * 86400LL + ev[i].h * 3600 + ev[i].m * 60;
+        fprintf(f, "%s{\"u\":\"sim-%u\",\"t\":\"%s\",\"cal\":\"%s\",\"d\":\"%s\",\"st\":%lld,\"et\":%lld,\"lead\":15}",
+                i ? "," : "", i, ev[i].titulo, ev[i].cal, ev[i].desc, st, st + ev[i].dur * 60LL);
+    }
+    fprintf(f, "],\"tomb\":[]}");
+    fclose(f);
+}

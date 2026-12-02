@@ -21,6 +21,8 @@
 
 void firmware_app_main(void);  // app_main() do firmware, renomeado na compilação
 extern int sim_botao_lateral;
+extern bool sim_pc_ligado;
+void sim_fixtures_gravar_agenda(void);
 
 static pthread_mutex_t s_lv_lock;
 static lv_display_t *s_disp;
@@ -55,6 +57,7 @@ static void ajuda(void)
         "  Páginas:  D descanso · U uso · G agentes · T tarefas · L alarmes · C agenda · S ajustes\n"
         "  Rosto:    1 repouso · 2 ouvindo · 3 pensando · 4 falando · 5 tarefa anotada · 6 lembrete · 0 normal\n"
         "  Agentes:  A alterna 0–3 agentes trabalhando · N pedido do agente (NEEDS YOU) · H histórico · R ritmo do uso\n"
+        "  PC:       K liga/desliga o PC de mentira (Lumen: uso, agentes, histórico, agenda)\n"
         "  Outros:   P notificação · B botão lateral (segura) · F1 ajuda · Esc sai\n"
         "  Mouse:    clique e arraste = toque e deslize\n\n");
 }
@@ -94,6 +97,10 @@ static int tecla_impl(SDL_Event *e)
     case SDLK_r: hub_usage_ui_preview_ritmo(); break;
     case SDLK_p: notif_ui_set_preview(); break;
     case SDLK_b: sim_botao_lateral = 0; break;
+    case SDLK_k:
+        sim_pc_ligado = !sim_pc_ligado;
+        fprintf(stderr, "PC (Lumen) %s\n", sim_pc_ligado ? "ligado" : "desligado");
+        break;
     case SDLK_F1: ajuda(); break;
     case SDLK_ESCAPE: exit(0);
     default: break;
@@ -177,9 +184,11 @@ int main(void)
     pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
     pthread_mutex_init(&s_lv_lock, &a);
 
+    sim_fixtures_gravar_agenda();
     lv_init();
     lv_tick_set_cb(tick_ms);
     firmware_app_main();
+    hub_set_urls("http://pc-sim:8737/api/tokens", "http://pc-sim:8787", "http://relay-sim", "chave-sim");
     pthread_t th;
     pthread_create(&th, NULL, console_thread, NULL);
     pthread_detach(th);
