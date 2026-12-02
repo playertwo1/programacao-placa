@@ -21,6 +21,7 @@ static const char *TAG = "orbit";
 
 #define MAX_BYTES 1024
 #define MAX_CONTAGEM 9999
+#define MAX_ESPERA_MIN 129600  // v1.1: 90 dias
 #define CACHE "cache-orbit"
 
 static SemaphoreHandle_t s_lock;
@@ -47,15 +48,20 @@ static bool dentro(const cJSON *obj, const char *const *permitidos)
     return true;
 }
 
-static bool contagem(const cJSON *grupo, const char *campo, int *saida)
+static bool contagem_ate(const cJSON *grupo, const char *campo, int *saida, int max)
 {
     const cJSON *v = cJSON_GetObjectItemCaseSensitive(grupo, campo);
     if (!v) { *saida = ORBIT_AUSENTE; return true; }
     if (!cJSON_IsNumber(v)) return false;
     double d = v->valuedouble;
-    if (d < 0 || d > MAX_CONTAGEM || d != (double)(int)d) return false;
+    if (d < 0 || d > max || d != (double)(int)d) return false;
     *saida = (int)d;
     return true;
+}
+
+static bool contagem(const cJSON *grupo, const char *campo, int *saida)
+{
+    return contagem_ate(grupo, campo, saida, MAX_CONTAGEM);
 }
 
 // ISO 8601 UTC "AAAA-MM-DDTHH:MM:SSZ" -> time_t. false se o formato não bater.
@@ -110,6 +116,7 @@ bool orbit_ler(const char *json, orbit_resumo_t *r)
     r->pend_hoje = r->atrasados = r->sem_resposta = r->rascunhos = ORBIT_AUSENTE;
     r->radar_critico = r->radar_atencao = r->radar_observar = ORBIT_AUSENTE;
     r->automacoes_falhas = r->envios_falhas = ORBIT_AUSENTE;
+    r->espera_max_min = r->espera_ate1h = r->espera_1a4h = r->espera_mais4h = ORBIT_AUSENTE;
     if (!horario_campo(j, "nextAppointmentAt", &r->prox_compromisso, &r->prox_compromisso_ok)) goto fim;
 
     const cJSON *gp;
@@ -120,8 +127,19 @@ bool orbit_ler(const char *json, orbit_resumo_t *r)
             !horario_campo(gp, "nextTimedReturnAt", &r->prox_retorno, &r->prox_retorno_ok)) goto fim;
     }
     if ((gp = cJSON_GetObjectItemCaseSensitive(j, "conversations"))) {
-        static const char *const p[] = {"awaitingReply", NULL};
-        if (!cJSON_IsObject(gp) || !dentro(gp, p) || !contagem(gp, "awaitingReply", &r->sem_resposta)) goto fim;
+        // v1.1 acrescenta a espera; v1 sem esses campos continua valendo (ficam ORBIT_AUSENTE).
+        static const char *const p[] = {"awaitingReply", "oldestWaitingMin", "waitingUnder1h", "waiting1to4h",
+                                        "waitingOver4h", NULL};
+        if (!cJSON_IsObject(gp) || !dentro(gp, p) || !contagem(gp, "awaitingReply", &r->sem_resposta) ||
+            !contagem_ate(gp, "oldestWaitingMin", &r->espera_max_min, MAX_ESPERA_MIN) ||
+            !contagem(gp, "waitingUnder1h", &r->espera_ate1h) || !contagem(gp, "waiting1to4h", &r->espera_1a4h) ||
+            !contagem(gp, "waitingOver4h", &r->espera_mais4h)) goto fim;
+        // As três faixas vêm juntas e somam awaitingReply; senão o payload inteiro é recusado.
+        int faixas = (r->espera_ate1h != ORBIT_AUSENTE) + (r->espera_1a4h != ORBIT_AUSENTE) +
+                     (r->espera_mais4h != ORBIT_AUSENTE);
+        if (faixas != 0 && faixas != 3) goto fim;
+        if (faixas == 3 && (r->sem_resposta == ORBIT_AUSENTE ||
+                            r->espera_ate1h + r->espera_1a4h + r->espera_mais4h != r->sem_resposta)) goto fim;
     }
     if ((gp = cJSON_GetObjectItemCaseSensitive(j, "drafts"))) {
         static const char *const p[] = {"awaitingApproval", NULL};
@@ -387,7 +405,7 @@ static void tarefa(void *arg)
             continue;
         }
         char rota[200];
-        snprintf(rota, sizeof rota, "%s/api/device/summary", url);
+        snprintf(rota, sizeof rota, "%s/api/device/summary?v=1.1", url);
         char *resp = NULL;
         int st = http_request_psram(rota, HTTP_METHOD_GET, chave, NULL, NULL, 0, 8000, &resp, MAX_BYTES + 1);
         orbit_resumo_t r;

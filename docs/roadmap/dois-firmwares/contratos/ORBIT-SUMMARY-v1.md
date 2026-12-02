@@ -1,4 +1,4 @@
-# Contrato `orbit.summary` v1 (O1)
+# Contrato `orbit.summary` v1 / v1.1 (O1)
 
 **Estado:** proposta para aprovação do Rafael (CPO1). Nada implementado no Orbit nem na placa.
 Volta ao [bloco O](../O-ORBIT.md). Fixture: [`tools/fixtures/orbit_summary/`](../../../../tools/fixtures/orbit_summary/). Validador: `python tools/fixtures/validar_orbit_summary.py`.
@@ -53,3 +53,28 @@ Existem dois planos do lado Orbit (`orbit-pj`: `docs/features/PLANO-BENTO-ORBIT.
 - Nomes em inglês camelCase, como no plano do Orbit.
 - `nextAppointmentAt` sem rótulo: a placa escreve "Compromisso às HH:MM". Reduz um campo de texto livre.
 - Limite de "Desatualizado" em 5 minutos.
+
+## v1.1: tempo de espera das conversas (02/12/2026)
+
+**Estado:** implementado no Orbit (D71, `orbit-pj` commit `0be7be4`) e no firmware Trabalho; compilado, ainda não gravado. `schema` continua `1`: a v1.1 só **acrescenta campos opcionais** em `conversations`. Serve à página Mensagens ("a mais antiga espera há…" e as faixas).
+
+```json
+"conversations": {"awaitingReply": 6, "oldestWaitingMin": 425, "waitingUnder1h": 2, "waiting1to4h": 1, "waitingOver4h": 3}
+```
+
+| Campo | Significado | Faixa |
+|---|---|---|
+| `conversations.oldestWaitingMin` | Minutos desde a última mensagem recebida da conversa sem resposta **mais antiga**. **Ausente** quando `awaitingReply` é 0. | inteiro 0 a 129600 (90 dias, a janela de varredura) |
+| `conversations.waitingUnder1h` | Conversas sem resposta há menos de 60 min. | contagem 0 a 9999 |
+| `conversations.waiting1to4h` | Há 60 min ou mais e menos de 240 min. | contagem |
+| `conversations.waitingOver4h` | Há 240 min ou mais. | contagem |
+
+Regras da v1.1:
+1. **Agregados apenas.** A hora de cada conversa fica na memória do Orbit; nunca vai no payload, nem por conversa. Nome, telefone, JID, texto e `client_id` continuam proibidos.
+2. As três faixas vêm **juntas** e **somam `awaitingReply`**. Se o Orbit não tem a hora de todas as conversas, omite as três e `oldestWaitingMin` (a placa mostra "—"). A placa recusa o payload inteiro se vierem só algumas faixas ou se a soma não fechar.
+3. **Ausente não é zero**, como no v1: a placa mostra "—" nos campos ausentes. Com `awaitingReply` 0 e faixas 0, "Mais antiga esperando" mostra "Nenhuma".
+4. **Compatibilidade nos dois sentidos.** Firmware v1 recusa campo desconhecido, então o Orbit só inclui os campos novos em `GET /api/device/summary?v=1.1`; sem `?v=1.1` devolve o v1 exato. O firmware v1.1 pede `?v=1.1` e também aceita um payload v1 (campos novos ausentes). Outro valor de `v` é tratado como v1.
+5. Teto continua 1024 bytes (medido: 457 B na fixture `espera`, 427 B no payload real).
+6. Fixtures: `espera.json`, `espera-zero.json`, `real-do-orbit-v11.json` (contagens reais, sem texto) e, em `invalidos/`, `espera-soma-errada`, `espera-faixa-faltando`, `espera-minutos-grande`, `espera-minutos-texto`. O `completo.json` v1 segue valendo (aceito sem os campos novos).
+
+Não incluí campos extras: o conjunto acima cobre a página com a informação que os dados já permitem calcular sem expor nada.

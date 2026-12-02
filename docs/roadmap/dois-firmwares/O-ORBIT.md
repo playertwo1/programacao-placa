@@ -12,6 +12,7 @@ Volta ao [roadmap do Orbit/Trabalho](../ORBIT-TRABALHO.md). Repositório do dado
 
 ## O1 — Contrato do resumo
 - O1.1 **Proposta escrita em 02/12/2026:** [contrato `orbit.summary` v1](contratos/ORBIT-SUMMARY-v1.md), com fixtures e validador em `tools/fixtures/` (12 casos passando). **Aprovado por Rafael em 02/12/2026 (CPO1).** Texto original: payload `orbit.summary` v1, só contagens e horários:
+  - **v1.1 (02/12/2026):** campos opcionais de espera em `conversations` (`oldestWaitingMin` e faixas `waitingUnder1h`, `waiting1to4h`, `waitingOver4h`), pedidos por `?v=1.1`; Orbit D71 commit `0be7be4`, firmware e página Mensagens compilados, **não gravados** (ver [contrato](contratos/ORBIT-SUMMARY-v1.md#v11-tempo-de-espera-das-conversas-02122026)).
   `generated_at`, `source`, `follow_ups.vencidos`, `follow_ups.hoje`, `conversas_sem_resposta`, `rascunhos_aguardando`, `radar.critico/atencao/observar`, `proximo_compromisso.hora` + `rotulo` (genérico, sem título do evento), `saude.automacoes_falharam`, `saude.envios_falharam`.
 - O1.2 Campo ausente = "Indisponível" na placa; nunca zero.
 - O1.3 Fixture sintética no Bento (`tools/fixtures/orbit_summary.json`) e teste que recusa payload com campo fora da lista.

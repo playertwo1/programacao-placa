@@ -190,16 +190,54 @@ static void linha_num(int y, const char *rotulo, int n, bool atual, uint32_t cor
     linha_info(y, rotulo, b, cor);
 }
 
+// "35 min", "7 h 05 min", "2 d 3 h" (espera da conversa mais antiga, v1.1).
+static void espera_txt(int min, char *b, size_t n)
+{
+    if (min < 60) snprintf(b, n, "%d min", min);
+    else if (min < 1440) snprintf(b, n, "%d h %02d min", min / 60, min % 60);
+    else snprintf(b, n, "%d d %d h", min / 1440, (min % 1440) / 60);
+}
+
+// Faixa de espera: rótulo e número lado a lado. Ausente = "—".
+static void faixa_espera(int x, const char *rotulo, int n, bool atual, uint32_t cor_alerta)
+{
+    char b[8];
+    lv_obj_t *c = caixa(s_conteudo, x, 230, 140, 42, 14);
+    contagem_txt(n, b, sizeof b);
+    uint32_t cor = n == ORBIT_AUSENTE || !atual ? COL_MUTED : (n > 0 && cor_alerta ? cor_alerta : COL_IVORY);
+    lv_obj_align(texto(c, &font_inter_20, COL_MUTED, 0, 0, rotulo), LV_ALIGN_LEFT_MID, 12, 0);
+    lv_obj_align(texto(c, &font_inter_24, cor, 0, 0, b), LV_ALIGN_RIGHT_MID, -12, 0);
+}
+
 static void pagina_mensagens(const orbit_resumo_t *r, bool atual)
 {
     cabecalho("CONVERSAS", "Mensagens");
-    cartao_num(20, 100, 216, 100, r->sem_resposta, "Sem resposta", COL_LARANJA, atual);
-    cartao_num(244, 100, 216, 100, r->rascunhos, "Rascunhos", 0, atual);
-    linha_num(210, "Envios agendados com falha", r->envios_falhas, atual, COL_RED);
-    linha_num(262, "Automações com falha", r->automacoes_falhas, atual, COL_RED);
-    linha_num(314, "Retornos vencidos", r->atrasados, atual, COL_LARANJA);
-    char b[24] = "—", h[8];
+    cartao_num(20, 92, 216, 84, r->sem_resposta, "Sem resposta", COL_LARANJA, atual);
+    cartao_num(244, 92, 216, 84, r->rascunhos, "Rascunhos", 0, atual);
+
+    char b[24] = "—";
     uint32_t cor = COL_MUTED;
+    if (r->espera_max_min != ORBIT_AUSENTE) {
+        espera_txt(r->espera_max_min, b, sizeof b);
+        cor = !atual ? COL_MUTED : (r->espera_max_min >= 240 ? COL_LARANJA : COL_IVORY);
+    } else if (r->sem_resposta == 0) {
+        snprintf(b, sizeof b, "Nenhuma");
+    }
+    linha_info(182, "Mais antiga esperando", b, cor);
+    faixa_espera(20, "< 1 h", r->espera_ate1h, atual, 0);
+    faixa_espera(170, "1–4 h", r->espera_1a4h, atual, 0);
+    faixa_espera(320, "> 4 h", r->espera_mais4h, atual, COL_LARANJA);
+
+    char e[8], a[8];
+    contagem_txt(r->envios_falhas, e, sizeof e);
+    contagem_txt(r->automacoes_falhas, a, sizeof a);
+    snprintf(b, sizeof b, "%s · %s", e, a);
+    bool falhou = r->envios_falhas > 0 || r->automacoes_falhas > 0;
+    linha_info(280, "Falhas: envios · automações", b, !atual ? COL_MUTED : (falhou ? COL_RED : COL_IVORY));
+    linha_num(328, "Retornos vencidos", r->atrasados, atual, COL_LARANJA);
+    char h[8];
+    snprintf(b, sizeof b, "—");
+    cor = COL_MUTED;
     if (r->prox_retorno_ok) {
         if (r->prox_retorno) {
             hhmm(r->prox_retorno, h, sizeof h);
@@ -207,7 +245,7 @@ static void pagina_mensagens(const orbit_resumo_t *r, bool atual)
             cor = atual ? COL_IVORY : COL_MUTED;
         } else snprintf(b, sizeof b, "Nenhum");
     }
-    linha_info(366, "Próximo retorno", b, cor);
+    linha_info(376, "Próximo retorno", b, cor);
 }
 
 static void marcar_feita(lv_event_t *ev)

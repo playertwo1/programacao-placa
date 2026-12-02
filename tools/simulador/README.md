@@ -33,7 +33,7 @@ Tarefas, alarmes e memória ficam em `sim-data/` e sobrevivem entre execuções.
 |---|---|
 | `D` `U` `G` `T` `L` `C` `S` | Descanso, Uso, Agentes, Tarefas, Alarmes, Agenda, Ajustes |
 | `1` a `6`, `0` | Rosto: repouso, ouvindo, pensando, falando, tarefa anotada, lembrete, normal |
-| `W` / `O` | Abre a tela Trabalho (Orbit) / troca a fixture do resumo (completo, dia vazio, parcial, com falhas, nunca recebeu) |
+| `W` / `O` | Abre a tela Trabalho (Orbit) / troca a fixture do resumo (completo v1, com espera v1.1, dia vazio, espera zero, parcial, com falhas, nunca recebeu) |
 | `A` | Alterna 0 a 3 agentes trabalhando |
 | `N` | Pedido do agente (NEEDS YOU), 4 modos |
 | `H` / `R` / `P` | Histórico de agentes / ritmo do uso / notificação |

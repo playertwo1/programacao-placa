@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Valida o contrato orbit.summary v1 (docs/roadmap/dois-firmwares/contratos/ORBIT-SUMMARY-v1.md).
+"""Valida o contrato orbit.summary v1.1 (docs/roadmap/dois-firmwares/contratos/ORBIT-SUMMARY-v1.md).
 
 Uso:
   python tools/fixtures/validar_orbit_summary.py            # roda as fixtures (validas e invalidas)
@@ -13,13 +13,14 @@ from pathlib import Path
 
 MAX_BYTES = 1024
 MAX_CONTAGEM = 9999
+MAX_ESPERA_MIN = 129600  # v1.1: 90 dias
 ISO_Z = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 ZONA = re.compile(r"^[A-Za-z_]+(/[A-Za-z_+\-0-9]+)*$")
 
-# grupo -> {campo: tipo}; tipo "n" = contagem, "t" = horario ISO UTC ou null
+# grupo -> {campo: tipo}; tipo "n" = contagem, "m" = minutos (v1.1), "t" = horario ISO UTC ou null
 GRUPOS = {
     "followups": {"pendingToday": "n", "overdue": "n", "nextTimedReturnAt": "t"},
-    "conversations": {"awaitingReply": "n"},
+    "conversations": {"awaitingReply": "n", "oldestWaitingMin": "m", "waitingUnder1h": "n", "waiting1to4h": "n", "waitingOver4h": "n"},
     "drafts": {"awaitingApproval": "n"},
     "radar": {"critical": "n", "warning": "n", "watch": "n"},
     "health": {"automationsFailed": "n", "scheduledSendsFailed": "n"},
@@ -27,8 +28,8 @@ GRUPOS = {
 RAIZ = {"schema", "generatedAt", "timezone", "nextAppointmentAt", *GRUPOS}
 
 
-def contagem_ok(v):
-    return isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= MAX_CONTAGEM
+def contagem_ok(v, maximo=MAX_CONTAGEM):
+    return isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= maximo
 
 
 def horario_ok(v):
@@ -72,8 +73,18 @@ def validar(texto):
                 erros.append(f"{nome}.{k}: campo fora da lista")
             elif tipo == "n" and not contagem_ok(v):
                 erros.append(f"{nome}.{k}: contagem inteira de 0 a {MAX_CONTAGEM}")
+            elif tipo == "m" and not contagem_ok(v, MAX_ESPERA_MIN):
+                erros.append(f"{nome}.{k}: minutos inteiros de 0 a {MAX_ESPERA_MIN}")
             elif tipo == "t" and not horario_ok(v):
                 erros.append(f"{nome}.{k}: ISO UTC com Z ou null")
+    conv = j.get("conversations")
+    if isinstance(conv, dict):
+        faixas = [conv.get(k) for k in ("waitingUnder1h", "waiting1to4h", "waitingOver4h")]
+        presentes = [f for f in faixas if f is not None]
+        if presentes and len(presentes) != 3:
+            erros.append("conversations: as tres faixas de espera vem juntas")
+        elif len(presentes) == 3 and all(contagem_ok(f) for f in presentes) and sum(presentes) != conv.get("awaitingReply"):
+            erros.append("conversations: as faixas de espera precisam somar awaitingReply")
     return erros
 
 

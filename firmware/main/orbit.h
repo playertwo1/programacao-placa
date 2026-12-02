@@ -1,5 +1,5 @@
 #pragma once
-// Resumo do Orbit para a placa (contrato orbit.summary v1:
+// Resumo do Orbit para a placa (contrato orbit.summary v1.1:
 // docs/roadmap/dois-firmwares/contratos/ORBIT-SUMMARY-v1.md). Só contagens e horários.
 #include <stdbool.h>
 #include <stddef.h>
@@ -17,6 +17,8 @@ typedef struct {
     int pend_hoje, atrasados;          // followups
     time_t prox_retorno;               // 0 = sem retorno com hora; ver prox_retorno_ok
     int sem_resposta;                  // conversations.awaitingReply
+    int espera_max_min;                // v1.1 oldestWaitingMin (AUSENTE também quando não há conversa esperando)
+    int espera_ate1h, espera_1a4h, espera_mais4h;  // v1.1 faixas; somam sem_resposta
     int rascunhos;                     // drafts.awaitingApproval
     int radar_critico, radar_atencao, radar_observar;
     time_t prox_compromisso;           // 0 = nenhum; ver prox_compromisso_ok

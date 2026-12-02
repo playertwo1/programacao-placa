@@ -57,7 +57,7 @@ static unsigned s_orbit = 0;
 
 // Fixtures do contrato orbit.summary (tools/fixtures/orbit_summary/). 0 = nunca recebeu.
 static const char *const k_orbit_fixtures[] = {
-    "completo", "dia-vazio", "parcial-sem-radar", "saude-com-falha",
+    "completo", "espera", "dia-vazio", "espera-zero", "parcial-sem-radar", "saude-com-falha",
 };
 
 static bool orbit_carregar(const char *nome)
