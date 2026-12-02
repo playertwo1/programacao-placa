@@ -10,7 +10,7 @@ Este arquivo é só um índice. Para trabalhar numa fase, leia apenas o document
 
 | Fase | Resultado | Checkpoint | Estado | Documento |
 |---|---|---|---|---|
-| F0 | Núcleo comum e dois alvos de build, sem mudar o que a placa faz hoje | CPF0 | Em andamento (F0.2 e F0.3 feitos: os dois alvos compilam; falta F0.1, separar `bento_core`, e a prova na `COM7`) | [Fundação](dois-firmwares/F-FUNDACAO.md) |
+| F0 | Núcleo comum e dois alvos de build, sem mudar o que a placa faz hoje | CPF0 | Em andamento (F0.1, F0.2 e F0.3 feitos: `bento_core` separado e os dois alvos compilam; falta só a prova na `COM7`) | [Fundação](dois-firmwares/F-FUNDACAO.md) |
 | F1 | Formato único de tarefas, alarmes e configurações, com versão; caches separados por firmware | CPF1 | Em andamento (F1.1 feito e provado no simulador; falta teste de troca na placa) | [Fundação](dois-firmwares/F-FUNDACAO.md) |
 | F2 | Novo mapa de partições validado e tamanhos medidos, sem gravar a placa em uso | CPF2 | Em andamento (mapa gerado e medido; falta só a revisão do Rafael antes do F3) | [Fundação](dois-firmwares/F-FUNDACAO.md) |
 | F3 | Backup completo, restauração provada e autorização para mexer na placa | CPF3 | Não iniciada | [Fundação](dois-firmwares/F-FUNDACAO.md) |

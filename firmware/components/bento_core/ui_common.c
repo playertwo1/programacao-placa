@@ -3,15 +3,13 @@
 #include "agenda_ui.h"
 #include "alarms.h"
 #include "fonts.h"
-#include "hub.h"
 #include "bento_ui.h"
 #include "nav.h"
-#include "portal.h"
+#include "produto.h"
 #include "notif_ui.h"
 #include "sdcard_store.h"
 #include "settings_ui.h"
 #include "tasks_ui.h"
-#include "wifi_ui.h"
 
 lv_obj_t *ui_label(lv_obj_t *pai, const lv_font_t *fonte, uint32_t cor, const char *texto)
 {
@@ -69,14 +67,9 @@ void ui_close_all_overlays(void)
     if (agenda_ui_is_open()) agenda_ui_close();
     if (bento_showcase_is_open()) bento_showcase_close();
     if (sdcard_ui_is_open()) sdcard_ui_close();
-    hub_jobs_fechar();
-    if (hub_usage_ui_is_open()) hub_usage_ui_close();
-    if (hub_agent_ui_is_open()) hub_agent_ui_close();
-    if (hub_pair_ui_is_open()) hub_pair_ui_close();
+    if (produto()->fechar_antes) produto()->fechar_antes();
     if (notif_ui_is_open()) notif_ui_close();
-    // portal em uso fica aberto (sessao do celular); o resto da tela Wi-Fi fecha
-    if (wifi_ui_is_open() && !portal_active()) wifi_ui_close();
     settings_ui_close();  // tolera fechada; fecha tambem Som, Conexoes e Sobre
     nav_reset();
-    if (wifi_ui_is_open()) wifi_ui_open();  // refaz a entrada de volta do portal
+    if (produto()->fechar_depois) produto()->fechar_depois();
 }

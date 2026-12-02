@@ -11,13 +11,12 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "fonts.h"
-#include "hub.h"
+#include "produto.h"
 #include "nav.h"
 #include "net.h"
 #include "nvs.h"
 #include "settings_ui.h"
 #include "ui_common.h"
-#include "weather.h"
 
 enum { CENTRAL, EMPILHADO, HORA_DESTAQUE, CONTORNO, ANALOGICO, SEGMENTOS, MATRIZ, ESTILOS };
 static const char *const nomes[ESTILOS] = {
@@ -229,7 +228,8 @@ static void atualizar(bool tem_pmu)
         hora = h; minuto = m;
         lv_obj_invalidate(relogio);
     }
-    weather_get_city(buf, sizeof(buf));
+    buf[0] = '\0';
+    if (produto()->cidade) produto()->cidade(buf, sizeof(buf));
     rotulo(cidade, buf);
     rotulo(wifi, net_connected() ? LV_SYMBOL_WIFI : "");
     battery_status_t b;
@@ -242,7 +242,7 @@ static void atualizar(bool tem_pmu)
     lv_obj_align(bateria, LV_ALIGN_TOP_RIGHT, -24, 28);
 
     unsigned contagem[3];
-    bool disponivel = hub_contar_trabalhando(contagem);
+    bool disponivel = produto()->contar_trabalhando && produto()->contar_trabalhando(contagem);
     for (unsigned i = 0; i < 3; i++) {
         if (disponivel && contagem[i] > 0) snprintf(buf, sizeof(buf), "%u", contagem[i]);
         else buf[0] = '\0';

@@ -19,7 +19,6 @@
 #include "fonts.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
-#include "hub.h"
 #include "nav.h"
 #include "net.h"
 #include "persist.h"

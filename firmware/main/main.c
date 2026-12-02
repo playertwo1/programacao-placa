@@ -29,6 +29,7 @@
 #include "harness.h"
 #include "hub.h"
 #include "orbit.h"
+#include "produto.h"
 #include "habitat.h"
 #include "mqtt_link.h"
 #include "memory.h"
@@ -1540,6 +1541,7 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(err);
     persist_init();
+    produto_ganchos_registrar();
 
     bsp_display_cfg_t disp_cfg = {
         .lv_adapter_cfg = ESP_LV_ADAPTER_DEFAULT_CONFIG(),

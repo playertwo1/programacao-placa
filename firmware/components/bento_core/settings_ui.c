@@ -14,8 +14,7 @@
 #include "audio.h"
 #include "bsp/esp-bsp.h"
 #include "fonts.h"
-#include "hub.h"
-#include "mqtt_link.h"
+#include "produto.h"
 #include "lvgl.h"
 #include "bento_ui.h"
 #include "nav.h"
@@ -23,7 +22,6 @@
 #include "nvs.h"
 #include "sdcard_store.h"
 #include "tasks_ui.h"
-#include "wifi_ui.h"
 
 #include "esp_app_desc.h"
 #include "esp_lcd_touch.h"
@@ -528,36 +526,23 @@ static void open_av_panel(void)
 
 // ---------- Conexões (c02) ----------
 
-static hub_usage_t s_uso;  // estático: a struct é grande demais para a pilha do timer
-
 static void atualizar_conexoes(void)
 {
     if (!s_con_panel) return;
-    mqtt_link_status_t st;
-    mqtt_link_status(&st);
-    char b[96];
-
-    if (!st.has_broker) strlcpy(b, "Broker · Não configurado", sizeof(b));
-    else if (st.connected) snprintf(b, sizeof(b), "Broker · Conectado · %.28s", st.host);
-    else snprintf(b, sizeof(b), "Broker · %s", mqtt_link_state_text());
+    char b[96], t[48], d[96], m[64];
+    b[0] = t[0] = d[0] = m[0] = 0;
+    if (produto()->conexoes) produto()->conexoes(b, sizeof b, t, sizeof t, d, sizeof d, m, sizeof m);
+    else strlcpy(b, "Broker · Não configurado", sizeof b);
     lv_label_set_text(s_con_lbl[0], b);
-
-    bool tem = hub_usage_snapshot(&s_uso);
-    bool on = tem && s_uso.online;
-    lv_label_set_text(s_con_lbl[1], on ? "Lumen online" : "Lumen offline");
-    if (!on) strlcpy(b, tem && s_uso.has_data ? "Sem dados recentes" : "Sem dados do Lumen", sizeof(b));
-    else snprintf(b, sizeof(b), "Origem dos dados · %s",
-                  s_uso.via_mqtt ? "Broker" : (s_uso.via_relay ? "LAN" : "Local"));
-    lv_label_set_text(s_con_lbl[4], b);
+    lv_label_set_text(s_con_lbl[1], t[0] ? t : "Lumen offline");
+    lv_label_set_text(s_con_lbl[4], d[0] ? d : "Sem dados do Lumen");
 
     // O contrato atual não traz presença do celular para a placa.
     lv_label_set_text(s_con_lbl[2], "Celular");
     lv_label_set_text(s_con_lbl[5], "Sem dado de presença na placa");
 
     lv_label_set_text(s_con_lbl[3], "Mensagens");
-    if (st.last_error[0] && !st.connected) snprintf(b, sizeof(b), "%.46s", st.last_error);
-    else snprintf(b, sizeof(b), "%lu recebidas · %lu enviadas", (unsigned long)st.rx, (unsigned long)st.tx);
-    lv_label_set_text(s_con_lbl[6], b);
+    lv_label_set_text(s_con_lbl[6], m);
 }
 
 static void on_con_timer(lv_timer_t *t) { (void)t; atualizar_conexoes(); }
@@ -646,9 +631,9 @@ static void open_sobre_panel(void)
 // Painel fora da faixa. Os subpainéis abrem por cima e mantêm este por baixo, então o gesto
 // de voltar de cada um retorna para cá; daqui, para o Descanso.
 
-static void on_wifi(lv_event_t *e) { (void)e; wifi_ui_open(); }
+static void on_wifi(lv_event_t *e) { (void)e; if (produto()->abrir_wifi) produto()->abrir_wifi(); }
 static void on_con(lv_event_t *e) { (void)e; open_con_panel(); }
-static void on_pair(lv_event_t *e) { (void)e; hub_pair_ui_open(); }
+static void on_pair(lv_event_t *e) { (void)e; if (produto()->parear) produto()->parear(); }
 static void on_char(lv_event_t *e)
 {
     (void)e;
