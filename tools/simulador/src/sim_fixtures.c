@@ -80,11 +80,31 @@ static char *json_agenda_hub(void)
                "{\"time\":\"15:30\",\"title\":\"Reunião ESP32\"},{\"time\":\"18:00\",\"title\":\"Academia\"}]}");
 }
 
+// Rotas /api/device/* do Orbit de verdade: usa o curl do MSYS2 (só no simulador).
+static int http_real(const char *url, int post, const char *bearer, const char *body, char **out)
+{
+    char cmd[1024];
+    snprintf(cmd, sizeof cmd, "curl -s -m 4 -X %s -H \"Authorization: Bearer %s\" -H \"Content-Type: application/json\" %s%s%s -i \"%s\"",
+             post ? "POST" : "GET", bearer ? bearer : "", body ? "-d '" : "", body ? body : "", body ? "'" : "", url);
+    FILE *p = _popen(cmd, "r");
+    if (!p) return -1;
+    char *buf = calloc(1, 4096);
+    size_t n = fread(buf, 1, 4095, p);
+    _pclose(p);
+    buf[n] = 0;
+    int st = strncmp(buf, "HTTP/", 5) == 0 ? atoi(buf + 9) : -1;
+    char *corpo = strstr(buf, "\n\n");  // _popen em modo texto troca CRLF por LF
+    if (corpo) memmove(buf, corpo + 2, strlen(corpo + 2) + 1);
+    if (out) *out = buf; else free(buf);
+    return st > 0 ? st : -1;
+}
+
 int http_request_psram(const char *url, esp_http_client_method_t m, const char *bearer, const char *ctype,
                        const char *body, int body_len, int timeout_ms, char **out, size_t max)
 {
-    (void)m; (void)bearer; (void)ctype; (void)body; (void)body_len; (void)timeout_ms; (void)max;
+    (void)ctype; (void)body_len; (void)timeout_ms; (void)max;
     if (out) *out = NULL;
+    if (strstr(url, "/api/device/")) return http_real(url, m == HTTP_METHOD_POST, bearer, body, out);
     if (!sim_pc_ligado) return -1;
     char *resp = NULL;
     if (strstr(url, "/v1/ping")) resp = copiar("{\"ok\":true,\"service\":\"lumen-sim\"}");

@@ -255,6 +255,8 @@ static void *console_thread(void *arg)
             fflush(stdout);
         } else if (!strncmp(l, "esperar ", 8)) {
             Sleep((DWORD)atoi(l + 8));
+        } else if (!strncmp(l, "orbit_concluir ", 15)) {
+            orbit_tarefa_concluir((uint32_t)atoi(l + 15));
         } else if (!strcmp(l, "orbit_teste")) {
             orbit_teste();
         } else if (!strcmp(l, "sair")) {
@@ -278,8 +280,12 @@ int main(void)
     lv_init();
     lv_tick_set_cb(tick_ms);
     firmware_app_main();
+    const char *ou = getenv("ORBIT_SIM_URL"), *ok_ = getenv("ORBIT_SIM_KEY");
+    if (ou && ok_) orbit_definir_acesso(ou, ok_);  // Orbit de verdade
+    else {
     orbit_carregar(k_orbit_fixtures[s_orbit++]);
     orbit_tarefas_carregar("completo");
+    }
     hub_set_urls("http://pc-sim:8737/api/tokens", "http://pc-sim:8787", "http://relay-sim", "chave-sim");
     pthread_t th;
     pthread_create(&th, NULL, console_thread, NULL);
