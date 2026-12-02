@@ -8,6 +8,7 @@
 | Firmware enxuto (pendências da revisão de 27/11) | R0 e R2 concluídas; R3 com builds de teste e de uso separados (falta decidir o do dia a dia, R3.5); R4 em andamento (R4.1 e R4.3 pendentes); R1 (conferências físicas) não iniciada (28/11/2026) | [docs/roadmap/FIRMWARE.md](docs/roadmap/FIRMWARE.md) |
 | Agentes e cotas no estilo VibePulse (faixa de agentes, NEEDS YOU com resposta, ritmo e histórico) | P0 concluída; P1–P4 validadas com dados fixos; P5 implementada na placa; L11.1–L11.6 publicadas no Lumen 0.7.33; falta o aceite real (CPP5) e a P6 com Claude Code e Codex de verdade (28/11/2026) | [docs/roadmap/VIBEPULSE.md](docs/roadmap/VIBEPULSE.md) |
 | Painel de uso (Claude e Codex, 5 h e semana) | U1 e U2 implementadas (`tokenserver.py`, tela `Uso` na placa e rota `/v1/usage` no Worker publicada em produção em 27/11/2026) e validadas por autoteste + USB na `COM7`, aguardando decisão de agendamento no PC e teste presencial no hotspot (27/11/2026) | [docs/roadmap/PAINEL-DE-USO.md](docs/roadmap/PAINEL-DE-USO.md) |
+| Dois firmwares (Trabalho/Orbit e Programação/Agent Habitat, troca por Configurações) | Definição: roadmap F0–F4, O1–O6 e H1–H5 escrito; questionário concluído (D1–D12) (01/12/2026) | [docs/roadmap/DOIS-FIRMWARES.md](docs/roadmap/DOIS-FIRMWARES.md) |
 
 ## Pendências presenciais para quando você voltar
 

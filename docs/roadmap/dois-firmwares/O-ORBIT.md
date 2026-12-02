@@ -1,0 +1,45 @@
+# Bloco O — Firmware Trabalho / Orbit
+
+Volta ao [índice](../DOIS-FIRMWARES.md). Repositório do dado: `playertwo1/orbit-pj` (consultado em 01/12/2026, commit `935689d`).
+
+**O que o Orbit já tem e serve à placa:**
+- `GET /api/today`: follow-ups do dia, agenda e oportunidades (`todayData` em `src/http_commercial.ts`).
+- Tipos de aviso do celular (`src/push.ts`): `needs_reply`, `pending_draft`, `follow_up_due`, `automation_failed`, `scheduled_send_failed`. A regra 11b/D68 já manda só tipo e identificador, sem conteúdo.
+- Radar da carteira (`src/radar.ts`): contagens `critical`, `warning`, `watch`.
+- Etapa C2 "Meu Dia" (tarefas sem cliente, ordem, alarme, adiar), ainda não iniciada no Orbit.
+
+## O1 — Contrato do resumo
+- O1.1 Payload `orbit.summary` v1, só contagens e horários:
+  `generated_at`, `source`, `follow_ups.vencidos`, `follow_ups.hoje`, `conversas_sem_resposta`, `rascunhos_aguardando`, `radar.critico/atencao/observar`, `proximo_compromisso.hora` + `rotulo` (genérico, sem título do evento), `saude.automacoes_falharam`, `saude.envios_falharam`.
+- O1.2 Campo ausente = "Indisponível" na placa; nunca zero.
+- O1.3 Fixture sintética no Bento (`tools/fixtures/orbit_summary.json`) e teste que recusa payload com campo fora da lista.
+- **CPO1:** contrato e fixture aprovados por Rafael.
+
+## O2 — Rota e credencial no Orbit
+- O2.1 Decisão registrada no Orbit (próximo D livre): credencial de leitura para a placa, só para a rota do resumo, guardada como hash, criada e revogada pela CLI, sem acesso a outras rotas.
+- O2.2 Spec em `docs/features/` do Orbit e rota `GET /api/device/summary`, montada a partir de `todayData`, dos avisos e do radar; sem nomes. Testes no Orbit (rota, credencial errada, credencial revogada, nenhum texto de cliente na resposta).
+- **CPO2:** testes do Orbit passando e `deno task orbit check` limpo. Commit no Orbit segue o AGENTS de lá.
+
+## O3 — Caminho até a placa
+- O3.1 Decidido (D1/D2): a placa chama `GET /api/device/summary` no notebook pela rede local, por HTTP com a credencial de O2. Avisos que precisem chegar na hora podem ir por MQTT depois, só com tipo e contagem.
+- O3.2 A placa guarda o último resumo em `/data/cache/orbit` com a hora; mostra "Desatualizado às HH:MM" passado o limite e "Indisponível" se nunca chegou.
+- O3.3 Sem porta aberta no roteador; serviço só na rede privada; Tailscale não é requisito na placa.
+- **CPO3:** dado real chega; notebook suspenso mostra "Desatualizado"; reconexão volta sozinha.
+
+## O4 — Telas do Trabalho
+- O4.1 Início: próximo compromisso, follow-ups vencidos/hoje, conversas sem resposta, rascunhos, radar em três cores, próximo alarme.
+- O4.2a Bipe curto quando a contagem de conversas sem resposta ou de follow-ups vencidos aumentar (D12); não repetir a cada atualização.
+- O4.2 Faixa de saúde quando houver falha de automação ou de envio agendado.
+- O4.3 Tarefas e Alarmes reaproveitados do núcleo; Configurações com a troca (F4).
+- O4.4 Sem voz com o Orbit, sem WhatsApp, sem escrita no Orbit.
+- O4.5 Primeiro com a fixture, depois com o dado real. Referência: mockups 480 × 480 da conversa e o visual V3 Sinal do Orbit (cores de alerta).
+- **CPO4:** capturas pelo harness com fixture e com dado real; nenhuma regressão em Tarefas e Alarmes.
+
+## O5 — Meu Dia como Tarefas do Trabalho
+- O5.1 Decidido (D4): as tarefas do Trabalho são o Meu Dia do Orbit. Depende da C2 do Orbit; combinar o formato antes de a C2 começar. Até lá, a tela usa fixture.
+- O5.2 Sem duas cópias editáveis do mesmo dado: definir quem é a fonte e o sentido da sincronização.
+- **CPO5:** criar, concluir e adiar de um lado aparece do outro sem duplicar.
+
+## O6 — Aceite real
+- Um dia de trabalho com o firmware Trabalho: dados certos, alarmes no horário, notebook dormindo sem travar a placa, troca para Programação e volta no fim do dia.
+- **CPO6:** relatório do dia neste arquivo.
