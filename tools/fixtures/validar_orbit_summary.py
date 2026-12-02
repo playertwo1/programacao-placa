@@ -5,7 +5,7 @@
 Uso:
   python tools/fixtures/validar_orbit_summary.py            # roda as fixtures dos tres contratos (validas e invalidas)
   python tools/fixtures/validar_orbit_summary.py arq.json   # valida um arquivo de orbit.summary
-  python tools/fixtures/validar_orbit_summary.py --tasks arq.json | --message arq.json
+  python tools/fixtures/validar_orbit_summary.py --tasks arq.json | --message arq.json | --send arq.json
 Sai com codigo 1 se algo falhar.
 """
 import json
@@ -200,6 +200,34 @@ def validar_message(texto):
     return erros
 
 
+def validar_send(texto):
+    """Resposta de POST .../send (D74): 'sent:true' so com state 'sent'; incerto nunca vira enviado."""
+    try:
+        j = json.loads(texto)
+    except ValueError as e:
+        return [f"JSON invalido: {e}"]
+    if not isinstance(j, dict):
+        return ["a raiz precisa ser um objeto"]
+    erros = []
+    for k in j:
+        if k not in {"ok", "sent", "state", "uncertain", "error", "conflict", "gone", "busy", "limit"}:
+            erros.append(f"campo fora da lista: {k}")
+    sent = j.get("sent")
+    if not isinstance(sent, bool):
+        erros.append("sent: booleano obrigatorio")
+    elif sent:
+        if j.get("state") != "sent" or j.get("ok") is not True or "error" in j or j.get("uncertain"):
+            erros.append("sent:true exige ok:true, state 'sent' e nenhum erro nem incerteza")
+    elif j.get("uncertain") is True:
+        if j.get("state") != "uncertain":
+            erros.append("uncertain:true exige state 'uncertain'")
+    elif "error" not in j:
+        erros.append("sent:false sem uncertain exige error ('Nao enviado')")
+    elif j.get("state") in ("sent", "pending_approval"):
+        erros.append("estado incompativel com sent:false")
+    return erros
+
+
 def rodar_pasta(base, validador, nome):
     falhas = 0
     for arq in sorted(base.glob("*.json")):
@@ -214,8 +242,8 @@ def rodar_pasta(base, validador, nome):
 
 
 def main(argv):
-    if len(argv) > 2 and argv[1] in ("--tasks", "--message"):
-        v = validar_tasks if argv[1] == "--tasks" else validar_message
+    if len(argv) > 2 and argv[1] in ("--tasks", "--message", "--send"):
+        v = {"--tasks": validar_tasks, "--message": validar_message, "--send": validar_send}[argv[1]]
         erros = v(Path(argv[2]).read_text(encoding="utf-8"))
         print("OK" if not erros else "\n".join(erros))
         return 1 if erros else 0
@@ -227,6 +255,7 @@ def main(argv):
     falhas = rodar_pasta(raiz / "orbit_summary", validar, "orbit_summary")
     falhas += rodar_pasta(raiz / "orbit_tasks", validar_tasks, "orbit_tasks")
     falhas += rodar_pasta(raiz / "orbit_message", validar_message, "orbit_message")
+    falhas += rodar_pasta(raiz / "orbit_send", validar_send, "orbit_send")
     print("\n" + ("tudo certo" if not falhas else f"{falhas} falha(s)"))
     return 1 if falhas else 0
 

@@ -29,7 +29,7 @@ D descanso · U uso · G agentes · T tarefas · L alarmes · C agenda · S ajus
 - Dados persistidos do simulador ficam em tools/simulador/sim-data/ (apague a pasta para recomeçar).
 - Orbit REAL no simulador: defina ORBIT_SIM_URL (ex.: http://127.0.0.1:8090) e ORBIT_SIM_KEY (token orbd_...) antes de abrir; as rotas /api/device/* passam por curl. Sem isso usa as fixtures. Nunca coloque o token em arquivo, log ou commit.
 
-- Trabalho (D73): `orbit_msg NOME` (fixture de orbit_message), `orbit_tarefas NOME` (v2), `rolar N` (rola a lista em px), `orbit_falha_envio 0|1`, `orbit_falha_geracao 0|1`, `ui_teste 2..6` (detalhe da mensagem, Gerar resposta, pedir confirmação, Enviar, Cancelar). A resposta pela placa usa um Orbit falso (`http://orbit-sim`); nenhum envio real. `toque X Y` não funciona no simulador: toque real e deslize vertical continuam NOT_RUN.
+- Trabalho (D73): `orbit_msg NOME` (fixture de orbit_message), `orbit_tarefas NOME` (v2), `rolar N` (rola a lista em px), `orbit_falha_envio 0|1|2` (0 enviado, 1 não enviado, 2 incerto; o Orbit falso só aceita o envio com o `sha` do texto mostrado), `sha_teste`, `orbit_falha_geracao 0|1`, `ui_teste 2..6` (detalhe da mensagem, Gerar resposta, pedir confirmação, Enviar, Cancelar; antes, `tecla Right` abre a página Mensagens). Capturas do envio D74 em `tools/simulador/capturas/d74/`. A resposta pela placa usa um Orbit falso (`http://orbit-sim`); nenhum envio real. toque real e deslize vertical continuam NOT_RUN.
 
 ## Regras
 - Fixtures e capturas só com dados sintéticos (D73 permite nome/texto na tela da placa, mas nunca de cliente real em fixture, log ou captura).

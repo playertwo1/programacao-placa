@@ -21,6 +21,7 @@
 #define COL_LARANJA 0xFF6B35
 #define COL_CARTAO 0x0D0E11
 #define COL_BORDA 0x1E2026
+#define COL_VERDE 0x6FCF97
 #define N_PAGINAS 6
 
 static lv_obj_t *s_painel, *s_conteudo, *s_pontos[N_PAGINAS];
@@ -811,14 +812,29 @@ static void desenhar_resp(void)
     } else if (e == ORBIT_RESP_ENVIANDO) {
         novo_overlay(nome_ou_padrao(s_msg_nome));
         s_ov = OV_RESP;
-        texto(s_overlay, &font_inter_24, COL_IVORY, 24, 100, "Enviando para aprovação…");
-    } else if (e == ORBIT_RESP_APROVACAO) {
-        novo_overlay("Rascunho criado");
-        s_ov = OV_RESP;
-        lv_obj_t *c = texto(s_overlay, &font_inter_24, COL_IVORY, 24, 110, "Aguardando aprovação no notebook.");
+        s_ov_dyn = texto(s_overlay, &font_inter_24, COL_IVORY, 24, 100, "Enviando…");
+        lv_obj_t *c = texto(s_overlay, &font_inter_20, COL_MUTED, 24, 150, "Aguarde a confirmação. Não repita o toque.");
         lv_label_set_long_mode(c, LV_LABEL_LONG_WRAP);
         lv_obj_set_width(c, 432);
-        c = texto(s_overlay, &font_inter_20, COL_MUTED, 24, 190, "Nada foi enviado ao cliente ainda.");
+    } else if (e == ORBIT_RESP_ENVIADO) {
+        novo_overlay("Enviado");
+        s_ov = OV_RESP;
+        lv_obj_set_style_text_color(lv_obj_get_child(s_overlay, 0), lv_color_hex(COL_VERDE), 0);
+        lv_obj_t *c = texto(s_overlay, &font_inter_24, COL_IVORY, 24, 110, "Mensagem enviada ao cliente.");
+        lv_label_set_long_mode(c, LV_LABEL_LONG_WRAP);
+        lv_obj_set_width(c, 432);
+        c = texto(s_overlay, &font_inter_20, COL_MUTED, 24, 190, nome_ou_padrao(s_msg_nome));
+        lv_label_set_long_mode(c, LV_LABEL_LONG_DOT);
+        lv_obj_set_width(c, 432);
+        botao_h(392, 56, "Fechar", COL_CARTAO, COL_IVORY, cb_resp_fim);
+    } else if (e == ORBIT_RESP_INCERTO) {
+        novo_overlay("Envio incerto");
+        s_ov = OV_RESP;
+        lv_obj_set_style_text_color(lv_obj_get_child(s_overlay, 0), lv_color_hex(COL_LARANJA), 0);
+        lv_obj_t *c = texto(s_overlay, &font_inter_24, COL_IVORY, 24, 110, "Não deu para confirmar se saiu.");
+        lv_label_set_long_mode(c, LV_LABEL_LONG_WRAP);
+        lv_obj_set_width(c, 432);
+        c = texto(s_overlay, &font_inter_20, COL_MUTED, 24, 190, "Veja no notebook antes de enviar de novo. A placa não repete sozinha.");
         lv_label_set_long_mode(c, LV_LABEL_LONG_WRAP);
         lv_obj_set_width(c, 432);
         botao_h(392, 56, "Fechar", COL_CARTAO, COL_IVORY, cb_resp_fim);
@@ -826,10 +842,10 @@ static void desenhar_resp(void)
         novo_overlay("Não enviado");
         s_ov = OV_RESP;
         lv_obj_set_style_text_color(lv_obj_get_child(s_overlay, 0), lv_color_hex(COL_RED), 0);
-        lv_obj_t *c = texto(s_overlay, &font_inter_24, COL_IVORY, 24, 110, "O rascunho não foi criado.");
+        lv_obj_t *c = texto(s_overlay, &font_inter_24, COL_IVORY, 24, 110, "A mensagem não foi enviada.");
         lv_label_set_long_mode(c, LV_LABEL_LONG_WRAP);
         lv_obj_set_width(c, 432);
-        c = texto(s_overlay, &font_inter_20, COL_MUTED, 24, 160, "Nada foi enviado ao cliente.");
+        c = texto(s_overlay, &font_inter_20, COL_MUTED, 24, 160, "Nada chegou ao cliente.");
         lv_label_set_long_mode(c, LV_LABEL_LONG_WRAP);
         lv_obj_set_width(c, 432);
         botao_h(318, 64, "Tentar de novo", COL_CARTAO, COL_IVORY, cb_pedir_confirma);
@@ -837,7 +853,7 @@ static void desenhar_resp(void)
     }
 }
 
-// Segundo toque explícito: nada vai ao Orbit antes deste "Enviar".
+// Segundo toque explícito: nada vai ao Orbit antes deste "Enviar"; a partir daqui a placa envia de verdade (D74).
 static void desenhar_confirma(void)
 {
     char t[160];
@@ -847,7 +863,7 @@ static void desenhar_confirma(void)
     lv_obj_t *titulo = lv_obj_get_child(s_overlay, 0);  // a pergunta pode ocupar duas linhas
     lv_label_set_long_mode(titulo, LV_LABEL_LONG_WRAP);
     lv_obj_set_size(titulo, 432, LV_SIZE_CONTENT);
-    lv_obj_t *c = texto(s_overlay, &font_inter_24, COL_MUTED, 24, 214, "O rascunho vai para aprovação no notebook. Nada é enviado ao cliente daqui.");
+    lv_obj_t *c = texto(s_overlay, &font_inter_24, COL_MUTED, 24, 214, "A mensagem vai ao cliente agora, exatamente como está no rascunho.");
     lv_label_set_long_mode(c, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(c, 432);
     botao_meio(24, 380, "Enviar", COL_LARANJA, COL_BG, cb_enviar);

@@ -23,8 +23,8 @@ O1 → O2 → O3 → O4 → O5 → (F2–F4 no núcleo comum, só para a troca) 
 - Não apagar a flash, nem alterar bootloader ou partições na placa em uso sem autorização específica. Não mexer em eFuses.
 - D73 revoga "sem dado de cliente" só para Trabalho: nome e trecho de mensagem podem aparecer na tela, sanitizados e truncados. Continua proibido telefone, JID, valor e `client_id` no payload, e qualquer nome/texto em logs (serviço ou serial). Mensagem só em RAM. Usar fixtures nos testes.
 - Mudança no Orbit segue o `AGENTS.md` do Orbit (decisão registrada, spec em `docs/features/`, testes no próprio Orbit) e não entra nos commits do Bento.
-- Sem voz. Concluir/adiar tarefa e pedir rascunho de resposta valem pela placa (D73); aprovar o envio continua no notebook (D7 mantida nesse ponto); no Trabalho, só um bipe curto de aviso (D12).
+- Sem voz. Concluir/adiar tarefa e pedir rascunho de resposta valem pela placa (D73); aprovar e enviar o rascunho que a placa gerou vale pela placa (D74, 02/12/2026; revoga a D7 só nesse ponto); no Trabalho, só um bipe curto de aviso (D12).
 - Artes atuais dos moradores (D6), só para uso pessoal; rever o `NOTICE.md` do Habitat antes de publicar ou distribuir.
 - Teste não executado é `NOT_RUN`. Cada checkpoint fechado vira commit no main com a evidência no documento do bloco.
 
-**Andamento D73 (02/12/2026):** Meu Dia com todas as tarefas e clientes (lista rolável, `orbit.tasks` v2), Mensagens com a última sem resposta e fluxo gerar → confirmar → rascunho pendente (`orbit.message` v1). Contratos em `dois-firmwares/contratos/`. Provado no simulador e nos testes deno do Orbit; falta gravar e testar na placa com o Orbit real.
+**Andamento D73 (02/12/2026):** Meu Dia com todas as tarefas e clientes (lista rolável, `orbit.tasks` v2), Mensagens com a última sem resposta e fluxo gerar → confirmar → enviar (D74: Enviando…, Enviado, Não enviado, Envio incerto; `orbit.message` v1). Contratos em `dois-firmwares/contratos/`. Provado no simulador e nos testes deno do Orbit; falta gravar e testar na placa com o Orbit real.

@@ -95,21 +95,24 @@ bool orbit_mensagem_ler(const char *json, orbit_mensagem_t *saida);
 orbit_estado_t orbit_mensagem_obter(orbit_mensagem_t *saida, time_t *recebido_em);
 bool orbit_mensagem_injetar(const char *json);
 
-// ---- Responder pela placa (D73) ----
-// Gera o rascunho com a IA do Orbit e, só depois de um segundo toque explícito, pede ao Orbit que o
-// crie como rascunho PENDENTE. O envio ao cliente continua dependendo da aprovação no notebook.
+// ---- Responder pela placa (D73, envio D74) ----
+// Gera o rascunho com a IA do Orbit e, só depois de um segundo toque explícito ("Enviar a <cliente>?"),
+// pede ao Orbit que aprove e ENVIE exatamente o texto mostrado (D74: "pode aprovar direto na placa").
+// O corpo leva `job` e `sha` (16 hex do SHA-256 do texto na tela); o Orbit recusa se algo mudou.
 typedef enum {
     ORBIT_RESP_NENHUMA,
     ORBIT_RESP_GERANDO,
     ORBIT_RESP_PRONTA,
     ORBIT_RESP_FALHOU,        // não foi possível gerar (erro em `erro`)
     ORBIT_RESP_ENVIANDO,
-    ORBIT_RESP_APROVACAO,     // rascunho criado; aguarda aprovação no notebook
-    ORBIT_RESP_NAO_ENVIADO,   // falha ao criar o rascunho; nada foi criado (sem reenvio automático)
+    ORBIT_RESP_ENVIADO,       // só com a confirmação do transporte (resposta `sent:true` do Orbit)
+    ORBIT_RESP_NAO_ENVIADO,   // o Orbit disse que não saiu (um novo toque explícito pode tentar de novo)
+    ORBIT_RESP_INCERTO,       // pode ter saído: nunca reenvia; ver no notebook
 } orbit_resp_estado_t;
 #define ORBIT_RESP_TEXTO_MAX 1536
 bool orbit_resp_gerar(const char *ref);   // false se já há geração ou envio em andamento
 bool orbit_resp_enviar(void);             // só vale em PRONTA ou NAO_ENVIADO; um toque repetido não faz nada
+void orbit_resp_sha(const char *texto, char *sha17);  // 16 hex do SHA-256 (sha17 tem 17 bytes); testes e envio
 void orbit_resp_cancelar(void);           // descarta o rascunho local (não cancela envio em andamento)
 orbit_resp_estado_t orbit_resp_estado(char *erro, size_t erro_n);
 size_t orbit_resp_texto(char *dst, size_t n);   // cópia do rascunho (vazia fora de PRONTA/ENVIANDO/...)

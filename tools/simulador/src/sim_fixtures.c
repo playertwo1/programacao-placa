@@ -7,7 +7,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <windows.h>
 #include "esp_http_client.h"
+#include "orbit.h"
 #include "http_util.h"
 
 bool sim_pc_ligado = true;  // tecla K: desliga o "PC" (Lumen fora do ar)
@@ -100,10 +102,21 @@ static int http_real(const char *url, int post, const char *bearer, const char *
 }
 
 // Orbit "de mentira" (http://orbit-sim) só para a resposta pela placa: gera o rascunho em ~4 s e cria o
-// rascunho pendente. Nada sai da máquina. `orbit_falha_envio 1` faz o envio falhar ("Não enviado").
-bool sim_orbit_falha_envio, sim_orbit_falha_geracao;
+// envio (D74). Nada sai da máquina. `orbit_falha_envio N`: 0 = enviado, 1 = "Não enviado", 2 = "Envio incerto".
+// O envio leva ~3 s (dá tempo de ver "Enviando…") e só vale se o corpo traz o `job` e o `sha` do texto mostrado;
+// qualquer outro corpo, ou chamada fora de /draft e /send, falha como o Orbit real (409/404).
+int sim_orbit_envio_modo;
+bool sim_orbit_falha_geracao;
+static time_t s_sim_envio_t0;
+static const char *SIM_RASCUNHO =
+    "Olá, Maria! Tudo bem? Vou revisar o contrato com as cláusulas que você citou e envio ainda hoje, até o fim da tarde."
+    "\n\n"
+    "Se der, confirmo também o horário da reunião de amanhã com o time jurídico para alinharmos os pontos em aberto. "
+    "Qualquer ajuste que você queira antes disso, é só me avisar por aqui."
+    "\n\n"
+    "Um abraço!";
 static time_t s_sim_rascunho_t0;
-static int orbit_sim(const char *url, int post, char **out)
+static int orbit_sim(const char *url, int post, const char *body, char **out)
 {
     const char *r = strstr(url, "/api/device/messages/");
     if (!r) return 404;
@@ -128,9 +141,22 @@ static int orbit_sim(const char *url, int post, char **out)
             st = 200;
         }
     } else if (strstr(r, "/send")) {
-        resp = sim_orbit_falha_envio ? "{\"error\":\"Não enviado\",\"sent\":false}"
-                                     : "{\"ok\":true,\"sent\":false,\"state\":\"pending_approval\"}";
-        st = sim_orbit_falha_envio ? 502 : 200;
+        char sha[17], esperado[80];
+        orbit_resp_sha(SIM_RASCUNHO, sha);
+        snprintf(esperado, sizeof esperado, "{\"job\":\"0123456789abcdef\",\"sha\":\"%s\"}", sha);
+        if (!post || !body || strcmp(body, esperado) != 0) {
+            resp = "{\"error\":\"Não enviado\",\"sent\":false,\"conflict\":true}";
+            st = 409;
+        } else {
+            if (!s_sim_envio_t0) s_sim_envio_t0 = time(NULL);
+            while (time(NULL) - s_sim_envio_t0 < 3) Sleep(100);
+            s_sim_envio_t0 = 0;
+            if (sim_orbit_envio_modo == 1) { resp = "{\"error\":\"Não enviado\",\"sent\":false}"; st = 502; }
+            else if (sim_orbit_envio_modo == 2) {
+                resp = "{\"ok\":false,\"sent\":false,\"uncertain\":true,\"state\":\"uncertain\",\"error\":\"Envio incerto\"}";
+                st = 200;
+            } else { resp = "{\"ok\":true,\"sent\":true,\"state\":\"sent\"}"; st = 200; }
+        }
     }
     if (out && resp) *out = copiar(resp);
     return st;
@@ -141,7 +167,7 @@ int http_request_psram(const char *url, esp_http_client_method_t m, const char *
 {
     (void)ctype; (void)body_len; (void)timeout_ms; (void)max;
     if (out) *out = NULL;
-    if (strstr(url, "//orbit-sim")) return orbit_sim(url, m == HTTP_METHOD_POST, out);
+    if (strstr(url, "//orbit-sim")) return orbit_sim(url, m == HTTP_METHOD_POST, body, out);
     if (strstr(url, "/api/device/")) return http_real(url, m == HTTP_METHOD_POST, bearer, body, out);
     if (!sim_pc_ligado) return -1;
     char *resp = NULL;
