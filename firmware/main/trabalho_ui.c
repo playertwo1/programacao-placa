@@ -85,10 +85,13 @@ static void cartao_num(int x, int y, int w, int h, int v, const char *legenda, u
     lv_obj_t *c = caixa(s_conteudo, x, y, w, h, 16);
     contagem_txt(v, b, sizeof b);
     uint32_t cor = v == ORBIT_AUSENTE || !atual ? COL_MUTED : (v > 0 && cor_alerta ? cor_alerta : COL_IVORY);
-    texto(c, &font_inter_36, cor, 12, 6, b);
-    lv_obj_t *lg = texto(c, &font_inter_20, COL_MUTED, 12, 44, legenda);
+    lv_obj_t *num = texto(c, &font_inter_36, cor, 0, 8, b);
+    lv_obj_align(num, LV_ALIGN_TOP_MID, 0, 0);
+    lv_obj_t *lg = texto(c, &font_inter_20, COL_MUTED, 0, 0, legenda);
     lv_label_set_long_mode(lg, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(lg, w - 20);
+    lv_obj_set_style_text_align(lg, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(lg, LV_ALIGN_TOP_MID, 0, 44);
 }
 
 static void pagina_hoje(const orbit_resumo_t *r, orbit_estado_t e, time_t recebido)
@@ -110,7 +113,7 @@ static void pagina_hoje(const orbit_resumo_t *r, orbit_estado_t e, time_t recebi
     lv_obj_align(est, LV_ALIGN_TOP_RIGHT, -24, 14);
 
     // Cartão principal: retorno atrasado > falha > próximo retorno.
-    lv_obj_t *hero = caixa(s_conteudo, 20, 102, 440, 120, 24);
+    lv_obj_t *hero = caixa(s_conteudo, 20, 100, 440, 128, 24);
     const char *tag = NULL, *tit = "Indisponível", *sub = "";
     uint32_t cor_sub = COL_MUTED;
     int falhas = (r->automacoes_falhas > 0 ? r->automacoes_falhas : 0) + (r->envios_falhas > 0 ? r->envios_falhas : 0);
@@ -133,28 +136,28 @@ static void pagina_hoje(const orbit_resumo_t *r, orbit_estado_t e, time_t recebi
     }
     int y0 = 16;
     if (tag) {
-        lv_obj_t *pill = caixa(hero, 16, 14, 76, 26, LV_RADIUS_CIRCLE);
+        lv_obj_t *pill = caixa(hero, 16, 10, 100, 30, LV_RADIUS_CIRCLE);
         lv_obj_set_style_bg_color(pill, lv_color_hex(0x3A1E10), 0);
         lv_obj_set_style_border_width(pill, 0, 0);
         lv_obj_t *pt = texto(pill, &font_inter_20, COL_LARANJA, 0, 0, tag);
         lv_obj_center(pt);
-        y0 = 48;
+        y0 = 46;
     }
     texto(hero, &font_inter_36, atual ? COL_IVORY : COL_MUTED, 16, y0 - (tag ? 0 : 0) + (tag ? 0 : 10), tit);
-    texto(hero, &font_inter_20, cor_sub, 16, y0 + (tag ? 46 : 56), sub);
+    texto(hero, &font_inter_20, cor_sub, 16, y0 + (tag ? 44 : 50), sub);
 
-    cartao_num(20, 232, 142, 96, r->sem_resposta, "Sem resposta", COL_LARANJA, atual);
-    cartao_num(169, 232, 142, 96, r->rascunhos, "Rascunhos", 0, atual);
-    cartao_num(318, 232, 142, 96, r->pend_hoje, "Retornos hoje", 0, atual);
+    cartao_num(20, 238, 142, 100, r->sem_resposta, "Sem resposta", COL_LARANJA, atual);
+    cartao_num(169, 238, 142, 100, r->rascunhos, "Rascunhos", 0, atual);
+    cartao_num(318, 238, 142, 100, r->pend_hoje, "Retornos hoje", 0, atual);
 
-    texto(s_conteudo, &font_inter_24, COL_IVORY, 24, 338, "Agenda");
-    lv_obj_t *ag = caixa(s_conteudo, 20, 372, 440, 56, 16);
+    texto(s_conteudo, &font_inter_24, COL_IVORY, 24, 346, "Agenda");
+    lv_obj_t *ag = caixa(s_conteudo, 20, 380, 440, 54, 16);
     if (r->prox_compromisso_ok && r->prox_compromisso) {
         hhmm(r->prox_compromisso, h, sizeof h);
-        texto(ag, &font_inter_24, COL_IVORY, 16, 14, h);
-        texto(ag, &font_inter_24, COL_MUTED, 112, 14, "Próximo compromisso");
+        lv_obj_align(texto(ag, &font_inter_24, COL_IVORY, 0, 0, h), LV_ALIGN_LEFT_MID, 16, 0);
+        lv_obj_align(texto(ag, &font_inter_24, COL_MUTED, 0, 0, "Próximo compromisso"), LV_ALIGN_LEFT_MID, 112, 0);
     } else {
-        texto(ag, &font_inter_24, COL_MUTED, 16, 14, r->prox_compromisso_ok ? "Sem compromisso" : "Indisponível");
+        lv_obj_center(texto(ag, &font_inter_24, COL_MUTED, 0, 0, r->prox_compromisso_ok ? "Sem compromisso" : "Indisponível"));
     }
 }
 
@@ -227,10 +230,10 @@ static void pagina_agenda(const orbit_resumo_t *r)
     char h[8];
     if (r->prox_compromisso_ok && r->prox_compromisso) {
         hhmm(r->prox_compromisso, h, sizeof h);
-        texto(c, &font_inter_36, COL_LARANJA, 18, 14, h);
-        texto(c, &font_inter_24, COL_MUTED, 18, 62, "Próximo compromisso");
+        lv_obj_align(texto(c, &font_inter_36, COL_LARANJA, 0, 0, h), LV_ALIGN_CENTER, 0, -20);
+        lv_obj_align(texto(c, &font_inter_24, COL_MUTED, 0, 0, "Próximo compromisso"), LV_ALIGN_CENTER, 0, 22);
     } else {
-        texto(c, &font_inter_24, COL_MUTED, 18, 40, r->prox_compromisso_ok ? "Sem compromisso hoje" : "Indisponível");
+        lv_obj_center(texto(c, &font_inter_24, COL_MUTED, 0, 0, r->prox_compromisso_ok ? "Sem compromisso hoje" : "Indisponível"));
     }
 }
 
@@ -241,7 +244,7 @@ static void pagina_alarmes(void)
     char b[32];
     int n = alarms_count();
     snprintf(b, sizeof b, n == 1 ? "1 alarme" : "%d alarmes", n);
-    texto(c, &font_inter_36, n ? COL_IVORY : COL_MUTED, 18, 36, n ? b : "Nenhum alarme");
+    lv_obj_center(texto(c, &font_inter_36, n ? COL_IVORY : COL_MUTED, 0, 0, n ? b : "Nenhum alarme"));
 }
 
 static void linha_mais(lv_obj_t *c, int y, const char *nome, int v, uint32_t cor, bool atual)
