@@ -48,6 +48,12 @@ Nos detalhes, arrastar para a direita volta à tela de origem. No Histórico, a 
   <img src="docs/design/referencias/v2/agenda/ag01-agenda.png" width="220" alt="Agenda em linha do tempo, com horários à esquerda e cartões dos eventos à direita">
 </p>
 
+### Descanso econômico
+
+Abra **Configurações → Som, brilho e tela → Descanso econômico**. Escolha **10 s**, **20 s**, **30 s** ou **1 min** de inatividade e um dos sete relógios. A primeira configuração usa **Central** e **30 s**. As duas escolhas são persistidas na NVS.
+
+O modo econômico cobre a tela em uso na faixa, reduz o brilho e mostra hora, data, cidade, bateria, Wi-Fi e agentes trabalhando por provedor. Toque na tela ou aperte o botão lateral para voltar à tela anterior. O primeiro toque ou aperto só desperta a interface. Alarmes, notificações e pedidos de agentes podem interromper o modo econômico. [Relógio central](docs/design/referencias/v2/descanso/economia/e01-relogio-central.png) · [Seis estilos adicionais](docs/design/referencias/v2/descanso/economia/relogios/00-comparativo-relogios.png).
+
 ### Conversa e pedidos de agentes
 
 Segure o **botão lateral** para falar e solte para enviar. A interface acompanha o ciclo **Ouvindo → Pensando → Falando**. Com a conta provisionada, a placa envia o áudio para transcrição, processa a resposta e toca a fala no alto-falante. O rosto do Bento acompanha o estado da conversa. A memória salva na placa permite recuperar contexto após reiniciar.

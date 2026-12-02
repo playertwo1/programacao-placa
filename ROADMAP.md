@@ -3,11 +3,23 @@
 | Etapa | Estado | Índice |
 |---|---|---|
 | Refinamento do Bento | Definição e referências encerradas em 29/11/2026. Implementação e aceite na placa pendentes | [Especificação](docs/roadmap/REFINAMENTO-BENTO.md) · [Mapa e referências](docs/design/referencias/refinamento/README.md) |
+| Revisão da tela Uso | Investigar falha relatada no uso real e projetar cotas por conta para Claude, Antigravity e Codex | [U3 — Revisão e múltiplas contas](docs/roadmap/PAINEL-DE-USO.md#u3--revisão-da-tela-uso-e-múltiplas-contas) |
 | Assistente de voz | V0, V1 (relay bloqueado para ChatGPT; ativo para hub/ponte/agenda) e V2 concluídas; V3–V12 implementadas neste repositório e validadas pela USB/autotestes na `COM7`, aguardando testes presenciais, decisões abertas e integrações em apps externos (27/11/2026) | [docs/roadmap/ASSISTENTE-DE-VOZ.md](docs/roadmap/ASSISTENTE-DE-VOZ.md) |
 | Ligação por MQTT (placa, Lumen e Segunda Mente; substitui BLE, pareamento na rede local e sala do relay) | Q0 (broker EMQX) concluída; placa, Lumen 0.7.33 e Segunda Mente 1.0.21 conectados pelo broker; Q1.8 e o aceite real de Q2/Q3 em andamento; Q4 (ponta a ponta e limpeza do caminho antigo) depois disso (28/11/2026) | [docs/roadmap/MQTT.md](docs/roadmap/MQTT.md) |
 | Firmware enxuto (pendências da revisão de 27/11) | R0 e R2 concluídas; R3 com builds de teste e de uso separados (falta decidir o do dia a dia, R3.5); R4 em andamento (R4.1 e R4.3 pendentes); R1 (conferências físicas) não iniciada (28/11/2026) | [docs/roadmap/FIRMWARE.md](docs/roadmap/FIRMWARE.md) |
 | Agentes e cotas no estilo VibePulse (faixa de agentes, NEEDS YOU com resposta, ritmo e histórico) | P0 concluída; P1–P4 validadas com dados fixos; P5 implementada na placa; L11.1–L11.6 publicadas no Lumen 0.7.33; falta o aceite real (CPP5) e a P6 com Claude Code e Codex de verdade (28/11/2026) | [docs/roadmap/VIBEPULSE.md](docs/roadmap/VIBEPULSE.md) |
 | Painel de uso (Claude e Codex, 5 h e semana) | U1 e U2 implementadas (`tokenserver.py`, tela `Uso` na placa e rota `/v1/usage` no Worker publicada em produção em 27/11/2026) e validadas por autoteste + USB na `COM7`, aguardando decisão de agendamento no PC e teste presencial no hotspot (27/11/2026) | [docs/roadmap/PAINEL-DE-USO.md](docs/roadmap/PAINEL-DE-USO.md) |
+| Dois firmwares (Trabalho/Orbit e Programação/Agent Habitat, troca por Configurações) | Definição: roadmap F0–F4, O1–O6 e H1–H5 escrito; questionário concluído (D1–D12); nenhuma fase iniciada; é a frente prioritária, começando pelo Orbit (F0 e F1, depois U3, depois O1) (01/12/2026) | Especificação detalhada em `origin/main`: `docs/roadmap/DOIS-FIRMWARES.md` (ainda ausente nesta cópia) |
+
+## Decisões de 01/12/2026
+Registro: [decisões faltantes](docs/questionario/2026-12-01-decisoes-faltantes-roadmap.md).
+- **Prioridade:** Dois firmwares, Orbit primeiro. A U3 entra logo após F0 e F1, antes do O1.
+- **Código local:** commitar o pendente em partes e integrar com `origin/main` antes do F0.
+- **R3.5 (build do dia a dia):** decidir depois que o F0 medir a RAM dos dois alvos.
+- **R4.1 (imagens):** entram as aprovadas; as que faltam saem do [prompt do Codex](docs/prompts/codex-referencias-faltantes.md).
+- **V9.3:** Google Agenda é o calendário definitivo; falta configurar `GCAL_ICS_URL` no Worker.
+- **U1.2:** o Lumen coleta o uso sempre, sem tarefa agendada.
+- **V12 (casa):** fora por enquanto.
 
 ## Pendências presenciais para quando você voltar
 
