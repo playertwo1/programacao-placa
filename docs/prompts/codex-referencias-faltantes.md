@@ -13,7 +13,7 @@ Crie as imagens de referência visual que faltam para as próximas frentes da pl
 - Use só dados fictícios. Nenhum nome, telefone, valor ou cliente real.
 
 ## Entregas (salve em `docs/design/referencias/dois-firmwares/`)
-1. Trabalho (Orbit), em `trabalho/`:
+1. Trabalho (Orbit): **substituído por [codex-referencias-orbit.md](codex-referencias-orbit.md)** (levantamento completo das telas do Orbit, incluindo Mensagens e Meu Dia). Itens antigos, só para registro:
    - `inicio-trabalho-480.png`: próximo compromisso, follow-ups vencidos/hoje, conversas sem resposta, rascunhos, radar em três cores e próximo alarme.
    - `inicio-trabalho-desatualizado-480.png` e `inicio-trabalho-indisponivel-480.png`.
    - `faixa-saude-trabalho-480.png`: faixa de falha de automação ou de envio agendado.

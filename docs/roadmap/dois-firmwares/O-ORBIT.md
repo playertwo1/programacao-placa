@@ -9,11 +9,13 @@ Volta ao [índice](../DOIS-FIRMWARES.md). Repositório do dado: `playertwo1/orbi
 - Etapa C2 "Meu Dia" (tarefas sem cliente, ordem, alarme, adiar), ainda não iniciada no Orbit.
 
 ## O1 — Contrato do resumo
-- O1.1 **Proposta escrita em 02/12/2026:** [contrato `orbit.summary` v1](contratos/ORBIT-SUMMARY-v1.md), com fixtures e validador em `tools/fixtures/` (12 casos passando). Aguardando aprovação (CPO1). Texto original: payload `orbit.summary` v1, só contagens e horários:
+- O1.1 **Proposta escrita em 02/12/2026:** [contrato `orbit.summary` v1](contratos/ORBIT-SUMMARY-v1.md), com fixtures e validador em `tools/fixtures/` (12 casos passando). **Aprovado por Rafael em 02/12/2026 (CPO1).** Texto original: payload `orbit.summary` v1, só contagens e horários:
   `generated_at`, `source`, `follow_ups.vencidos`, `follow_ups.hoje`, `conversas_sem_resposta`, `rascunhos_aguardando`, `radar.critico/atencao/observar`, `proximo_compromisso.hora` + `rotulo` (genérico, sem título do evento), `saude.automacoes_falharam`, `saude.envios_falharam`.
 - O1.2 Campo ausente = "Indisponível" na placa; nunca zero.
 - O1.3 Fixture sintética no Bento (`tools/fixtures/orbit_summary.json`) e teste que recusa payload com campo fora da lista.
 - **CPO1:** contrato e fixture aprovados por Rafael.
+
+> **Andamento (02/12/2026):** `orbit.c` (leitura estrita do contrato, cache, consulta pela rede) e `trabalho_ui.c` (tela Início) rodam no simulador com as fixtures; o leitor em C e o validador Python concordam nos 12 casos. Falta ligar à navegação do build Trabalho (F0), a rota no Orbit (O2) e testar na placa. Telas candidatas do Orbit: [orbit-telas.md](orbit-telas.md); prompt das referências: [codex-referencias-orbit.md](../../prompts/codex-referencias-orbit.md).
 
 ## O2 — Rota e credencial no Orbit
 - O2.1 Decisão registrada no Orbit (próximo D livre): credencial de leitura para a placa, só para a rota do resumo, guardada como hash, criada e revogada pela CLI, sem acesso a outras rotas.

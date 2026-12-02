@@ -20,7 +20,7 @@ target_link_libraries(lvgl PUBLIC PkgConfig::SDL2)
 # Telas e lógica reais do firmware.
 set(FIRMWARE_C
     main.c ui_common.c nav.c settings_ui.c tasks_ui.c alarms.c agenda_ui.c hub.c
-    descanso_eco.c notif_ui.c historico_agentes.c extras.c memory.c util.c wifi_ui.c)
+    descanso_eco.c orbit.c trabalho_ui.c notif_ui.c historico_agentes.c extras.c memory.c util.c wifi_ui.c)
 list(TRANSFORM FIRMWARE_C PREPEND ${FW}/)
 
 add_executable(simulador

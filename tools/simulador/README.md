@@ -26,6 +26,7 @@ Tarefas, alarmes e memória ficam em `sim-data/` e sobrevivem entre execuções.
 |---|---|
 | `D` `U` `G` `T` `L` `C` `S` | Descanso, Uso, Agentes, Tarefas, Alarmes, Agenda, Ajustes |
 | `1` a `6`, `0` | Rosto: repouso, ouvindo, pensando, falando, tarefa anotada, lembrete, normal |
+| `W` / `O` | Abre a tela Trabalho (Orbit) / troca a fixture do resumo (completo, dia vazio, parcial, com falhas, nunca recebeu) |
 | `A` | Alterna 0 a 3 agentes trabalhando |
 | `N` | Pedido do agente (NEEDS YOU), 4 modos |
 | `H` / `R` / `P` | Histórico de agentes / ritmo do uso / notificação |
@@ -36,7 +37,7 @@ O mouse faz o papel do toque: clique, arraste e deslize (gestos de navegação).
 
 ## Automação pela entrada padrão
 
-Linhas aceitas: `tecla X`, `snap arquivo.bmp`, `esperar ms`, `sair`. Exemplo:
+Linhas aceitas: `tecla X`, `snap arquivo.bmp`, `esperar ms`, `orbit_teste` (confere o leitor em C contra as fixtures do contrato), `sair`. Exemplo:
 
 ```powershell
 "esperar 2500`nsnap capturas/descanso.bmp`ntecla U`nesperar 1500`nsnap capturas/uso.bmp`nsair" | .\build\simulador.exe

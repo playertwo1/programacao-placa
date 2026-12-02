@@ -16,6 +16,8 @@
 #include "hub.h"
 #include "nav.h"
 #include "notif_ui.h"
+#include "orbit.h"
+#include "trabalho_ui.h"
 #include "settings_ui.h"
 #include "ui_state.h"
 
@@ -49,6 +51,26 @@ i2c_master_bus_handle_t bsp_i2c_get_handle(void) { return NULL; }
 // ---- atalhos de teclado (substituem os comandos do harness USB) ----
 static unsigned s_agentes = 0;
 static unsigned s_needs = 0;
+static unsigned s_orbit = 0;
+
+// Fixtures do contrato orbit.summary (tools/fixtures/orbit_summary/). 0 = nunca recebeu.
+static const char *const k_orbit_fixtures[] = {
+    "completo", "dia-vazio", "parcial-sem-radar", "saude-com-falha",
+};
+
+static bool orbit_carregar(const char *nome)
+{
+    char caminho[200], json[2048];
+    snprintf(caminho, sizeof caminho, "../../tools/fixtures/orbit_summary/%s.json", nome);
+    FILE *f = fopen(caminho, "rb");
+    if (!f) { fprintf(stderr, "fixture não encontrada: %s\n", caminho); return false; }
+    size_t n = fread(json, 1, sizeof json - 1, f);
+    fclose(f);
+    json[n] = 0;
+    bool ok = orbit_injetar(json);
+    fprintf(stderr, "Orbit: fixture %s %s\n", nome, ok ? "aceita" : "RECUSADA");
+    return ok;
+}
 
 static void ajuda(void)
 {
@@ -57,6 +79,7 @@ static void ajuda(void)
         "  Páginas:  D descanso · U uso · G agentes · T tarefas · L alarmes · C agenda · S ajustes\n"
         "  Rosto:    1 repouso · 2 ouvindo · 3 pensando · 4 falando · 5 tarefa anotada · 6 lembrete · 0 normal\n"
         "  Agentes:  A alterna 0–3 agentes trabalhando · N pedido do agente (NEEDS YOU) · H histórico · R ritmo do uso\n"
+        "  Orbit:    W abre/fecha a tela Trabalho · O troca a fixture do resumo\n"
         "  PC:       K liga/desliga o PC de mentira (Lumen: uso, agentes, histórico, agenda)\n"
         "  Outros:   P notificação · B botão lateral (segura) · F1 ajuda · Esc sai\n"
         "  Mouse:    clique e arraste = toque e deslize\n\n");
@@ -84,6 +107,14 @@ static int tecla_impl(SDL_Event *e)
     case SDLK_l: nav_goto(NAV_ALARMES); break;
     case SDLK_c: nav_goto(NAV_AGENDA); break;
     case SDLK_s: settings_ui_open(); break;
+    case SDLK_w:
+        if (trabalho_ui_is_open()) trabalho_ui_close(); else trabalho_ui_open();
+        break;
+    case SDLK_o:
+        // cada toque troca a fixture: completo, dia vazio, parcial, com falha, e por fim "nunca recebeu"
+        if (s_orbit < sizeof k_orbit_fixtures / sizeof k_orbit_fixtures[0]) orbit_carregar(k_orbit_fixtures[s_orbit++]);
+        else { orbit_esquecer(); s_orbit = 0; fprintf(stderr, "Orbit: sem resumo (Indisponível)\n"); }
+        break;
     case SDLK_1: ui_set_preview(UI_PREVIEW_IDLE); break;
     case SDLK_2: ui_set_preview(UI_PREVIEW_LISTENING); break;
     case SDLK_3: ui_set_preview(UI_PREVIEW_THINKING); break;
@@ -145,6 +176,38 @@ static bool salvar_bmp(const char *caminho)
     return true;
 }
 
+// Confere o leitor em C contra as fixtures do contrato: as válidas entram, as inválidas são recusadas.
+static int orbit_teste(void)
+{
+    static const char *const pastas[2] = {"../../tools/fixtures/orbit_summary", "../../tools/fixtures/orbit_summary/invalidos"};
+    int falhas = 0;
+    for (int v = 0; v < 2; v++) {
+        char padrao[260];
+        snprintf(padrao, sizeof padrao, "%s/*.json", pastas[v]);
+        WIN32_FIND_DATAA fd;
+        HANDLE h = FindFirstFileA(padrao, &fd);
+        if (h == INVALID_HANDLE_VALUE) { printf("ERR pasta %s\n", pastas[v]); return 1; }
+        do {
+            char caminho[300], json[2048];
+            snprintf(caminho, sizeof caminho, "%s/%s", pastas[v], fd.cFileName);
+            FILE *f = fopen(caminho, "rb");
+            if (!f) { falhas++; continue; }
+            size_t n = fread(json, 1, sizeof json - 1, f);
+            fclose(f);
+            json[n] = 0;
+            orbit_resumo_t r;
+            bool aceito = orbit_ler(json, &r);
+            bool certo = v == 0 ? aceito : !aceito;
+            printf("%s %s %s\n", certo ? "OK  " : "FALHA", v == 0 ? "valido  " : "invalido", fd.cFileName);
+            falhas += !certo;
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    printf("%s\n", falhas ? "orbit_teste: FALHOU" : "orbit_teste: tudo certo");
+    fflush(stdout);
+    return falhas;
+}
+
 // Linhas na entrada padrão: "tecla X", "snap arquivo.bmp", "esperar ms", "sair".
 static void *console_thread(void *arg)
 {
@@ -167,6 +230,8 @@ static void *console_thread(void *arg)
             fflush(stdout);
         } else if (!strncmp(l, "esperar ", 8)) {
             Sleep((DWORD)atoi(l + 8));
+        } else if (!strcmp(l, "orbit_teste")) {
+            orbit_teste();
         } else if (!strcmp(l, "sair")) {
             exit(0);
         }
@@ -188,6 +253,8 @@ int main(void)
     lv_init();
     lv_tick_set_cb(tick_ms);
     firmware_app_main();
+    orbit_iniciar();
+    orbit_carregar(k_orbit_fixtures[s_orbit++]);
     hub_set_urls("http://pc-sim:8737/api/tokens", "http://pc-sim:8787", "http://relay-sim", "chave-sim");
     pthread_t th;
     pthread_create(&th, NULL, console_thread, NULL);
