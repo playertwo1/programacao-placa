@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_partition.h"
 #include "esp_vfs_fat.h"
 #include "nvs.h"
 #include "sdcard_store.h"
@@ -27,9 +28,13 @@ bool persist_init(void)
         .max_files = 4,
         .allocation_unit_size = 4096,
     };
-    esp_err_t err = esp_vfs_fat_spiflash_mount_rw_wl(MOUNT_PATH, "storage", &cfg, &s_wl);
+    // A tabela real da placa (decisão de 02/12/2026) chama a partição de dados de "ffat"; o mapa antigo
+    // do repositório usava "storage". Usa a que existir.
+    const char *label = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_FAT, "storage")
+                            ? "storage" : "ffat";
+    esp_err_t err = esp_vfs_fat_spiflash_mount_rw_wl(MOUNT_PATH, label, &cfg, &s_wl);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "falha ao montar FAT 'storage' em %s: %s", MOUNT_PATH, esp_err_to_name(err));
+        ESP_LOGE(TAG, "falha ao montar FAT '%s' em %s: %s", label, MOUNT_PATH, esp_err_to_name(err));
         return false;
     }
     s_mounted = true;
