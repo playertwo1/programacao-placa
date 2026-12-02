@@ -12,6 +12,7 @@
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "extras.h"
+#include "habitat.h"
 #include "hub.h"
 #include "orbit.h"
 #include "mqtt_link.h"
@@ -189,8 +190,11 @@ static esp_err_t handle_get_root(httpd_req_t *req)
     char u_url[128] = {0}, b_url[128] = {0}, r_url[128] = {0}, ha_url[128] = {0};
     char u_esc[256] = {0}, b_esc[256] = {0}, r_esc[256] = {0}, ha_esc[256] = {0};
     char o_url[128] = {0}, o_esc[256] = {0};
+    char h_url[128] = {0}, h_esc[256] = {0};
     orbit_obter_url(o_url, sizeof(o_url));
+    habitat_obter_url(h_url, sizeof(h_url));
     html_escape(o_url, o_esc, sizeof(o_esc));
+    html_escape(h_url, h_esc, sizeof(h_esc));
     weather_get_city(city, sizeof(city));
     hub_get_urls(u_url, sizeof(u_url), b_url, sizeof(b_url), r_url, sizeof(r_url));
     extras_get_ha_url(ha_url, sizeof(ha_url));
@@ -205,14 +209,14 @@ static esp_err_t handle_get_root(httpd_req_t *req)
     html_escape(m_uri, m_uri_esc, sizeof(m_uri_esc));
     html_escape(m_user, m_user_esc, sizeof(m_user_esc));
 
-    char *html = heap_caps_malloc(6144, MALLOC_CAP_SPIRAM);
+    char *html = heap_caps_malloc(8192, MALLOC_CAP_SPIRAM);
     if (!html) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Sem memoria");
         return ESP_OK;
     }
 
     int n = snprintf(
-        html, 6144,
+        html, 8192,
         "<!DOCTYPE html><html lang=\"pt-BR\"><head>"
         "<meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
@@ -245,6 +249,10 @@ static esp_err_t handle_get_root(httpd_req_t *req)
         "<input name=\"orbit_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://192.168.1.10:8790\">"
         "<label>Chave do Orbit (write-only)</label>"
         "<input name=\"orbit_key\" type=\"password\" maxlength=\"95\" placeholder=\"Deixe vazio para manter\">"
+        "<label>Agent Habitat no PC (URL)</label>"
+        "<input name=\"habitat_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://192.168.1.10:23440\">"
+        "<label>Chave do Habitat (write-only)</label>"
+        "<input name=\"habitat_key\" type=\"password\" maxlength=\"95\" placeholder=\"Deixe vazio para manter\">"
         "<label>Relay Cloudflare (URL)</label>"
         "<input name=\"relay_url\" maxlength=\"127\" value=\"%s\" placeholder=\"https://seu-relay.workers.dev\">"
         "<label>Chave Relay (write-only)</label>"
@@ -261,10 +269,10 @@ static esp_err_t handle_get_root(httpd_req_t *req)
         "<input name=\"mqtt_pass\" type=\"password\" maxlength=\"95\" placeholder=\"Deixe vazio para manter\">"
         "<button type=\"submit\">Salvar</button>"
         "</form></div></body></html>",
-        city_esc, u_esc, b_esc, o_esc, r_esc, ha_esc, m_uri_esc, m_user_esc);
+        city_esc, u_esc, b_esc, o_esc, h_esc, r_esc, ha_esc, m_uri_esc, m_user_esc);
 
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    if (n > 0 && n < 6144) {
+    if (n > 0 && n < 8192) {
         httpd_resp_send(req, html, n);
     } else {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Erro HTML");
@@ -322,6 +330,9 @@ static esp_err_t handle_post_save(httpd_req_t *req)
         char o_url[128];
         char o_key[96];
         char c_o_url[128];
+        char h_url[128];
+        char h_key[96];
+        char c_h_url[128];
         char ha_url[128];
         char ha_tok[256];
         char code[16];
@@ -331,7 +342,7 @@ static esp_err_t handle_post_save(httpd_req_t *req)
         char c_r_url[128];
         char c_ha_url[128];
     } *campos = heap_caps_calloc(1, sizeof(*campos), MALLOC_CAP_SPIRAM);
-    bool has_hub_fields = false, has_ha_fields = false, has_mqtt = false, has_orbit = false;
+    bool has_hub_fields = false, has_ha_fields = false, has_mqtt = false, has_orbit = false, has_habitat = false;
 
     if (campos) {
         char *saveptr = NULL;
@@ -356,6 +367,8 @@ static esp_err_t handle_post_save(httpd_req_t *req)
             else if (strcmp(key, "bridge_url") == 0) { strlcpy(campos->b_url, val, sizeof(campos->b_url)); has_hub_fields = true; }
             else if (strcmp(key, "orbit_url") == 0) { strlcpy(campos->o_url, val, sizeof(campos->o_url)); has_orbit = true; }
             else if (strcmp(key, "orbit_key") == 0) { strlcpy(campos->o_key, val, sizeof(campos->o_key)); has_orbit = true; }
+            else if (strcmp(key, "habitat_url") == 0) { strlcpy(campos->h_url, val, sizeof(campos->h_url)); has_habitat = true; }
+            else if (strcmp(key, "habitat_key") == 0) { strlcpy(campos->h_key, val, sizeof(campos->h_key)); has_habitat = true; }
             else if (strcmp(key, "relay_url") == 0) { strlcpy(campos->r_url, val, sizeof(campos->r_url)); has_hub_fields = true; }
             else if (strcmp(key, "relay_key") == 0) { strlcpy(campos->r_key, val, sizeof(campos->r_key)); has_hub_fields = true; }
             else if (strcmp(key, "ha_url") == 0) { strlcpy(campos->ha_url, val, sizeof(campos->ha_url)); has_ha_fields = true; }
@@ -376,12 +389,14 @@ static esp_err_t handle_post_save(httpd_req_t *req)
                      campos->c_r_url, sizeof(campos->c_r_url));
         extras_get_ha_url(campos->c_ha_url, sizeof(campos->c_ha_url));
         orbit_obter_url(campos->c_o_url, sizeof(campos->c_o_url));
+        habitat_obter_url(campos->c_h_url, sizeof(campos->c_h_url));
         const char *bad = NULL;
         if (strcmp(campos->m_uri, campos->c_m_uri) && !url_valida(campos->m_uri, 1)) bad = "Broker MQTT precisa começar com mqtts://";
         else if (strcmp(campos->r_url, campos->c_r_url) && !url_valida(campos->r_url, 2)) bad = "Relay precisa ser https://";
         else if (strcmp(campos->b_url, campos->c_b_url) && !url_valida(campos->b_url, 0)) bad = "Ponte: use https:// ou http:// só com endereço da rede local";
         else if (strcmp(campos->u_url, campos->c_u_url) && !url_valida(campos->u_url, 0)) bad = "Tokenserver: use https:// ou http:// só com endereço da rede local";
         else if (strcmp(campos->o_url, campos->c_o_url) && campos->o_url[0] && !url_valida(campos->o_url, 0)) bad = "Orbit: use https:// ou http:// só com endereço da rede local";
+        else if (strcmp(campos->h_url, campos->c_h_url) && campos->h_url[0] && !url_valida(campos->h_url, 0)) bad = "Habitat: use https:// ou http:// só com endereço da rede local";
         else if (strcmp(campos->ha_url, campos->c_ha_url) && !url_valida(campos->ha_url, 0)) bad = "Home Assistant: use https:// ou http:// só com endereço da rede local";
         if (bad) {
             free(body);
@@ -396,6 +411,7 @@ static esp_err_t handle_post_save(httpd_req_t *req)
             hub_set_urls(campos->u_url, campos->b_url, campos->r_url, campos->r_key[0] ? campos->r_key : NULL);
         }
         if (has_orbit) orbit_definir_acesso(campos->o_url, campos->o_key[0] ? campos->o_key : NULL);
+        if (has_habitat) habitat_definir_acesso(campos->h_url, campos->h_key[0] ? campos->h_key : NULL);
         if (has_ha_fields) {
             extras_set_ha(campos->ha_url, campos->ha_tok[0] ? campos->ha_tok : NULL);
         }

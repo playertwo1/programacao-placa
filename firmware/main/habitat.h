@@ -31,7 +31,20 @@ bool habitat_ler(const char *json, hab_resumo_t *saida);
 orbit_estado_t habitat_obter(hab_resumo_t *saida, time_t *recebido_em);
 bool habitat_injetar(const char *json);  // simulador, harness, testes; grava o cache-habitat
 void habitat_esquecer(void);
-void habitat_iniciar(void);              // carrega o cache-habitat (mostrado como desatualizado)
+void habitat_iniciar(void);              // carrega o cache-habitat (mostrado como desatualizado) e inicia coleta HTTP
+void habitat_definir_acesso(const char *url, const char *chave);
+void habitat_obter_url(char *saida, size_t n);
+
+typedef struct {
+    bool configurado;
+    bool tem_chave;
+    bool ao_vivo;
+    int ultimo_http;
+    time_t ultima_leitura_em;
+    time_t ultima_tentativa_em;
+} hab_saude_t;
+
+void habitat_saude_obter(hab_saude_t *saida);
 
 // ---- Casa Viva (H2.2): em casa -> saindo -> trabalhando -> comemorando -> voltando ----
 typedef enum { CASA_EM_CASA, CASA_SAINDO, CASA_TRABALHANDO, CASA_COMEMORANDO, CASA_VOLTANDO } casa_fase_t;

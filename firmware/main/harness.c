@@ -28,6 +28,7 @@
 #include <sys/stat.h>
 #include "extras.h"
 #include "fonts.h"
+#include "habitat.h"
 #include "hub.h"
 #include "historico_agentes.h"
 #include "nav.h"
@@ -670,6 +671,26 @@ static void handle_line(const char *line)
         char url[160];
         orbit_obter_url(url, sizeof(url));
         usj_printf("OK orbit url=%s\n", url);
+    } else if (strncmp(line, "habitat set ", 12) == 0) {
+        // "habitat set URL CHAVE": fixa o endereço e a chave do Agent Habitat. A chave não é impressa.
+        const char *args = line + 12;
+        const char *sp = strchr(args, ' ');
+        char url[160] = "", chave[96] = "";
+        if (!sp || sp == args) {
+            usj_printf("ERR habitat_set_args\n");
+        } else {
+            size_t n = (size_t)(sp - args);
+            if (n >= sizeof(url)) n = sizeof(url) - 1;
+            memcpy(url, args, n);
+            url[n] = 0;
+            strlcpy(chave, sp + 1, sizeof(chave));
+            habitat_definir_acesso(url, chave[0] ? chave : NULL);
+            usj_printf("OK habitat set url=%s (chave omitida)\n", url);
+        }
+    } else if (strcmp(line, "habitat url") == 0) {
+        char url[160];
+        habitat_obter_url(url, sizeof(url));
+        usj_printf("OK habitat url=%s\n", url);
     } else if (strncmp(line, "wifi set ", 9) == 0) {
         // "wifi set SSID<TAB>SENHA": cadastra e conecta. A senha nunca é impressa nem registrada no log.
         const char *args = line + 9;
@@ -1048,7 +1069,7 @@ static void handle_line(const char *line)
 static void harness_task(void *arg)
 {
     (void)arg;
-    char line[128];
+    char line[192];
     size_t pos = 0;
     uint8_t rx[64];
     for (;;) {

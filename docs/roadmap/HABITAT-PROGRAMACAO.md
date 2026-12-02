@@ -8,7 +8,7 @@
 
 | Fase | Resultado | Checkpoint | Estado | Documento |
 |---|---|---|---|---|
-| H1 | Placa lê o Habitat direto por um acesso só leitura novo no Habitat (D5) | CPH1 | Em andamento (contrato `habitat.summary` v1, leitor e cache na placa prontos; falta o acesso no repositório do Habitat) | [Programação / Habitat](dois-firmwares/H-HABITAT.md) |
+| H1 | Placa lê o Habitat direto por um acesso só leitura novo no Habitat (D5) | CPH1 | Em andamento (H1.2 no `agent-habitat` e H1.3 na placa/simulador prontos; falta CPH1 real na `COM7`) | [Programação / Habitat](dois-firmwares/H-HABITAT.md) |
 | H2 | Casa Viva: 8 cenas, artes atuais dos moradores, entrar, trabalhar, comemorar e voltar | CPH2 | Em andamento (máquina de estados e cenas 000–111 com formas simples, provadas no simulador; faltam as artes convertidas, H2.1, e a medição de FPS na placa) | [Programação / Habitat](dois-firmwares/H-HABITAT.md) |
 | H3 | Telas existentes ligadas à Casa Viva: Agentes, NEEDS YOU, Uso, histórico e avisos de conclusão | CPH3 | Não iniciada | [Programação / Habitat](dois-firmwares/H-HABITAT.md) |
 | H4 | Tela Saúde: ganchos, ligação com o PC e hora da última atualização | CPH4 | Não iniciada | [Programação / Habitat](dois-firmwares/H-HABITAT.md) |

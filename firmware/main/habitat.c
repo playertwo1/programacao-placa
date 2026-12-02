@@ -6,19 +6,33 @@
 
 #include "cJSON.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "http_util.h"
+#include "net.h"
+#include "nvs.h"
 #include "persist.h"
+#include "sdkconfig.h"
 
 static const char *TAG = "habitat";
 #define MAX_BYTES 768
 #define CACHE "cache-habitat"
+#define HAB_POLL_S 5
+#define HAB_BACKOFF_MAX_S 60
+#define HAB_HTTP_TIMEOUT_MS 8000
 
 static SemaphoreHandle_t s_lock;
 static hab_resumo_t s_resumo;
 static bool s_tem;
+static bool s_ao_vivo;
 static time_t s_recebido_em;
 static int64_t s_recebido_us;
+static char s_url[160], s_chave[96];
+static int s_ultimo_http;
+static time_t s_ultima_tentativa_em;
+static volatile bool s_acordar;
 
 static const char *const k_nomes[HAB_N + 1] = {"claude", "codex", "antigravity", NULL};
 
@@ -78,14 +92,21 @@ fim:
     return ok;
 }
 
-static void guardar(const hab_resumo_t *r, bool persistir, const char *json)
+static void garantir_lock(void)
 {
     if (!s_lock) s_lock = xSemaphoreCreateMutex();
+}
+
+static void guardar(const hab_resumo_t *r, bool persistir, const char *json)
+{
+    garantir_lock();
+    time_t agora = time(NULL);
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_resumo = *r;
     s_tem = true;
-    s_recebido_em = time(NULL);
-    s_recebido_us = persistir ? 0 : -1;
+    s_ao_vivo = true;
+    s_recebido_em = agora >= 1700000000 ? agora : r->gerado;
+    s_recebido_us = esp_timer_get_time();
     xSemaphoreGive(s_lock);
     if (persistir && json) persist_save(CACHE, json);
 }
@@ -100,40 +121,154 @@ bool habitat_injetar(const char *json)
 
 void habitat_esquecer(void)
 {
-    if (!s_lock) return;
+    garantir_lock();
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_tem = false;
+    s_ao_vivo = false;
     xSemaphoreGive(s_lock);
 }
 
 orbit_estado_t habitat_obter(hab_resumo_t *saida, time_t *recebido_em)
 {
-    if (!s_lock) return ORBIT_NUNCA;
+    garantir_lock();
     xSemaphoreTake(s_lock, portMAX_DELAY);
     orbit_estado_t e = ORBIT_NUNCA;
     if (s_tem) {
         if (saida) *saida = s_resumo;
         if (recebido_em) *recebido_em = s_recebido_em;
-        // Cache lido no boot (s_recebido_us < 0) nunca vale como atual.
-        bool velho = s_recebido_us < 0 || time(NULL) - s_recebido_em > HAB_VALIDADE_S;
+        // Cache lido no boot (s_ao_vivo == false) nunca vale como atual.
+        int64_t idade_s = (esp_timer_get_time() - s_recebido_us) / 1000000;
+        bool velho = !s_ao_vivo || idade_s > HAB_VALIDADE_S;
         e = velho ? ORBIT_DESATUALIZADO : ORBIT_ATUAL;
     }
     xSemaphoreGive(s_lock);
     return e;
 }
 
+void habitat_definir_acesso(const char *url, const char *chave)
+{
+    garantir_lock();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (url) {
+        snprintf(s_url, sizeof s_url, "%s", url);
+        size_t n = strlen(s_url);
+        while (n > 0 && s_url[n - 1] == '/') s_url[--n] = 0;
+    }
+    if (chave) snprintf(s_chave, sizeof s_chave, "%s", chave);
+    s_acordar = true;
+    xSemaphoreGive(s_lock);
+    nvs_handle_t h;
+    if (nvs_open("habitat", NVS_READWRITE, &h) == ESP_OK) {
+        if (url) nvs_set_str(h, "url", s_url);
+        if (chave) nvs_set_str(h, "key", chave);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+void habitat_obter_url(char *saida, size_t n)
+{
+    if (!saida || !n) return;
+    garantir_lock();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    snprintf(saida, n, "%s", s_url);
+    xSemaphoreGive(s_lock);
+}
+
+void habitat_saude_obter(hab_saude_t *saida)
+{
+    if (!saida) return;
+    garantir_lock();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    *saida = (hab_saude_t){
+        .configurado = s_url[0] != 0,
+        .tem_chave = s_chave[0] != 0,
+        .ao_vivo = s_ao_vivo,
+        .ultimo_http = s_ultimo_http,
+        .ultima_leitura_em = s_tem ? s_recebido_em : 0,
+        .ultima_tentativa_em = s_ultima_tentativa_em,
+    };
+    xSemaphoreGive(s_lock);
+}
+
+static void tarefa(void *arg)
+{
+    (void)arg;
+    int espera_s = HAB_POLL_S;
+    for (;;) {
+        char url[160], chave[96];
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        snprintf(url, sizeof url, "%s", s_url);
+        snprintf(chave, sizeof chave, "%s", s_chave);
+        s_acordar = false;
+        xSemaphoreGive(s_lock);
+
+        if (!url[0]) {
+            for (int i = 0; i < 5 && !s_acordar; i++) vTaskDelay(pdMS_TO_TICKS(1000));
+            continue;
+        }
+        if (!net_connected()) {
+            espera_s = HAB_POLL_S;
+            for (int i = 0; i < 2 && !s_acordar; i++) vTaskDelay(pdMS_TO_TICKS(1000));
+            continue;
+        }
+
+        char rota[200];
+        snprintf(rota, sizeof rota, "%s/api/device/summary", url);
+        char *resp = NULL;
+        int st = http_request_psram(rota, HTTP_METHOD_GET, chave, NULL, NULL, 0,
+                                    HAB_HTTP_TIMEOUT_MS, &resp, MAX_BYTES + 1);
+        time_t agora = time(NULL);
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_ultimo_http = st;
+        s_ultima_tentativa_em = agora >= 1700000000 ? agora : 0;
+        xSemaphoreGive(s_lock);
+
+        if (st == 200 && resp && habitat_injetar(resp)) {
+            espera_s = HAB_POLL_S;
+        } else {
+            if (st == 200) ESP_LOGW(TAG, "resumo recusado");
+            else ESP_LOGW(TAG, "consulta falhou (http %d)", st);
+            espera_s = espera_s < HAB_BACKOFF_MAX_S ? espera_s * 2 : HAB_BACKOFF_MAX_S;
+            if (espera_s > HAB_BACKOFF_MAX_S) espera_s = HAB_BACKOFF_MAX_S;
+        }
+        free(resp);
+        for (int s = 0; s < espera_s && !s_acordar; s++) vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
 void habitat_iniciar(void)
 {
-    if (!s_lock) s_lock = xSemaphoreCreateMutex();
+    garantir_lock();
     char *cache = persist_load(CACHE, MAX_BYTES + 1, NULL);
-    if (!cache) return;
-    hab_resumo_t r;
-    if (habitat_ler(cache, &r)) {
-        guardar(&r, false, NULL);
-        s_recebido_em = r.gerado;
-        ESP_LOGI(TAG, "cache-habitat lido (desatualizado até chegar um resumo novo)");
+    if (cache) {
+        hab_resumo_t r;
+        if (habitat_ler(cache, &r)) {
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            s_resumo = r;
+            s_tem = true;
+            s_ao_vivo = false;
+            s_recebido_em = r.gerado;
+            s_recebido_us = esp_timer_get_time() - (int64_t)(HAB_VALIDADE_S + 1) * 1000000;
+            xSemaphoreGive(s_lock);
+            ESP_LOGI(TAG, "cache-habitat lido (desatualizado até chegar um resumo novo)");
+        }
+        free(cache);
     }
-    free(cache);
+    nvs_handle_t h;
+    if (nvs_open("habitat", NVS_READONLY, &h) == ESP_OK) {
+        size_t n = sizeof s_url;
+        if (nvs_get_str(h, "url", s_url, &n) == ESP_OK) {
+            size_t len = strlen(s_url);
+            while (len > 0 && s_url[len - 1] == '/') s_url[--len] = 0;
+        }
+        n = sizeof s_chave;
+        nvs_get_str(h, "key", s_chave, &n);
+        nvs_close(h);
+    }
+#ifndef CONFIG_APP_TRABALHO
+    xTaskCreate(tarefa, "habitat", 6144, NULL, 3, NULL);
+#endif
 }
 
 // ---------- Casa Viva ----------

@@ -386,6 +386,8 @@ int main(void)
     orbit_carregar(k_orbit_fixtures[s_orbit++]);
     orbit_tarefas_carregar("completo");
     }
+    const char *hu = getenv("HABITAT_SIM_URL"), *hk = getenv("HABITAT_SIM_KEY");
+    if (hu && hk) habitat_definir_acesso(hu, hk);
     hub_set_urls("http://pc-sim:8737/api/tokens", "http://pc-sim:8787", "http://relay-sim", "chave-sim");
     pthread_t th;
     pthread_create(&th, NULL, console_thread, NULL);
