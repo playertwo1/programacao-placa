@@ -570,6 +570,38 @@ static bool check_repeat_match(const alarm_item_t *a, const struct tm *tm)
     }
 }
 
+bool alarms_next(time_t now, time_t *when, char *label, size_t len)
+{
+    if (!s_lock || now <= 1700000000) return false;
+    bool achou = false;
+    time_t melhor = 0;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (int i = 0; i < s_count; i++) {
+        const alarm_item_t *a = &s_alarms[i];
+        if (!a->enabled) continue;
+        time_t cand = 0;
+        if (a->snooze_until > now) cand = (time_t)a->snooze_until;
+        else {
+            for (int d = 0; d < 32 && !cand; d++) {
+                struct tm tm;
+                time_t dia = now + (time_t)d * 86400;
+                localtime_r(&dia, &tm);
+                tm.tm_hour = a->hour; tm.tm_min = a->min; tm.tm_sec = 0; tm.tm_isdst = -1;
+                time_t t = mktime(&tm);
+                if (t > now && check_repeat_match(a, &tm)) cand = t;
+            }
+        }
+        if (cand && (!achou || cand < melhor)) {
+            achou = true;
+            melhor = cand;
+            if (label && len) snprintf(label, len, "%s", a->label);
+        }
+    }
+    xSemaphoreGive(s_lock);
+    if (achou && when) *when = melhor;
+    return achou;
+}
+
 bool alarms_poll_due(time_t now, uint32_t *out_id, char *out_label, size_t len,
                      char *out_repeat, size_t rep_len)
 {

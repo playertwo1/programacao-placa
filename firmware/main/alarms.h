@@ -35,6 +35,9 @@ bool alarms_poll_due(time_t now, uint32_t *out_id, char *out_label, size_t len,
                      char *out_repeat, size_t rep_len);
 bool alarms_complete_id(uint32_t id);
 
+// Próximo alarme ativo depois de `now` (olha até 32 dias à frente, conta adiados). false se não houver.
+bool alarms_next(time_t now, time_t *when, char *label, size_t len);
+
 // Snooze (adiar) e configurações
 bool alarms_snooze_occurrence(uint32_t id, bool *out_limit_reached);
 int alarms_get_snooze_duration_sec(void);

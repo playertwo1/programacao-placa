@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "cJSON.h"
+#include "audio.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -141,14 +142,26 @@ fim:
 
 // ---------- estado e cache ----------
 
+static bool s_ao_vivo;  // já chegou uma leitura de verdade nesta execução (o cache do boot não conta)
+
+// D12: bipe curto só quando "sem resposta" ou "atrasados" sobe em relação à leitura anterior.
+static bool subiu(int antes, int agora)
+{
+    return antes != ORBIT_AUSENTE && agora != ORBIT_AUSENTE && agora > antes;
+}
+
 static void guardar(const orbit_resumo_t *r, bool persistir, const char *json)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool bipar = s_tem && s_ao_vivo &&
+                 (subiu(s_resumo.sem_resposta, r->sem_resposta) || subiu(s_resumo.atrasados, r->atrasados));
+    s_ao_vivo = true;
     s_resumo = *r;
     s_tem = true;
     s_recebido_em = time(NULL);
     s_recebido_us = esp_timer_get_time();
     xSemaphoreGive(s_lock);
+    if (bipar) audio_beep();
     if (persistir && json) persist_save(CACHE, json);
 }
 

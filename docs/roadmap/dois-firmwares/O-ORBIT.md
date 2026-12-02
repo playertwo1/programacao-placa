@@ -19,6 +19,8 @@ Volta ao [índice](../DOIS-FIRMWARES.md). Repositório do dado: `playertwo1/orbi
 
 > **Andamento (02/12/2026, tarde):** O2/O3/O5 implementados em rascunho. Orbit (`orbit-pj`, **sem commit**, aguardando aprovação): `src/device.ts` + `src/device_test.ts` (rotas `/api/device/*`, credencial com hash em `~/.orbit/device-credentials.json`, CLI `device create|revoke|list`, serviço próprio ligado só com `ORBIT_DEVICE_HOST`/`ORBIT_DEVICE_PORT`, o painel continua só em 127.0.0.1). Placa: tarefas do Meu Dia vêm do Orbit e concluir/adiar voltam para ele ([contrato](contratos/ORBIT-TASKS-v1.md)); URL e chave do Orbit se digitam no portal de configuração. Falta: decisão registrada no Orbit (D69), spec em `docs/features/`, conversas/rascunhos/saúde no resumo, teste na placa real.
 
+> **Andamento (02/12/2026, noite):** O4.2a (bipe D12 quando "sem resposta" ou "atrasados" sobe; não toca com o cache do boot) e o próximo alarme na tela Hoje (`alarms_next`) feitos e vistos no simulador. Meu Dia ganhou detalhe com Concluir e Adiar. O resumo ainda não traz conversas, rascunhos, saúde nem compromisso (sem isso o bipe de conversas e a faixa de saúde não disparam com dado real). O simulador conversa com o Orbit real (`ORBIT_SIM_URL`/`ORBIT_SIM_KEY`).
+
 ## O2 — Rota e credencial no Orbit
 - O2.1 Decisão registrada no Orbit (próximo D livre): credencial de leitura para a placa, só para a rota do resumo, guardada como hash, criada e revogada pela CLI, sem acesso a outras rotas.
 - O2.2 Spec em `docs/features/` do Orbit e rota `GET /api/device/summary`, montada a partir de `todayData`, dos avisos e do radar; sem nomes. Testes no Orbit (rota, credencial errada, credencial revogada, nenhum texto de cliente na resposta).

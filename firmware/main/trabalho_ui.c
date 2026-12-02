@@ -154,6 +154,13 @@ static void pagina_hoje(const orbit_resumo_t *r, orbit_estado_t e, time_t recebi
     cartao_num(318, 238, 142, 100, r->pend_hoje, "Retornos", 0, atual);
 
     texto(s_conteudo, &font_inter_24, COL_IVORY, 24, 346, "Agenda");
+    time_t al = 0;
+    char al_nome[24] = "";
+    if (alarms_next(agora, &al, al_nome, sizeof al_nome)) {
+        hhmm(al, h, sizeof h);
+        snprintf(b, sizeof b, "Alarme %s", h);
+        lv_obj_align(texto(s_conteudo, &font_inter_20, COL_MUTED, 0, 0, b), LV_ALIGN_TOP_RIGHT, -24, 350);
+    }
     lv_obj_t *ag = caixa(s_conteudo, 20, 380, 440, 54, 16);
     if (r->prox_compromisso_ok && r->prox_compromisso) {
         hhmm(r->prox_compromisso, h, sizeof h);
