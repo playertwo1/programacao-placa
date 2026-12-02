@@ -13,6 +13,7 @@
 #include "ai.h"
 #include "alarms.h"
 #include "audio.h"
+#include "casa_ui.h"
 #include "notif_ui.h"
 #include "bsp/esp-bsp.h"
 #include "driver/gpio.h"
@@ -691,6 +692,21 @@ static void handle_line(const char *line)
         char url[160];
         habitat_obter_url(url, sizeof(url));
         usj_printf("OK habitat url=%s\n", url);
+    } else if (strncmp(line, "casa tema ", 10) == 0) {
+        int tm = atoi(line + 10);
+        habitat_definir_tema(tm);
+        bsp_display_lock(-1);
+        casa_ui_tick();
+        bsp_display_unlock();
+        usj_printf("OK casa tema=%d\n", habitat_obter_tema());
+    } else if (strcmp(line, "casa bench") == 0) {
+        uint32_t fps10 = 0, diram = 0, psram = 0;
+        bsp_display_lock(-1);
+        casa_ui_medir_fps(&fps10, &diram, &psram);
+        bsp_display_unlock();
+        usj_printf("OK casa bench fps=%u.%u diram_livre=%u psram_livre=%u\n",
+                   (unsigned)(fps10 / 10), (unsigned)(fps10 % 10),
+                   (unsigned)diram, (unsigned)psram);
     } else if (strncmp(line, "wifi set ", 9) == 0) {
         // "wifi set SSID<TAB>SENHA": cadastra e conecta. A senha nunca é impressa nem registrada no log.
         const char *args = line + 9;

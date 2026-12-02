@@ -7,11 +7,20 @@ extern "C" {
 #endif
 
 #define COL_BG       0x000000
+#ifdef CONFIG_APP_PROGRAMACAO
+// Tokens do docs/DESIGN.md do agent-habitat (Cozy Cottage Edition)
+#define COL_SURFACE  0x24232A
+#define COL_IVORY    0xF6EADB
+#define COL_MUTED    0xAAA6A0
+#define COL_DIVIDER  0x302638
+#define COL_AMBER    0xFFC45C
+#else
 #define COL_SURFACE  0x1C1B19
 #define COL_IVORY    0xF3EEE6
 #define COL_MUTED    0xAAA6A0
 #define COL_DIVIDER  0x33312E
 #define COL_AMBER    0xE99A3D
+#endif
 #define COL_CODEX    0xBF9AFF
 #define COL_RED      0xFA494F
 #define COL_ANTIGRAVITY 0xAAA6A0

@@ -30,6 +30,7 @@ static bool s_ao_vivo;
 static time_t s_recebido_em;
 static int64_t s_recebido_us;
 static char s_url[160], s_chave[96];
+static int s_tema;
 static int s_ultimo_http;
 static time_t s_ultima_tentativa_em;
 static volatile bool s_acordar;
@@ -175,6 +176,31 @@ void habitat_obter_url(char *saida, size_t n)
     xSemaphoreGive(s_lock);
 }
 
+int habitat_obter_tema(void)
+{
+    garantir_lock();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    int t = s_tema;
+    xSemaphoreGive(s_lock);
+    return t;
+}
+
+void habitat_definir_tema(int tema)
+{
+    if (tema < 0) tema = 0;
+    if (tema > 3) tema = 3;
+    garantir_lock();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_tema = tema;
+    xSemaphoreGive(s_lock);
+    nvs_handle_t h;
+    if (nvs_open("habitat", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_i32(h, "tema", (int32_t)tema);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
 void habitat_saude_obter(hab_saude_t *saida)
 {
     if (!saida) return;
@@ -264,6 +290,8 @@ void habitat_iniciar(void)
         }
         n = sizeof s_chave;
         nvs_get_str(h, "key", s_chave, &n);
+        int32_t tm_v = 0;
+        if (nvs_get_i32(h, "tema", &tm_v) == ESP_OK && tm_v >= 0 && tm_v <= 3) s_tema = (int)tm_v;
         nvs_close(h);
     }
 #ifndef CONFIG_APP_TRABALHO

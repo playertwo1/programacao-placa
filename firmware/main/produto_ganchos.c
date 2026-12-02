@@ -187,6 +187,14 @@ static void saude_linhas(char *sub, size_t ns, char t[3][48], char d[3][96], uin
         }
     }
 }
+static int tema_casa(int novo_tema)
+{
+    if (novo_tema >= 0 && novo_tema <= 3) {
+        habitat_definir_tema(novo_tema);
+        casa_ui_tick();
+    }
+    return habitat_obter_tema();
+}
 #endif
 
 static const produto_ganchos_t k_ganchos = {
@@ -197,6 +205,7 @@ static const produto_ganchos_t k_ganchos = {
     .conexoes = conexoes,
 #ifdef CONFIG_APP_PROGRAMACAO
     .saude = saude_linhas,
+    .tema_casa = tema_casa,
 #endif
     .cidade = cidade,
     .contar_trabalhando = contar_trabalhando,

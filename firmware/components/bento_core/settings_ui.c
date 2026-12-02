@@ -43,6 +43,8 @@ static lv_obj_t *s_vol_lbl = NULL;
 static lv_obj_t *s_bri_lbl = NULL;
 static lv_obj_t *s_con_panel = NULL;
 static lv_obj_t *s_sobre_panel = NULL;
+static lv_obj_t *s_tema_panel = NULL;
+static lv_obj_t *s_tema_btns[4] = {0};
 static lv_timer_t *s_con_timer = NULL;
 static lv_timer_t *s_sobre_timer = NULL;
 static lv_obj_t *s_con_lbl[7] = {0};   // [0] resumo; [1..3] títulos; [4..6] detalhes
@@ -223,6 +225,7 @@ static void som_voltar(void);
 static void cat_voltar(void);
 static void con_voltar(void);
 static void sobre_voltar(void);
+static void tema_voltar(void);
 
 // ---------- Tela (Orientação por posição do carregador e Brilho) ----------
 
@@ -653,6 +656,56 @@ static void open_sobre_panel(void)
     nav_push_back(sobre_voltar);
 }
 
+// ---------- Tema da Casa Viva (Programação) ----------
+
+static void close_tema_panel(void)
+{
+    nav_pop_back(tema_voltar);
+    if (s_tema_panel) lv_obj_delete(s_tema_panel);
+    s_tema_panel = NULL;
+    memset(s_tema_btns, 0, sizeof s_tema_btns);
+}
+
+static void tema_voltar(void) { close_tema_panel(); }
+
+static void atualizar_tema_botoes(void)
+{
+    int cur = produto()->tema_casa ? produto()->tema_casa(-1) : 0;
+    for (int i = 0; i < 4; i++) {
+        if (!s_tema_btns[i]) continue;
+        bool sel = (i == cur);
+        lv_obj_set_style_border_color(s_tema_btns[i], lv_color_hex(sel ? COL_AMBER : COL_DIVIDER), 0);
+        lv_obj_t *lbl = lv_obj_get_child(s_tema_btns[i], 0);
+        if (lbl) lv_obj_set_style_text_color(lbl, lv_color_hex(sel ? COL_AMBER : COL_IVORY), 0);
+    }
+}
+
+static void on_tema_click(lv_event_t *e)
+{
+    if (nav_gesture_consumed()) return;
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    if (produto()->tema_casa) produto()->tema_casa(idx);
+    atualizar_tema_botoes();
+    audio_beep();
+}
+
+static void open_tema_panel(void)
+{
+    close_tema_panel();
+    s_tema_panel = nova_tela("Tema da Casa", "Cenário da Casa Viva", NULL);
+    static const char *const k_temas[4] = {
+        "Cozy Cottage v2", "Cozy Cottage", "Jardim Japonês", "Vila Fantasia"
+    };
+    for (int i = 0; i < 4; i++) {
+        lv_obj_t *b = ui_button(s_tema_panel, 432, 72, 14, COL_SURFACE, COL_DIVIDER, 1,
+                                &font_inter_24, COL_IVORY, k_temas[i], on_tema_click, (void *)(intptr_t)i);
+        lv_obj_set_pos(b, 24, 130 + i * 82);
+        s_tema_btns[i] = b;
+    }
+    atualizar_tema_botoes();
+    nav_push_back(tema_voltar);
+}
+
 // ---------- Configurações (c01) ----------
 // Painel fora da faixa. Os subpainéis abrem por cima e mantêm este por baixo, então o gesto
 // de voltar de cada um retorna para cá; daqui, para o Descanso.
@@ -663,8 +716,12 @@ static void on_pair(lv_event_t *e) { (void)e; if (produto()->parear) produto()->
 static void on_char(lv_event_t *e)
 {
     (void)e;
+#ifdef CONFIG_APP_PROGRAMACAO
+    open_tema_panel();
+#else
     settings_ui_close();
     bento_showcase_open(&font_inter_24, &font_inter_20);
+#endif
 }
 static void on_av(lv_event_t *e) { (void)e; open_av_panel(); }
 static void on_tasks(lv_event_t *e)
@@ -697,7 +754,11 @@ void settings_ui_open(void)
     add_grid_btn(s_panel, 1, 0, "Conexões", &font_inter_24, on_con);
 #endif
     add_grid_btn(s_panel, 0, 1, "Pareamento", &font_inter_24, on_pair);
+#ifdef CONFIG_APP_PROGRAMACAO
+    add_grid_btn(s_panel, 1, 1, "Tema da Casa", &font_inter_24, on_char);
+#else
     add_grid_btn(s_panel, 1, 1, "Personagem", &font_inter_24, on_char);
+#endif
     add_grid_btn(s_panel, 0, 2, "Som, brilho e tela", &font_inter_20, on_av);
     add_grid_btn(s_panel, 1, 2, "Tarefas e Alarmes", &font_inter_20, on_tasks);
     add_grid_btn(s_panel, 0, 3, "Armazenamento", &font_inter_20, on_sd);
@@ -713,6 +774,7 @@ void settings_ui_close(void)
     close_av_panel();
     close_con_panel();
     close_sobre_panel();
+    close_tema_panel();
     nav_pop_back(settings_voltar);
     if (s_panel) lv_obj_delete(s_panel);
     s_panel = NULL;
@@ -723,5 +785,6 @@ static void settings_voltar(void) { settings_ui_close(); }
 bool settings_ui_is_open(void)
 {
     return s_panel != NULL || s_av_panel != NULL || s_tela_panel != NULL ||
-           s_som_panel != NULL || s_cat_panel != NULL || s_con_panel != NULL || s_sobre_panel != NULL;
+           s_som_panel != NULL || s_cat_panel != NULL || s_con_panel != NULL ||
+           s_sobre_panel != NULL || s_tema_panel != NULL;
 }

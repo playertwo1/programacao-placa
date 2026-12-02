@@ -1,6 +1,8 @@
 #pragma once
-// Casa Viva (H2/H3): tela do firmware Programação com os três moradores (Claude, Codex, Antigravity).
+// Casa Viva (H2/H3): tela do firmware Programação com os três moradores (Claude, Codex, Antigravity)
+// e artes convertidas do agent-habitat (docs/DESIGN.md).
 #include <stdbool.h>
+#include <stdint.h>
 #include "lvgl.h"
 
 #ifdef __cplusplus
@@ -18,6 +20,7 @@ void casa_ui_tick(void);
 bool casa_ui_atencao_ativa(void);
 void casa_ui_tocar_morador(int i);
 void casa_ui_tocar_janela(void);
+void casa_ui_medir_fps(uint32_t *fps_x10, uint32_t *diram_livre, uint32_t *psram_livre);
 
 #ifdef __cplusplus
 }

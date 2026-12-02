@@ -34,6 +34,8 @@ void habitat_esquecer(void);
 void habitat_iniciar(void);              // carrega o cache-habitat (mostrado como desatualizado) e inicia coleta HTTP
 void habitat_definir_acesso(const char *url, const char *chave);
 void habitat_obter_url(char *saida, size_t n);
+int habitat_obter_tema(void);
+void habitat_definir_tema(int tema);
 
 typedef struct {
     bool configurado;

@@ -397,6 +397,20 @@ static void *console_thread(void *arg)
             else if (!strcmp(l + 11, "status")) settings_conexoes_open();
             else casa_ui_tocar_morador(atoi(l + 11));
             pthread_mutex_unlock(&s_lv_lock);
+        } else if (!strncmp(l, "casa_tema ", 10)) {
+            habitat_definir_tema(atoi(l + 10));
+            pthread_mutex_lock(&s_lv_lock);
+            casa_ui_tick();
+            pthread_mutex_unlock(&s_lv_lock);
+        } else if (!strcmp(l, "casa_bench")) {
+            uint32_t fps10 = 0, diram = 0, psram = 0;
+            pthread_mutex_lock(&s_lv_lock);
+            casa_ui_medir_fps(&fps10, &diram, &psram);
+            pthread_mutex_unlock(&s_lv_lock);
+            printf("OK casa_bench fps=%u.%u diram_livre=%u psram_livre=%u\n",
+                   (unsigned)(fps10 / 10), (unsigned)(fps10 % 10),
+                   (unsigned)diram, (unsigned)psram);
+            fflush(stdout);
         } else if (!strncmp(l, "orbit_msg ", 10)) {  // "orbit_msg nome-da-fixture": última mensagem sem resposta
             char nm[100];
             snprintf(nm, sizeof nm, "%s", l + 10);
