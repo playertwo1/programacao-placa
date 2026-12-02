@@ -29,7 +29,7 @@ bool mqtt_link_publish_sealed(const char *subtopic, const char *plain_json, bool
 // JSON do QR de pareamento ({"t":"sm-mqtt",...}).
 bool mqtt_link_get_pair_json(char *buf, size_t len);
 void mqtt_link_room(char *buf, size_t len);
-// Chave nova da sala: invalida os outros aparelhos e republica todas as tarefas.
+// Chave nova da sala: invalida os outros aparelhos e republica todas as tarefas e agenda.
 void mqtt_link_revoke(void);
 // Grava na NVS e reinicia o cliente. NULL mantem o valor; senha vazia tambem mantem.
 void mqtt_link_set_broker(const char *uri, const char *user, const char *pass);
@@ -39,6 +39,10 @@ void mqtt_link_get_broker(char *uri, size_t ulen, char *user, size_t nlen);
 const char *mqtt_link_state_text(void);
 // Chave da sala em uso (autoteste do harness e voz).
 void mqtt_link_key(char *buf, size_t len);
+
+// Enfileira ou despacha publicação direta de envelope de revisão/conflito
+bool mqtt_link_publish_conflict(const char *entity_type, const char *entity_id, const char *conflict_json);
+
 #ifdef CONFIG_APP_DEV_TOOLS
 unsigned mqtt_link_testar_hmac_pedido(void);
 #endif

@@ -19,18 +19,23 @@
 #include "persist.h"
 
 #define MAX_TASKS 32
-#define JSON_MAX  16384  // limite de leitura: arquivo maior e ignorado inteiro no load
+#define JSON_MAX  24576  // limite de leitura
 
 typedef struct {
     uint32_t id;
     char uid[40];  // cabe UUID do app (36)
     char title[96];
+    char desc[128];
     bool done;
     int64_t due_ts;
     int64_t updated_at;  // s Unix da ultima mudanca de conteudo (LWW)
-    bool notified;
+    int64_t synced_at;   // updated_at da ultima versao sincronizada com o broker (base de conflito)
+    bool reminder;     // lembrete ativo quando tem data/hora
+    task_repeat_t rep;  // regra de recorrência
+    bool conflict;      // em conflito de versão sincronizada
+    bool notified;      // já tocou nesta ocorrência
     uint8_t sync_flags;
-    bool seen;  // so RAM: veio retida nesta conexao
+    bool seen;          // so RAM: veio retida nesta conexao
 } task_item_t;
 
 static const char *TAG = "tasks";
@@ -42,6 +47,9 @@ static SemaphoreHandle_t s_lock;
 static persist_debounce_t s_save_db;
 static const persist_legacy_t k_legacy = { .ns = "tasks", .key = "list", .is_blob = false };
 static volatile bool s_ui_dirty = false;
+
+// Estado da seção Concluídas (começa recolhida)
+static bool s_completed_expanded = false;
 
 // Tarefas apagadas aqui e ainda nao avisadas ao broker (so em RAM).
 #define TOMB_MAX MAX_TASKS  // "apagar todas" cria uma lapide por tarefa
@@ -56,7 +64,6 @@ static bool tomb_has(const char *uid)
     return false;
 }
 
-// Chamar com s_lock (ou no load). Cheia: descarta a mais antiga (indice 0; a fila sai pelo fim).
 static void tomb_add(const char *uid)
 {
     if (tomb_has(uid)) return;
@@ -94,9 +101,14 @@ static void on_save_timer(void)
         cJSON_AddNumberToObject(it, "d", s_tasks[i].done ? 1 : 0);
         if (s_tasks[i].due_ts > 0) cJSON_AddNumberToObject(it, "due", (double)s_tasks[i].due_ts);
         if (s_tasks[i].updated_at > 0) cJSON_AddNumberToObject(it, "ua", (double)s_tasks[i].updated_at);
+        if (s_tasks[i].synced_at > 0) cJSON_AddNumberToObject(it, "sa", (double)s_tasks[i].synced_at);
         if (s_tasks[i].notified) cJSON_AddNumberToObject(it, "not", 1);
+        if (s_tasks[i].reminder) cJSON_AddNumberToObject(it, "rem", 1);
+        if (s_tasks[i].rep != TASK_REC_NONE) cJSON_AddNumberToObject(it, "rep", (int)s_tasks[i].rep);
+        if (s_tasks[i].conflict) cJSON_AddNumberToObject(it, "cnf", 1);
         if (s_tasks[i].sync_flags) cJSON_AddNumberToObject(it, "sf", s_tasks[i].sync_flags);
         cJSON_AddStringToObject(it, "t", s_tasks[i].title);
+        if (s_tasks[i].desc[0]) cJSON_AddStringToObject(it, "dsc", s_tasks[i].desc);
         cJSON_AddItemToArray(arr, it);
     }
     cJSON *tb = cJSON_AddArrayToObject(root, "tomb");
@@ -107,7 +119,7 @@ static void on_save_timer(void)
     cJSON_Delete(root);
     if (!json) return;
 
-    if (strlen(json) >= JSON_MAX) ESP_LOGE(TAG, "tarefas passam de %d bytes: o load vai ignorar o arquivo", JSON_MAX);
+    if (strlen(json) >= JSON_MAX) ESP_LOGE(TAG, "tarefas passam de %d bytes", JSON_MAX);
     if (persist_save("tasks", json)) persist_drop_legacy(&k_legacy);
     else ESP_LOGW(TAG, "falha ao salvar tarefas");
     free(json);
@@ -133,12 +145,17 @@ static void load_tasks_json(const char *json, bool *need_save)
             cJSON *it = cJSON_GetArrayItem(arr, i);
             const char *t = cJSON_GetStringValue(cJSON_GetObjectItem(it, "t"));
             const char *uid = cJSON_GetStringValue(cJSON_GetObjectItem(it, "u"));
+            const char *dsc = cJSON_GetStringValue(cJSON_GetObjectItem(it, "dsc"));
             cJSON *d = cJSON_GetObjectItem(it, "d");
             cJSON *id = cJSON_GetObjectItem(it, "i");
             cJSON *due = cJSON_GetObjectItem(it, "due");
             cJSON *ntf = cJSON_GetObjectItem(it, "not");
+            cJSON *rem = cJSON_GetObjectItem(it, "rem");
+            cJSON *rep = cJSON_GetObjectItem(it, "rep");
+            cJSON *cnf = cJSON_GetObjectItem(it, "cnf");
             cJSON *sf = cJSON_GetObjectItem(it, "sf");
             cJSON *ua = cJSON_GetObjectItem(it, "ua");
+            cJSON *sa = cJSON_GetObjectItem(it, "sa");
             if (t && t[0]) {
                 uint32_t tid = (cJSON_IsNumber(id) && id->valuedouble >= 1)
                                    ? (uint32_t)id->valuedouble
@@ -156,8 +173,24 @@ static void load_tasks_json(const char *json, bool *need_save)
                                               ? (int64_t)due->valuedouble : 0;
                 s_tasks[s_count].updated_at = cJSON_IsNumber(ua) ? (int64_t)ua->valuedouble : 0;
                 s_tasks[s_count].notified = cJSON_IsNumber(ntf) && ntf->valueint != 0;
+                // Por padrão, se tem due_ts, lembrete toca a não ser que desativado explicitamente
+                if (cJSON_IsNumber(rem)) {
+                    s_tasks[s_count].reminder = rem->valueint != 0;
+                } else {
+                    s_tasks[s_count].reminder = (s_tasks[s_count].due_ts > 0);
+                }
+                s_tasks[s_count].rep = cJSON_IsNumber(rep) ? (task_repeat_t)rep->valueint : TASK_REC_NONE;
+                s_tasks[s_count].conflict = cJSON_IsNumber(cnf) && cnf->valueint != 0;
                 s_tasks[s_count].sync_flags = cJSON_IsNumber(sf) ? (uint8_t)sf->valueint & (TASK_SYNC_MQTT | TASK_PUBLISHED) : 0;
+                if (cJSON_IsNumber(sa)) s_tasks[s_count].synced_at = (int64_t)sa->valuedouble;
+                else if (s_tasks[s_count].sync_flags & TASK_SYNC_MQTT) s_tasks[s_count].synced_at = s_tasks[s_count].updated_at;  // gravado antes da base existir
+                else s_tasks[s_count].synced_at = 0;
                 strlcpy(s_tasks[s_count].title, t, sizeof(s_tasks[s_count].title));
+                if (dsc) {
+                    strlcpy(s_tasks[s_count].desc, dsc, sizeof(s_tasks[s_count].desc));
+                } else {
+                    s_tasks[s_count].desc[0] = '\0';
+                }
                 s_count++;
             }
         }
@@ -210,7 +243,7 @@ int tasks_total_count(void)
     return tot;
 }
 
-bool tasks_add_timed(const char *title, int64_t due_ts)
+bool tasks_add_full(const char *title, const char *desc, int64_t due_ts, bool reminder, task_repeat_t rep)
 {
     if (!title || !title[0] || !s_lock) return false;
     while (*title == ' ') title++;
@@ -221,13 +254,19 @@ bool tasks_add_timed(const char *title, int64_t due_ts)
         xSemaphoreGive(s_lock);
         return false;
     }
-    s_tasks[s_count].id = s_next_id++;
-    make_uid(s_tasks[s_count].uid, sizeof(s_tasks[s_count].uid));
-    s_tasks[s_count].done = false;
-    s_tasks[s_count].due_ts = due_ts > 0 ? due_ts : 0;
-    s_tasks[s_count].notified = false;
-    strlcpy(s_tasks[s_count].title, title, sizeof(s_tasks[s_count].title));
-    touch(&s_tasks[s_count]);
+    task_item_t *t = &s_tasks[s_count];
+    t->id = s_next_id++;
+    make_uid(t->uid, sizeof(t->uid));
+    t->done = false;
+    t->due_ts = due_ts > 0 ? due_ts : 0;
+    t->reminder = due_ts > 0 ? reminder : false;
+    t->rep = rep;
+    t->conflict = false;
+    t->notified = false;
+    strlcpy(t->title, title, sizeof(t->title));
+    if (desc) strlcpy(t->desc, desc, sizeof(t->desc));
+    else t->desc[0] = '\0';
+    touch(t);
     s_count++;
     s_ui_dirty = true;
     xSemaphoreGive(s_lock);
@@ -235,9 +274,38 @@ bool tasks_add_timed(const char *title, int64_t due_ts)
     return true;
 }
 
+bool tasks_add_timed(const char *title, int64_t due_ts)
+{
+    return tasks_add_full(title, NULL, due_ts, (due_ts > 0), TASK_REC_NONE);
+}
+
 bool tasks_add(const char *title)
 {
     return tasks_add_timed(title, 0);
+}
+
+bool tasks_update(uint32_t id, const char *title, const char *desc, int64_t due_ts, bool reminder, task_repeat_t rep)
+{
+    if (!s_lock) return false;
+    bool hit = false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (int i = 0; i < s_count; i++) {
+        if (s_tasks[i].id == id) {
+            if (title && title[0]) strlcpy(s_tasks[i].title, title, sizeof(s_tasks[i].title));
+            if (desc) strlcpy(s_tasks[i].desc, desc, sizeof(s_tasks[i].desc));
+            s_tasks[i].due_ts = due_ts > 0 ? due_ts : 0;
+            s_tasks[i].reminder = due_ts > 0 ? reminder : false;
+            s_tasks[i].rep = rep;
+            s_tasks[i].notified = false;
+            touch(&s_tasks[i]);
+            s_ui_dirty = true;
+            hit = true;
+            break;
+        }
+    }
+    xSemaphoreGive(s_lock);
+    if (hit) schedule_save();
+    return hit;
 }
 
 static void normalize_pt(const char *in, char *out, size_t out_sz)
@@ -282,6 +350,103 @@ static bool is_digits_only(const char *s)
     return true;
 }
 
+static int days_in_month(int year, int mon)  // year = tm_year, mon = 0..11
+{
+    static const int dim[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    int y = year + 1900;
+    if (mon == 1 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0)) return 29;
+    return dim[mon];
+}
+
+// Próxima ocorrência estritamente depois de max(due, now), mantendo hora:minuto locais. 0 se falhar.
+static int64_t next_due_ts(int64_t due, task_repeat_t rep, int64_t now)
+{
+    int64_t base = due > now ? due : now;
+    time_t t0 = (time_t)due;
+    struct tm src;
+    localtime_r(&t0, &src);
+    int step = (rep == TASK_REC_WEEKLY) ? 7 : 1;
+    int first = 0, last = 16;
+    if (rep == TASK_REC_MONTHLY) {
+        last = 1200;
+    } else if (base > due) {
+        first = (int)((base - due) / 86400 / step) - 1;  // pula os períodos já vencidos
+        if (first < 0) first = 0;
+        last = first + 16;
+    }
+    for (int n = first; n < last; n++) {
+        struct tm c = src;
+        if (rep == TASK_REC_MONTHLY) {
+            int m = src.tm_mon + n + 1;
+            c.tm_year = src.tm_year + m / 12;
+            c.tm_mon = m % 12;
+            int dim = days_in_month(c.tm_year, c.tm_mon);
+            c.tm_mday = src.tm_mday > dim ? dim : src.tm_mday;
+        } else {
+            c.tm_mday = src.tm_mday + (n + 1) * step;
+        }
+        c.tm_isdst = -1;
+        time_t ct = mktime(&c);  // normaliza (também tm_wday)
+        if (ct == (time_t)-1 || (int64_t)ct <= base) continue;
+        if (rep == TASK_REC_WEEKDAYS && (c.tm_wday == 0 || c.tm_wday == 6)) continue;
+        if (rep == TASK_REC_WEEKENDS && c.tm_wday != 0 && c.tm_wday != 6) continue;
+        return (int64_t)ct;
+    }
+    return 0;
+}
+
+// Tarefa recorrente concluída: a atual fica como histórico (sem repetição) e nasce uma nova pendente.
+// Chamar com s_lock tomado, logo depois de marcar t->done.
+static void spawn_next_recurrence(task_item_t *t)
+{
+    if (t->rep == TASK_REC_NONE || t->due_ts <= 0) return;
+    if (s_count >= MAX_TASKS) {
+        ESP_LOGW(TAG, "tarefas cheias: recorrência de '%s' não gerou a próxima", t->title);
+        return;
+    }
+    int64_t next = next_due_ts(t->due_ts, t->rep, (int64_t)time(NULL));
+    if (next <= 0) {
+        ESP_LOGW(TAG, "recorrência de '%s': sem próxima data", t->title);
+        return;
+    }
+    task_item_t *n = &s_tasks[s_count];
+    memset(n, 0, sizeof(*n));
+    n->id = s_next_id++;
+    make_uid(n->uid, sizeof(n->uid));
+    strlcpy(n->title, t->title, sizeof(n->title));
+    strlcpy(n->desc, t->desc, sizeof(n->desc));
+    n->due_ts = next;
+    n->reminder = t->reminder;
+    n->rep = t->rep;
+    touch(n);
+    s_count++;
+    t->rep = TASK_REC_NONE;
+    touch(t);
+}
+
+int tasks_list_due(int64_t from_ts, int64_t to_ts, task_brief_t *out, int max)
+{
+    if (!s_lock || !out || max <= 0) return 0;
+    int n = 0;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (int i = 0; i < s_count; i++) {
+        const task_item_t *t = &s_tasks[i];
+        if (t->done || t->due_ts <= 0 || t->due_ts < from_ts || t->due_ts > to_ts) continue;
+        int pos = n;  // inserção ordenada por due_ts (estável)
+        while (pos > 0 && out[pos - 1].due_ts > t->due_ts) pos--;
+        if (pos >= max) continue;
+        int last = (n < max) ? n : max - 1;
+        for (int k = last; k > pos; k--) out[k] = out[k - 1];
+        out[pos].id = t->id;
+        strlcpy(out[pos].title, t->title, sizeof(out[pos].title));
+        out[pos].due_ts = t->due_ts;
+        out[pos].reminder = t->reminder;
+        if (n < max) n++;
+    }
+    xSemaphoreGive(s_lock);
+    return n;
+}
+
 bool tasks_complete_match(const char *query, char *matched_title, size_t len)
 {
     if (matched_title && len > 0) matched_title[0] = '\0';
@@ -311,8 +476,10 @@ bool tasks_complete_match(const char *query, char *matched_title, size_t len)
         }
     }
     if (hit >= 0) {
+        bool was_done = s_tasks[hit].done;
         s_tasks[hit].done = true;
         touch(&s_tasks[hit]);
+        if (!was_done) spawn_next_recurrence(&s_tasks[hit]);
         if (matched_title && len > 0) strlcpy(matched_title, s_tasks[hit].title, len);
         s_ui_dirty = true;
     }
@@ -329,6 +496,14 @@ static void format_hhmm(int64_t ts, char *out, size_t len)
     snprintf(out, len, "%02d:%02d", tm.tm_hour, tm.tm_min);
 }
 
+static void format_date_short(int64_t ts, char *out, size_t len)
+{
+    time_t t = (time_t)ts;
+    struct tm tm;
+    localtime_r(&t, &tm);
+    snprintf(out, len, "%02d/%02d", tm.tm_mday, tm.tm_mon + 1);
+}
+
 bool tasks_poll_due(int64_t now_ts, uint32_t *out_id, char *out_title, size_t len,
                     int64_t *out_due_ts, bool *out_missed)
 {
@@ -336,8 +511,9 @@ bool tasks_poll_due(int64_t now_ts, uint32_t *out_id, char *out_title, size_t le
     bool hit = false;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     for (int i = 0; i < s_count; i++) {
-        if (!s_tasks[i].done && s_tasks[i].due_ts > 0 && !s_tasks[i].notified &&
-            s_tasks[i].due_ts <= now_ts) {
+        // Toca automaticamente quando a tarefa tem dia e hora, lembrete ativo e não concluída
+        if (!s_tasks[i].done && s_tasks[i].due_ts > 0 && s_tasks[i].reminder &&
+            !s_tasks[i].notified && s_tasks[i].due_ts <= now_ts) {
             s_tasks[i].notified = true;
             if (out_id) *out_id = s_tasks[i].id;
             if (out_title && len > 0) strlcpy(out_title, s_tasks[i].title, len);
@@ -374,6 +550,26 @@ bool tasks_snooze(uint32_t id, int snooze_sec)
     return hit;
 }
 
+// Dispensar aviso: mantém a tarefa pendente, mas silencia/marca que o aviso foi dispensado
+bool tasks_dismiss(uint32_t id)
+{
+    if (!s_lock) return false;
+    bool hit = false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (int i = 0; i < s_count; i++) {
+        if (s_tasks[i].id == id) {
+            s_tasks[i].notified = true;  // não repete o alarme de hoje
+            // done permanece false
+            s_ui_dirty = true;
+            hit = true;
+            break;
+        }
+    }
+    xSemaphoreGive(s_lock);
+    if (hit) schedule_save();
+    return hit;
+}
+
 bool tasks_complete_id(uint32_t id)
 {
     if (!s_lock) return false;
@@ -381,8 +577,29 @@ bool tasks_complete_id(uint32_t id)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     for (int i = 0; i < s_count; i++) {
         if (s_tasks[i].id == id) {
+            bool was_done = s_tasks[i].done;
             s_tasks[i].done = true;
             s_tasks[i].notified = true;
+            touch(&s_tasks[i]);
+            if (!was_done) spawn_next_recurrence(&s_tasks[i]);
+            s_ui_dirty = true;
+            hit = true;
+            break;
+        }
+    }
+    xSemaphoreGive(s_lock);
+    if (hit) schedule_save();
+    return hit;
+}
+
+bool tasks_reopen_id(uint32_t id)
+{
+    if (!s_lock) return false;
+    bool hit = false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (int i = 0; i < s_count; i++) {
+        if (s_tasks[i].id == id) {
+            s_tasks[i].done = false;
             touch(&s_tasks[i]);
             s_ui_dirty = true;
             hit = true;
@@ -394,14 +611,27 @@ bool tasks_complete_id(uint32_t id)
     return hit;
 }
 
-bool tasks_upsert_remote(const char *uid, const char *title, bool done, int64_t due_ts, int64_t updated_at)
+// Copia a versão remota para a tarefa; campo ausente (desc NULL, reminder/rep -1) mantém o valor local.
+static void apply_remote_fields(task_item_t *t, const char *title, const char *desc, bool done,
+                                int64_t due_ts, int reminder, int rep)
+{
+    strlcpy(t->title, title, sizeof(t->title));
+    if (desc) strlcpy(t->desc, desc, sizeof(t->desc));
+    t->done = done;
+    t->due_ts = due_ts > 0 ? due_ts : 0;
+    if (reminder >= 0) t->reminder = reminder != 0;
+    if (rep >= 0) t->rep = (rep <= (int)TASK_REC_MONTHLY) ? (task_repeat_t)rep : TASK_REC_NONE;
+}
+
+bool tasks_upsert_remote_full(const char *uid, const char *title, const char *desc, bool done,
+                              int64_t due_ts, int reminder, int rep, int64_t updated_at, bool has_conflict)
 {
     if (!s_lock || !uid || !uid[0] || !title || !title[0]) return false;
     while (*title == ' ') title++;
     if (!*title) return false;
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (tomb_has(uid)) {  // apagada aqui e ainda nao avisada ao broker: a retida e velha
+    if (tomb_has(uid)) {
         xSemaphoreGive(s_lock);
         return false;
     }
@@ -414,16 +644,40 @@ bool tasks_upsert_remote(const char *uid, const char *title, bool done, int64_t 
     }
     if (idx >= 0) {
         task_item_t *t = &s_tasks[idx];
-        // empate ou mais velho: fica o local; edicao local ainda sem carimbo (sem hora) tambem
+        // Edição local pendente de envio, com base sincronizada conhecida:
+        //  - remota <= base: o broker reentregou a versão retida antiga; ignora e mantém a edição local;
+        //  - remota > base: edição concorrente real; marca conflito e mantém a versão mais recente (Bento).
+        // Sem base (nunca sincronizou) cai no LWW padrão abaixo, sem conflito.
+        bool local_pending = !(t->sync_flags & TASK_SYNC_MQTT);
+        if (local_pending && t->synced_at > 0) {
+            if (updated_at <= t->synced_at) {
+                xSemaphoreGive(s_lock);
+                return false;
+            }
+            if (updated_at != t->updated_at) {
+                t->conflict = true;
+                if (updated_at > t->updated_at) {
+                    apply_remote_fields(t, title, desc, done, due_ts, reminder, rep);
+                    t->updated_at = updated_at;
+                    t->synced_at = updated_at;
+                    t->sync_flags = TASK_SYNC_MQTT | TASK_PUBLISHED;
+                }
+                s_ui_dirty = true;
+                xSemaphoreGive(s_lock);
+                schedule_save();
+                return true;
+            }
+        }
+
+        // Sem conflito concorrente: regra LWW padrão
         if (updated_at <= t->updated_at || (t->updated_at == 0 && !(t->sync_flags & TASK_SYNC_MQTT))) {
             if (updated_at < t->updated_at && t->updated_at > 0)
-                t->sync_flags &= ~TASK_SYNC_MQTT;  // retida velha: republica a versao local mais nova
+                t->sync_flags &= ~TASK_SYNC_MQTT;
             xSemaphoreGive(s_lock);
             return false;
         }
-        strlcpy(t->title, title, sizeof(t->title));
-        t->done = done;
-        t->due_ts = due_ts > 0 ? due_ts : 0;
+        apply_remote_fields(t, title, desc, done, due_ts, reminder, rep);
+        t->conflict = has_conflict;
         if (done) t->notified = true;
         else if (t->due_ts > (int64_t)time(NULL)) t->notified = false;
     } else {
@@ -434,14 +688,17 @@ bool tasks_upsert_remote(const char *uid, const char *title, bool done, int64_t 
         task_item_t *t = &s_tasks[s_count++];
         t->id = s_next_id++;
         strlcpy(t->uid, uid, sizeof(t->uid));
-        strlcpy(t->title, title, sizeof(t->title));
-        t->done = done;
-        t->due_ts = due_ts > 0 ? due_ts : 0;
+        t->desc[0] = '\0';
+        t->reminder = due_ts > 0;
+        t->rep = TASK_REC_NONE;
+        apply_remote_fields(t, title, desc, done, due_ts, reminder, rep);
+        t->conflict = has_conflict;
         t->notified = done;
         idx = s_count - 1;
     }
     s_tasks[idx].updated_at = updated_at;
-    s_tasks[idx].sync_flags = TASK_SYNC_MQTT | TASK_PUBLISHED;  // veio do broker: nao devolve o eco
+    s_tasks[idx].synced_at = updated_at;
+    s_tasks[idx].sync_flags = TASK_SYNC_MQTT | TASK_PUBLISHED;
     s_tasks[idx].seen = true;
     s_ui_dirty = true;
     xSemaphoreGive(s_lock);
@@ -451,7 +708,7 @@ bool tasks_upsert_remote(const char *uid, const char *title, bool done, int64_t 
 
 bool tasks_delete_remote(const char *uid)
 {
-    if (!s_lock || !uid || !uid[0]) return false;
+    if (!s_lock || !uid) return false;
     bool hit = false;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     for (int i = 0; i < s_count; i++) {
@@ -477,8 +734,8 @@ bool tasks_pop_unsynced_json(char *uid, size_t ulen, char *json, size_t jlen)
     for (int i = 0; i < s_count; i++) {
         task_item_t *t = &s_tasks[i];
         if (t->sync_flags & TASK_SYNC_MQTT) continue;
-        if (t->updated_at <= 0) {  // tarefa antiga ou editada sem hora: carimba agora
-            if (!net_time_synced()) continue;  // espera o SNTP, senao perderia o LWW com 1970
+        if (t->updated_at <= 0) {
+            if (!net_time_synced()) continue;
             t->updated_at = (int64_t)time(NULL);
         }
         cJSON *env = cJSON_CreateObject();
@@ -490,14 +747,18 @@ bool tasks_pop_unsynced_json(char *uid, size_t ulen, char *json, size_t jlen)
         cJSON *pl = cJSON_AddObjectToObject(env, "payload");
         cJSON_AddStringToObject(pl, "id", t->uid);
         cJSON_AddStringToObject(pl, "text", t->title);
+        if (t->desc[0]) cJSON_AddStringToObject(pl, "description", t->desc);
         cJSON_AddBoolToObject(pl, "done", t->done);
         if (t->due_ts > 0) cJSON_AddNumberToObject(pl, "due_ts", (double)t->due_ts);
+        if (t->reminder) cJSON_AddBoolToObject(pl, "reminder", true);
+        if (t->rep != TASK_REC_NONE) cJSON_AddNumberToObject(pl, "repeat", (int)t->rep);
+        if (t->conflict) cJSON_AddBoolToObject(pl, "conflict", true);
         char *out = cJSON_PrintUnformatted(env);
         cJSON_Delete(env);
         if (out && strlen(out) < jlen) {
             strlcpy(json, out, jlen);
             strlcpy(uid, t->uid, ulen);
-            t->sync_flags |= TASK_SYNC_MQTT;  // quem falhar o envio chama tasks_mark_unsynced
+            t->sync_flags |= TASK_SYNC_MQTT;
             ok = true;
         }
         free(out);
@@ -523,23 +784,23 @@ void tasks_mark_unsynced(const char *uid)
 int tasks_unsynced_count(bool mark_all)
 {
     if (!s_lock) return 0;
-    int n = 0;
+    int unsynced = 0;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     for (int i = 0; i < s_count; i++) {
         if (mark_all) s_tasks[i].sync_flags &= ~TASK_SYNC_MQTT;
-        if (!(s_tasks[i].sync_flags & TASK_SYNC_MQTT)) n++;
+        if (!(s_tasks[i].sync_flags & TASK_SYNC_MQTT)) unsynced++;
     }
     xSemaphoreGive(s_lock);
-    return n;
+    return unsynced;
 }
 
 bool tasks_peek_tombstone(char *uid, size_t len)
 {
-    if (!s_lock || !uid) return false;
+    if (!s_lock || !uid || len == 0) return false;
     bool hit = false;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     if (s_tomb_n > 0) {
-        strlcpy(uid, s_tomb[s_tomb_n - 1], len);
+        strlcpy(uid, s_tomb[0], len);
         hit = true;
     }
     xSemaphoreGive(s_lock);
@@ -561,7 +822,6 @@ void tasks_tombstone_done(const char *uid)
     schedule_save();
 }
 
-// Chamado ao receber a retida de tarefas/<uid>: vale como "ainda existe no broker".
 void tasks_mark_seen(const char *uid)
 {
     if (!s_lock || !uid) return;
@@ -588,6 +848,10 @@ void tasks_mark_published(const char *uid)
     for (int i = 0; i < s_count; i++) {
         if (strcmp(s_tasks[i].uid, uid) == 0) {
             s_tasks[i].sync_flags |= TASK_PUBLISHED;
+            // só vira base se não foi editada depois de ser enviada (touch() limpa TASK_SYNC_MQTT)
+            if (s_tasks[i].sync_flags & TASK_SYNC_MQTT) {
+                s_tasks[i].synced_at = s_tasks[i].updated_at;  // a versão publicada vira a base
+            }
             break;
         }
     }
@@ -603,15 +867,11 @@ void tasks_clear_seen(void)
     xSemaphoreGive(s_lock);
 }
 
-// Ja publicada/recebida antes e sem retida nesta conexao = apagada em outro aparelho.
 int tasks_prune_unseen(void)
 {
     if (!s_lock) return 0;
     int n = 0;
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    // Trava: se nenhuma retida chegou, ou se sumiria mais da metade da lista (e mais de 3),
-    // o mais provável é o broker ter perdido as retidas, não apagamentos reais.
-    // Nesse caso não apaga nada e republica as tarefas para restaurar o estado no broker.
     int cand = 0, seen = 0;
     for (int i = 0; i < s_count; i++) {
         if (s_tasks[i].seen) seen++;
@@ -663,9 +923,10 @@ void tasks_format_for_prompt(char *buf, size_t len)
             format_hhmm(s_tasks[i].due_ts, tstr, sizeof(tstr));
             snprintf(hm, sizeof(hm), "%s · ", tstr);
         }
-        int n = snprintf(buf + pos, len - pos, "%s%d. [%c] %s%s",
+        int n = snprintf(buf + pos, len - pos, "%s%d. [%c] %s%s%s",
                          pos ? "\n" : "", i + 1,
-                         s_tasks[i].done ? 'x' : ' ', hm, s_tasks[i].title);
+                         s_tasks[i].done ? 'x' : ' ', hm, s_tasks[i].title,
+                         s_tasks[i].conflict ? " (conflito)" : "");
         if (n <= 0 || (size_t)n >= len - pos) break;
         pos += (size_t)n;
     }
@@ -711,8 +972,6 @@ void tasks_clear_all(void)
     schedule_save();
 }
 
-
-// Apagar uma tarefa daqui: mesmo caminho do tasks_clear_all (lapide para o broker).
 bool tasks_delete_id(uint32_t id)
 {
     if (!s_lock) return false;
@@ -733,15 +992,22 @@ bool tasks_delete_id(uint32_t id)
     return hit;
 }
 
-// ---------- UI v2 (faixa: pagina Tarefas; detalhe e confirmacao fora da faixa) ----------
+// ---------- UI v2 Refinada ----------
 
-typedef enum { V_LIST = 0, V_DETAIL, V_CONFIRM } view_t;
+typedef enum { V_LIST = 0, V_DETAIL, V_CONFIRM, V_EDIT } view_t;
 
 static lv_obj_t *s_panel = NULL;
 static view_t s_view = V_LIST;
 static uint32_t s_detail_id = 0;
 static bool s_back_pushed = false;
 static bool s_blocked = false;
+
+// Estado temporário da edição de tarefa
+static char s_edit_title[96];
+static char s_edit_desc[128];
+static int64_t s_edit_due_ts;
+static bool s_edit_reminder;
+static task_repeat_t s_edit_rep;
 
 static void render(void);
 static void detail_back(void);
@@ -775,7 +1041,6 @@ static void push_detail_back(void)
     nav_push_back(detail_back);
 }
 
-// Sai do detalhe/confirmacao por botao proprio: solta o bloqueio e a entrada do "voltar".
 static void leave_detail(void)
 {
     set_blocked(false);
@@ -787,7 +1052,6 @@ static void leave_detail(void)
     s_detail_id = 0;
 }
 
-// Chamado por nav.c ao arrastar para a direita (a entrada ja saiu da pilha).
 static void detail_back(void)
 {
     s_back_pushed = false;
@@ -797,29 +1061,14 @@ static void detail_back(void)
     if (s_panel) render();
 }
 
-static bool set_done_id(uint32_t id, bool done)
-{
-    bool hit = false;
-    if (done) return tasks_complete_id(id);  // caminho existente (marca sync e salva)
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    for (int i = 0; i < s_count; i++) {
-        if (s_tasks[i].id == id) {
-            s_tasks[i].done = false;
-            touch(&s_tasks[i]);
-            hit = true;
-            break;
-        }
-    }
-    xSemaphoreGive(s_lock);
-    if (hit) schedule_save();
-    return hit;
-}
-
 static void on_toggle_circle(lv_event_t *e)
 {
     uint32_t id = (uint32_t)(uintptr_t)lv_event_get_user_data(e);
     task_item_t t;
-    if (copy_task(id, &t)) set_done_id(id, !t.done);
+    if (copy_task(id, &t)) {
+        if (t.done) tasks_reopen_id(id);
+        else tasks_complete_id(id);
+    }
     s_ui_dirty = false;
     render();
 }
@@ -832,11 +1081,21 @@ static void on_open_detail(lv_event_t *e)
     render();
 }
 
-static void on_detail_done(lv_event_t *e)
+static void on_toggle_completed_section(lv_event_t *e)
+{
+    (void)e;
+    s_completed_expanded = !s_completed_expanded;
+    render();
+}
+
+static void on_detail_reopen_or_complete(lv_event_t *e)
 {
     (void)e;
     task_item_t t;
-    if (copy_task(s_detail_id, &t)) set_done_id(s_detail_id, t.done);  // done => reabre
+    if (copy_task(s_detail_id, &t)) {
+        if (t.done) tasks_reopen_id(s_detail_id);
+        else tasks_complete_id(s_detail_id);
+    }
     s_ui_dirty = false;
     leave_detail();
     render();
@@ -848,6 +1107,21 @@ static void on_detail_delete(lv_event_t *e)
     s_view = V_CONFIRM;
     set_blocked(true);
     render();
+}
+
+static void on_detail_edit_open(lv_event_t *e)
+{
+    (void)e;
+    task_item_t t;
+    if (copy_task(s_detail_id, &t)) {
+        strlcpy(s_edit_title, t.title, sizeof(s_edit_title));
+        strlcpy(s_edit_desc, t.desc, sizeof(s_edit_desc));
+        s_edit_due_ts = t.due_ts;
+        s_edit_reminder = t.reminder;
+        s_edit_rep = t.rep;
+        s_view = V_EDIT;
+        render();
+    }
 }
 
 static void on_confirm_cancel(lv_event_t *e)
@@ -864,6 +1138,35 @@ static void on_confirm_delete(lv_event_t *e)
     tasks_delete_id(s_detail_id);
     s_ui_dirty = false;
     leave_detail();
+    render();
+}
+
+static void on_edit_toggle_reminder(lv_event_t *e)
+{
+    (void)e;
+    s_edit_reminder = !s_edit_reminder;
+    render();
+}
+
+static void on_edit_cycle_rep(lv_event_t *e)
+{
+    (void)e;
+    s_edit_rep = (task_repeat_t)((s_edit_rep + 1) % 6);
+    render();
+}
+
+static void on_edit_save(lv_event_t *e)
+{
+    (void)e;
+    tasks_update(s_detail_id, s_edit_title, s_edit_desc, s_edit_due_ts, s_edit_reminder, s_edit_rep);
+    s_view = V_DETAIL;
+    render();
+}
+
+static void on_edit_cancel(lv_event_t *e)
+{
+    (void)e;
+    s_view = V_DETAIL;
     render();
 }
 
@@ -908,11 +1211,12 @@ static void build_row(lv_obj_t *list, const task_item_t *t)
     lv_obj_set_style_bg_color(card, lv_color_hex(COL_SURFACE), 0);
     lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(card, 1, 0);
-    lv_obj_set_style_border_color(card, lv_color_hex(COL_DIVIDER), 0);
+    lv_obj_set_style_border_color(card, lv_color_hex(t->conflict ? COL_AMBER : COL_DIVIDER), 0);
     lv_obj_set_style_border_opa(card, LV_OPA_COVER, 0);
     lv_obj_set_clickable(card, false);
     lv_obj_set_scrollable(card, false);
 
+    // Bolinha de conclusão
     lv_obj_t *ring = lv_obj_create(row);
     lv_obj_remove_style_all(ring);
     lv_obj_set_size(ring, 30, 30);
@@ -936,18 +1240,24 @@ static void build_row(lv_obj_t *list, const task_item_t *t)
     lv_obj_set_height(ti, lv_font_get_line_height(lv_obj_get_style_text_font(ti, LV_PART_MAIN)));
     lv_obj_set_pos(ti, 97, 14);
 
-    char sub[64];
-    const char *tail = (t->sync_flags & TASK_SYNC_MQTT) ? "" : " · Aguardando envio";
-    if (t->done) {
-        snprintf(sub, sizeof(sub), "Concluída%s", tail);
-    } else if (t->due_ts > 0) {
-        char hm[8];
-        format_hhmm(t->due_ts, hm, sizeof(hm));
-        snprintf(sub, sizeof(sub), "Pendente · %s%s", hm, tail);
+    char sub[96];
+    if (t->conflict) {
+        strlcpy(sub, "Revisar no Segunda Mente ou Lumen", sizeof(sub));
     } else {
-        snprintf(sub, sizeof(sub), "Pendente%s", tail);
+        const char *tail = (t->sync_flags & TASK_SYNC_MQTT) ? "" : " · Aguardando envio";
+        if (t->done) {
+            snprintf(sub, sizeof(sub), "Concluída%s", tail);
+        } else if (t->due_ts > 0) {
+            char dstr[16], hm[8];
+            format_date_short(t->due_ts, dstr, sizeof(dstr));
+            format_hhmm(t->due_ts, hm, sizeof(hm));
+            const char *bell = t->reminder ? " · " LV_SYMBOL_BELL : "";
+            snprintf(sub, sizeof(sub), "Pendente · %s %s%s%s", dstr, hm, bell, tail);
+        } else {
+            snprintf(sub, sizeof(sub), "Pendente%s", tail);
+        }
     }
-    lv_obj_t *su = ui_label(row, &font_inter_20, COL_MUTED, sub);
+    lv_obj_t *su = ui_label(row, &font_inter_20, t->conflict ? COL_AMBER : COL_MUTED, sub);
     lv_obj_set_width(su, 290);
     lv_label_set_long_mode(su, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_height(su, lv_font_get_line_height(lv_obj_get_style_text_font(su, LV_PART_MAIN)));
@@ -956,6 +1266,7 @@ static void build_row(lv_obj_t *list, const task_item_t *t)
     lv_obj_t *chev = ui_label(row, &font_inter_20, COL_MUTED, LV_SYMBOL_RIGHT);
     lv_obj_set_pos(chev, 432 - 36, 28);
 
+    // Bolinha conclui a tarefa; tocar no cartão abre detalhes
     make_hit(row, 0, 80, on_toggle_circle, t->id);
     make_hit(row, 80, 352, on_open_detail, t->id);
 }
@@ -990,22 +1301,46 @@ static void render_list(void)
         lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
         lv_obj_set_style_pad_row(list, 0, 0);
 
-        uint32_t ids[MAX_TASKS];
-        int cnt = 0;
+        uint32_t pend_ids[MAX_TASKS];
+        uint32_t done_ids[MAX_TASKS];
+        int pend_cnt = 0, done_cnt = 0;
+
         xSemaphoreTake(s_lock, portMAX_DELAY);
-        for (int pass = 0; pass < 2; pass++) {
-            for (int i = 0; i < s_count; i++) {
-                if (s_tasks[i].done == (pass == 1)) ids[cnt++] = s_tasks[i].id;
-            }
+        for (int i = 0; i < s_count; i++) {
+            if (s_tasks[i].done) done_ids[done_cnt++] = s_tasks[i].id;
+            else pend_ids[pend_cnt++] = s_tasks[i].id;
         }
         xSemaphoreGive(s_lock);
-        for (int i = 0; i < cnt; i++) {
+
+        // Renderiza pendentes
+        for (int i = 0; i < pend_cnt; i++) {
             task_item_t t;
-            if (copy_task(ids[i], &t)) build_row(list, &t);
+            if (copy_task(pend_ids[i], &t)) build_row(list, &t);
+        }
+
+        // Seção "Concluídas (n)" - começa recolhida
+        if (done_cnt > 0) {
+            lv_obj_t *hdr = lv_obj_create(list);
+            lv_obj_remove_style_all(hdr);
+            lv_obj_set_size(hdr, 432, 48);
+            lv_obj_set_clickable(hdr, true);
+            lv_obj_add_event_cb(hdr, on_toggle_completed_section, LV_EVENT_CLICKED, NULL);
+
+            char htitle[48];
+            snprintf(htitle, sizeof(htitle), "%s Concluídas (%d)",
+                     s_completed_expanded ? LV_SYMBOL_DOWN : LV_SYMBOL_RIGHT, done_cnt);
+            lv_obj_t *hl = ui_label(hdr, &font_inter_20, COL_MUTED, htitle);
+            lv_obj_set_pos(hl, 8, 12);
+
+            if (s_completed_expanded) {
+                for (int i = 0; i < done_cnt; i++) {
+                    task_item_t t;
+                    if (copy_task(done_ids[i], &t)) build_row(list, &t);
+                }
+            }
         }
     }
 
-    // So le: tasks_unsynced_count(false) nao altera marcas (so mark_all=true altera).
     int unsynced = tasks_unsynced_count(false);
     if (unsynced > 0) {
         char buf[48];
@@ -1040,6 +1375,18 @@ static void format_updated(int64_t ts, char *out, size_t len)
     }
 }
 
+static const char *repeat_str(task_repeat_t rep)
+{
+    switch (rep) {
+    case TASK_REC_DAILY: return "Todos os dias";
+    case TASK_REC_WEEKDAYS: return "Dias úteis";
+    case TASK_REC_WEEKENDS: return "Fim de semana";
+    case TASK_REC_WEEKLY: return "Semanal";
+    case TASK_REC_MONTHLY: return "Mensal";
+    default: return "Não repete";
+    }
+}
+
 static void make_action(int x, const char *text, uint32_t col, lv_event_cb_t cb)
 {
     lv_obj_t *b = ui_button(s_panel, 208, 80, 15, COL_SURFACE, COL_DIVIDER, 1, &font_inter_24, col, text, cb, NULL);
@@ -1051,14 +1398,15 @@ static void render_detail(const task_item_t *t, bool confirm)
     if (confirm) {
         make_header("Apagar tarefa?", t->title);
     } else {
-        char sub[96];
+        char sub[128];
         char upd[32];
         format_updated(t->updated_at, upd, sizeof(upd));
-        char hm[16] = "";
+        char hm[48] = "";
         if (t->due_ts > 0) {
-            char h[8];
+            char dstr[16], h[8];
+            format_date_short(t->due_ts, dstr, sizeof(dstr));
             format_hhmm(t->due_ts, h, sizeof(h));
-            snprintf(hm, sizeof(hm), " · %s", h);
+            snprintf(hm, sizeof(hm), " · %s %s", dstr, h);
         }
         snprintf(sub, sizeof(sub), "%s%s%s%s", t->done ? "Concluída" : "Pendente", hm,
                  upd[0] ? " · " : "", upd);
@@ -1066,20 +1414,108 @@ static void render_detail(const task_item_t *t, bool confirm)
     }
     ui_divider(s_panel, 24, 114, 432);
 
-    lv_obj_t *body = ui_label(s_panel, &font_inter_24, COL_IVORY,
-                              confirm ? "Some também no Lumen e no celular quando sincronizar." : t->title);
-    lv_obj_set_width(body, 432);
-    lv_label_set_long_mode(body, LV_LABEL_LONG_MODE_WRAP);
-    lv_obj_set_style_text_line_space(body, 14, 0);
-    lv_obj_set_pos(body, 24, 142);
-
     if (confirm) {
+        lv_obj_t *body = ui_label(s_panel, &font_inter_24, COL_IVORY,
+                                  "Some também no Lumen e no celular quando sincronizar.");
+        lv_obj_set_width(body, 432);
+        lv_label_set_long_mode(body, LV_LABEL_LONG_MODE_WRAP);
+        lv_obj_set_style_text_line_space(body, 14, 0);
+        lv_obj_set_pos(body, 24, 142);
+
         make_action(24, "Cancelar", COL_IVORY, on_confirm_cancel);
         make_action(248, "Apagar", COL_RED, on_confirm_delete);
-    } else {
-        make_action(24, "Apagar", COL_IVORY, on_detail_delete);
-        make_action(248, t->done ? "Reabrir" : "Concluir", COL_AMBER, on_detail_done);
+        return;
     }
+
+    // Detalhes da tarefa com campos de título, descrição, dia/hora, lembrete e aviso de conflito
+    lv_obj_t *box = lv_obj_create(s_panel);
+    lv_obj_remove_style_all(box);
+    lv_obj_set_size(box, 432, 230);
+    lv_obj_set_pos(box, 24, 126);
+    lv_obj_set_scroll_dir(box, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(box, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(box, 10, 0);
+
+    if (t->conflict) {
+        lv_obj_t *cbadge = ui_label(box, &font_inter_20, COL_AMBER,
+                                    LV_SYMBOL_WARNING " Conflito: Revisar no Segunda Mente ou Lumen");
+        lv_obj_set_width(cbadge, 432);
+        lv_label_set_long_mode(cbadge, LV_LABEL_LONG_MODE_WRAP);
+    }
+
+    lv_obj_t *tlbl = ui_label(box, &font_inter_24, COL_IVORY, t->title);
+    lv_obj_set_width(tlbl, 432);
+    lv_label_set_long_mode(tlbl, LV_LABEL_LONG_MODE_WRAP);
+
+    if (t->desc[0]) {
+        lv_obj_t *dlbl = ui_label(box, &font_inter_20, COL_MUTED, t->desc);
+        lv_obj_set_width(dlbl, 432);
+        lv_label_set_long_mode(dlbl, LV_LABEL_LONG_MODE_WRAP);
+    }
+
+    if (t->due_ts > 0) {
+        char dstr[16], hm[8], lmb[64];
+        format_date_short(t->due_ts, dstr, sizeof(dstr));
+        format_hhmm(t->due_ts, hm, sizeof(hm));
+        snprintf(lmb, sizeof(lmb), "%s %s · Lembrete: %s", dstr, hm, t->reminder ? "Ativado" : "Desligado");
+        lv_obj_t *lbl_due = ui_label(box, &font_inter_20, COL_MUTED, lmb);
+        lv_obj_set_width(lbl_due, 432);
+    }
+
+    if (t->rep != TASK_REC_NONE) {
+        char rstr[48];
+        snprintf(rstr, sizeof(rstr), "Repetição: %s", repeat_str(t->rep));
+        lv_obj_t *rlbl = ui_label(box, &font_inter_20, COL_MUTED, rstr);
+        lv_obj_set_width(rlbl, 432);
+    }
+
+    // Botão de editar para abrir formulário de edição
+    lv_obj_t *bedit = ui_button(box, 432, 48, 12, COL_SURFACE, COL_DIVIDER, 1,
+                                &font_inter_20, COL_IVORY, LV_SYMBOL_EDIT " Editar detalhes",
+                                on_detail_edit_open, NULL);
+    (void)bedit;
+
+    make_action(24, "Apagar", COL_RED, on_detail_delete);
+    make_action(248, t->done ? "Reabrir" : "Concluir", COL_AMBER, on_detail_reopen_or_complete);
+}
+
+static void render_edit(void)
+{
+    make_header("Editar Tarefa", s_edit_title);
+    ui_divider(s_panel, 24, 114, 432);
+
+    lv_obj_t *box = lv_obj_create(s_panel);
+    lv_obj_remove_style_all(box);
+    lv_obj_set_size(box, 432, 240);
+    lv_obj_set_pos(box, 24, 126);
+    lv_obj_set_scroll_dir(box, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(box, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(box, 12, 0);
+
+    lv_obj_t *t_title = ui_label(box, &font_inter_24, COL_IVORY, s_edit_title);
+    lv_obj_set_width(t_title, 432);
+
+    if (s_edit_desc[0]) {
+        lv_obj_t *t_desc = ui_label(box, &font_inter_20, COL_MUTED, s_edit_desc);
+        lv_obj_set_width(t_desc, 432);
+    }
+
+    // Lembrete toggle
+    char rem_txt[64];
+    snprintf(rem_txt, sizeof(rem_txt), "Lembrete: %s", s_edit_reminder ? "Ligado" : "Desligado");
+    ui_button(box, 432, 54, 12, COL_SURFACE, COL_DIVIDER, 1, &font_inter_20,
+              s_edit_reminder ? COL_AMBER : COL_MUTED, rem_txt, on_edit_toggle_reminder, NULL);
+
+    // Recorrência cycle
+    char rep_txt[64];
+    snprintf(rep_txt, sizeof(rep_txt), "Repetir: %s", repeat_str(s_edit_rep));
+    ui_button(box, 432, 54, 12, COL_SURFACE, COL_DIVIDER, 1, &font_inter_20,
+              COL_IVORY, rep_txt, on_edit_cycle_rep, NULL);
+
+    make_action(24, "Cancelar", COL_IVORY, on_edit_cancel);
+    make_action(248, "Salvar", COL_AMBER, on_edit_save);
 }
 
 static void render(void)
@@ -1089,11 +1525,14 @@ static void render(void)
 
     task_item_t t = {0};
     if (s_view != V_LIST && !copy_task(s_detail_id, &t)) {
-        // a tarefa sumiu (apagada em outro aparelho): volta para a lista
         leave_detail();
     }
-    if (s_view == V_LIST) render_list();
-    else render_detail(&t, s_view == V_CONFIRM);
+    switch (s_view) {
+    case V_DETAIL: render_detail(&t, false); break;
+    case V_CONFIRM: render_detail(&t, true); break;
+    case V_EDIT: render_edit(); break;
+    default: render_list(); break;
+    }
 }
 
 void tasks_ui_open(void)
@@ -1105,13 +1544,13 @@ void tasks_ui_open(void)
     lv_obj_set_scrollable(s_panel, false);
     s_view = V_LIST;
     s_detail_id = 0;
+    s_completed_expanded = false;
     s_ui_dirty = false;
     render();
 }
 
 void tasks_ui_close(void)
 {
-    // Se fechou com detalhe/confirmacao abertos, solta o bloqueio e a entrada do "voltar".
     leave_detail();
     if (s_panel) lv_obj_delete(s_panel);
     s_panel = NULL;
@@ -1126,6 +1565,5 @@ void tasks_ui_refresh_if_dirty(void)
 {
     if (!s_ui_dirty) return;
     s_ui_dirty = false;
-    // Redesenha no lugar, mantendo o detalhe/confirmacao aberto (volta a lista se a tarefa sumiu).
     if (s_panel) render();
 }

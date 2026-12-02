@@ -1,5 +1,6 @@
 #pragma once
 #include <stdbool.h>
+#include <stdint.h>
 #include "lvgl.h"
 
 #ifdef __cplusplus
@@ -13,6 +14,12 @@ typedef enum {
     BENTO_FACE_SPEAKING = 3,
     BENTO_FACE_CALM = 4,
 } bento_face_state_t;
+
+typedef enum {
+    BENTO_RESULT_DONE = 0,
+    BENTO_RESULT_FAILED = 1,
+    BENTO_RESULT_CANCELED = 2,
+} bento_result_type_t;
 
 void bento_init(void);
 int bento_character_count(void);
@@ -29,6 +36,13 @@ void bento_showcase_open(const lv_font_t *font_title, const lv_font_t *font_smal
 void bento_showcase_close(void);
 bool bento_showcase_is_open(void);
 void bento_showcase_set(int char_idx, bento_face_state_t st);
+
+// --- Animações de encerramento em tela cheia ---
+void bento_resultado_anim_tocar(uint8_t provedor, bento_result_type_t resultado, const char *projeto);
+void bento_resultado_anim_avancar(void);
+bool bento_resultado_anim_ativa(void);
+void bento_resultado_anim_tick(void);
+void bento_resultado_anim_fechar(void);
 
 #ifdef __cplusplus
 }

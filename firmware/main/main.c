@@ -101,7 +101,9 @@ static int64_t s_short_hold_us = 0;
 static bool s_short_hint_shown = false;
 
 static lv_obj_t *s_face;
-static EXT_RAM_BSS_ATTR lv_obj_t *s_faixa_descanso, *s_faixa_conversa, *s_wifi_btn;
+static EXT_RAM_BSS_ATTR lv_obj_t *s_faixa_conversa, *s_wifi_btn;
+static lv_obj_t *s_agentes_contagem_faixa = NULL;
+static lv_obj_t *s_agentes_cnt_lbl[3] = {0};
 static lv_obj_t *s_idle_view, *s_active_view, *s_task_view, *s_rem_view, *s_err_view;
 static lv_obj_t *s_wifi, *s_batt, *s_clock, *s_date, *s_weather_lbl;
 static lv_obj_t *s_act_badge, *s_act_show_bento_btn, *s_meter, *s_act_scroll, *s_act_body, *s_chat_scroll;
@@ -120,12 +122,14 @@ static lv_point_t s_face_hold_pt;
 static lv_indev_t *s_face_hold_indev = NULL;
 static EXT_RAM_BSS_ATTR memory_turn_t s_chat_turns[8];
 
-typedef enum { ALERT_NONE = 0, ALERT_TASK, ALERT_ALARM } alert_kind_t;
+typedef enum { ALERT_NONE = 0, ALERT_TASK, ALERT_ALARM, ALERT_EVENT } alert_kind_t;
 static alert_kind_t s_alert_kind = ALERT_NONE;
 static uint32_t s_alert_id = 0;
 static char s_alert_hhmm[8] = "";
 static char s_alert_title[96] = "";
 static char s_alert_sub[64] = "";
+static int64_t s_ev_adiado_ts = 0;      // evento adiado: volta a tocar nesta hora (so na placa)
+static char s_ev_adiado_titulo[96] = "";
 static int64_t s_alert_chime_us = 0;
 static int s_alert_chimes = 0;
 static time_t s_last_poll_s = 0;
@@ -447,8 +451,11 @@ static void on_rem_snooze(lv_event_t *e)
     } else if (s_alert_kind == ALERT_TASK) {
         tasks_snooze(s_alert_id, 600);
     } else if (s_alert_kind == ALERT_ALARM) {
-        tasks_add_timed(s_alert_title, (int64_t)time(NULL) + 600);
-        alarms_complete_id(s_alert_id);
+        bool limite = false;
+        alarms_snooze_occurrence(s_alert_id, &limite);  // no limite, silencia e preserva as próximas
+    } else if (s_alert_kind == ALERT_EVENT) {
+        s_ev_adiado_ts = (int64_t)time(NULL) + 600;
+        strlcpy(s_ev_adiado_titulo, s_alert_title, sizeof(s_ev_adiado_titulo));
     }
     s_alert_kind = ALERT_NONE;
     refresh_ui(NULL);
@@ -468,6 +475,27 @@ static void on_rem_done(lv_event_t *e)
     refresh_ui(NULL);
 }
 
+static void tocar_aviso(alert_kind_t kind)
+{
+    switch (kind) {
+    case ALERT_ALARM: audio_play_category(AUDIO_CAT_ALARMES); break;
+    case ALERT_TASK: audio_play_category(AUDIO_CAT_TAREFAS); break;
+    case ALERT_EVENT: audio_play_category(AUDIO_CAT_AGENDA); break;
+    default: audio_chime(); break;
+    }
+}
+
+static void abrir_aviso(alert_kind_t kind, uint32_t id, int64_t now_us)
+{
+    s_alert_kind = kind;
+    s_alert_id = id;
+    s_alert_chimes = 1;
+    s_alert_chime_us = now_us;
+    s_dismissed = false;
+    ui_close_all_overlays();  // o alerta fica na raiz: nada da faixa ou de Ajustes pode cobri-lo
+    tocar_aviso(kind);
+}
+
 static void poll_alerts_1s(int64_t now_us)
 {
     if (s_alert_kind != ALERT_NONE) {
@@ -476,7 +504,7 @@ static void poll_alerts_1s(int64_t now_us)
             (now_us - s_alert_chime_us) >= 1800000LL) {
             s_alert_chimes++;
             s_alert_chime_us = now_us;
-            audio_chime();
+            tocar_aviso(s_alert_kind);
         }
         return;
     }
@@ -486,7 +514,32 @@ static void poll_alerts_1s(int64_t now_us)
 
     if (now_s <= 1700000000 || !MODO_PREVIA(UI_PREVIEW_NONE) ||
         audio_state() != AUDIO_IDLE || wifi_ui_is_open() ||
-        hub_alert_active() || notif_ui_is_open()) {
+        hub_alert_active() || notif_ui_is_open() || hub_animacao_ativa()) {
+        return;
+    }
+
+    // Ordem quando vencem juntos: alarme, tarefa, evento (um de cada vez)
+    uint32_t aid = 0;
+    char alabel[96] = "";
+    char arep[64] = "";
+    int64_t awhen = 0;
+    if (alarms_take_missed(&aid, alabel, sizeof(alabel), &awhen)) {
+        time_t wts = (time_t)awhen;
+        struct tm tm;
+        localtime_r(&wts, &tm);
+        snprintf(s_alert_hhmm, sizeof(s_alert_hhmm), "%02d:%02d", tm.tm_hour, tm.tm_min);
+        strlcpy(s_alert_title, alabel, sizeof(s_alert_title));
+        snprintf(s_alert_sub, sizeof(s_alert_sub), "Passou às %s, com o Bento desligado", s_alert_hhmm);
+        abrir_aviso(ALERT_ALARM, aid, now_us);
+        return;
+    }
+    if (alarms_poll_due(now_s, &aid, alabel, sizeof(alabel), arep, sizeof(arep))) {
+        struct tm tm;
+        localtime_r(&now_s, &tm);
+        snprintf(s_alert_hhmm, sizeof(s_alert_hhmm), "%02d:%02d", tm.tm_hour, tm.tm_min);
+        strlcpy(s_alert_title, alabel, sizeof(s_alert_title));
+        strlcpy(s_alert_sub, arep, sizeof(s_alert_sub));
+        abrir_aviso(ALERT_ALARM, aid, now_us);
         return;
     }
 
@@ -505,32 +558,31 @@ static void poll_alerts_1s(int64_t now_us)
         } else {
             strlcpy(s_alert_sub, "Agora", sizeof(s_alert_sub));
         }
-        s_alert_kind = ALERT_TASK;
-        s_alert_id = tid;
-        s_alert_chimes = 1;
-        s_alert_chime_us = now_us;
-        s_dismissed = false;
-        ui_close_all_overlays();  // o alerta fica na raiz: nada da faixa ou de Ajustes pode cobri-lo
-        audio_chime();
+        abrir_aviso(ALERT_TASK, tid, now_us);
         return;
     }
 
-    uint32_t aid = 0;
-    char alabel[96] = "";
-    char arep[64] = "";
-    if (alarms_poll_due(now_s, &aid, alabel, sizeof(alabel), arep, sizeof(arep))) {
+    if (s_ev_adiado_ts > 0 && (int64_t)now_s >= s_ev_adiado_ts) {
+        s_ev_adiado_ts = 0;
         struct tm tm;
         localtime_r(&now_s, &tm);
         snprintf(s_alert_hhmm, sizeof(s_alert_hhmm), "%02d:%02d", tm.tm_hour, tm.tm_min);
-        strlcpy(s_alert_title, alabel, sizeof(s_alert_title));
-        strlcpy(s_alert_sub, arep, sizeof(s_alert_sub));
-        s_alert_kind = ALERT_ALARM;
-        s_alert_id = aid;
-        s_alert_chimes = 1;
-        s_alert_chime_us = now_us;
-        s_dismissed = false;
-        ui_close_all_overlays();  // o alerta fica na raiz: nada da faixa ou de Ajustes pode cobri-lo
-        audio_chime();
+        strlcpy(s_alert_title, s_ev_adiado_titulo, sizeof(s_alert_title));
+        strlcpy(s_alert_sub, "Adiado", sizeof(s_alert_sub));
+        abrir_aviso(ALERT_EVENT, 0, now_us);
+        return;
+    }
+
+    char etitle[96] = "";
+    int64_t eocc = 0;
+    if (agenda_poll_due((int64_t)now_s, etitle, sizeof(etitle), &eocc)) {
+        time_t ots = (time_t)eocc;
+        struct tm tm;
+        localtime_r(&ots, &tm);
+        snprintf(s_alert_hhmm, sizeof(s_alert_hhmm), "%02d:%02d", tm.tm_hour, tm.tm_min);
+        strlcpy(s_alert_title, etitle, sizeof(s_alert_title));
+        strlcpy(s_alert_sub, eocc > (int64_t)now_s ? "Em breve" : "Agora", sizeof(s_alert_sub));
+        abrir_aviso(ALERT_EVENT, 0, now_us);
     }
 }
 
@@ -604,7 +656,7 @@ static void update_idle_widgets(bool preview_idle)
         lv_label_set_text(s_date, "sex, 27 de nov");
         lv_obj_set_style_text_color(s_weather_lbl, lv_color_hex(COL_MUTED), 0);
         lv_label_set_text(s_weather_lbl, "São Paulo · 22° Limpo");
-        lv_label_set_text(s_wifi, "Wi-Fi · SD");
+        lv_label_set_text(s_wifi, LV_SYMBOL_WIFI);
         s_short_hint_shown = false;
     } else {
         time_t now = time(NULL);
@@ -634,16 +686,13 @@ static void update_idle_widgets(bool preview_idle)
             lv_label_set_text(s_weather_lbl, wsum);
         }
 
-        char ip[16];
-        net_ip(ip, sizeof(ip));
-        s_has_sd = sdcard_is_mounted();
-        lv_label_set_text_fmt(s_wifi, "%s%s", ip[0] ? "Wi-Fi" : "Sem Wi-Fi", s_has_sd ? " · SD" : "");
+        lv_label_set_text(s_wifi, net_connected() ? LV_SYMBOL_WIFI : "");
     }
 
     battery_status_t b;
     if (s_has_pmu && battery_read(&b) == ESP_OK) {
         if (b.battery_present) {
-            lv_label_set_text_fmt(s_batt, "%s%d%%", b.charging ? LV_SYMBOL_CHARGE " " : "", b.percent);
+            lv_label_set_text_fmt(s_batt, "%d%%", b.percent);
         } else if (preview_idle) {
             lv_label_set_text(s_batt, "85%");
         } else {
@@ -653,6 +702,25 @@ static void update_idle_widgets(bool preview_idle)
         lv_label_set_text(s_batt, "85%");
     } else {
         lv_label_set_text(s_batt, "--%");
+    }
+
+    // Ao lado da bateria: contagens de agentes ativos (Claude âmbar 0xD97757, Codex violeta 0xA855F7, Antigravity verde 0x3FB950)
+    unsigned contagem[3] = {0};
+    bool disponivel = hub_contar_trabalhando(contagem);
+    if (s_agentes_contagem_faixa) {
+        if (disponivel && (contagem[0] > 0 || contagem[1] > 0 || contagem[2] > 0)) {
+            char buf[8];
+            for (int i = 0; i < 3; i++) {
+                if (s_agentes_cnt_lbl[i]) {
+                    snprintf(buf, sizeof(buf), "%u", contagem[i]);
+                    lv_label_set_text(s_agentes_cnt_lbl[i], buf);
+                    lv_obj_set_hidden(s_agentes_cnt_lbl[i], contagem[i] == 0);
+                }
+            }
+            lv_obj_set_hidden(s_agentes_contagem_faixa, false);
+        } else {
+            lv_obj_set_hidden(s_agentes_contagem_faixa, true);
+        }
     }
 }
 
@@ -729,8 +797,8 @@ static void refresh_ui(lv_timer_t *t)
         hub_tick_lvgl();
         notif_ui_tick_lvgl();
     }
-    hub_atualizar_faixa(s_faixa_descanso);
     tasks_ui_refresh_if_dirty();
+    agenda_ui_refresh_if_dirty();  // mudanças do MQTT só marcam; o redesenho é aqui, na tarefa do LVGL
 
     audio_state_t ast = audio_state();
     ai_state_t st = ai_state();
@@ -931,8 +999,9 @@ static void refresh_ui(lv_timer_t *t)
             set_text_if_changed(s_rem_title, "Tomar remédio");
             set_text_if_changed(s_rem_sub, "Todos os dias");
         } else {
-            set_text_if_changed(s_rem_badge, s_alert_kind == ALERT_ALARM ? LV_SYMBOL_BELL " Alarme"
-                                                                       : LV_SYMBOL_BELL " Lembrete");
+            set_text_if_changed(s_rem_badge, s_alert_kind == ALERT_ALARM   ? LV_SYMBOL_BELL " Alarme"
+                                             : s_alert_kind == ALERT_EVENT ? LV_SYMBOL_BELL " Evento"
+                                                                           : LV_SYMBOL_BELL " Lembrete");
             set_text_if_changed(s_rem_time, s_alert_hhmm);
             set_text_if_changed(s_rem_title, s_alert_title);
             set_text_if_changed(s_rem_sub, s_alert_sub);
@@ -991,7 +1060,7 @@ static void build_idle_view(lv_obj_t *scr)
 {
     s_idle_view = make_view(scr);
 
-    // Esquerda: "Wi-Fi · SD" (toque abre as redes).
+    // Esquerda: ícone de Wi-Fi (toque abre as redes).
     s_wifi_btn = lv_button_create(s_idle_view);
     lv_obj_remove_style_all(s_wifi_btn);
     lv_obj_set_size(s_wifi_btn, 128, 80);
@@ -1000,22 +1069,25 @@ static void build_idle_view(lv_obj_t *scr)
     s_wifi = ui_label(s_wifi_btn, &font_inter_20, COL_MUTED, NULL);
     lv_obj_set_pos(s_wifi, 24, 24);
 
-    // Centro: faixa de agentes na caixa (128,0,224,80); toque abre Agentes.
-    // A faixa do hub fica sem clique proprio para nao abrir duas coisas.
-    lv_obj_t *caixa = lv_obj_create(s_idle_view);
-    lv_obj_remove_style_all(caixa);
-    lv_obj_set_size(caixa, 224, 80);
-    lv_obj_set_pos(caixa, 128, 0);
-    lv_obj_add_flag(caixa, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_remove_flag(caixa, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_event_cb(caixa, on_agentes_tap, LV_EVENT_CLICKED, NULL);
-    s_faixa_descanso = hub_faixa_agentes(caixa, 0, 0, 224);
-    lv_obj_remove_flag(s_faixa_descanso, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_align(s_faixa_descanso, LV_ALIGN_TOP_MID, 0, 21);
-
-    // Direita: bateria alinhada a x=456.
+    // Direita: números de agentes em atividade nas cores da marca + porcentagem da bateria.
+    // Claude em âmbar (0xD97757), Codex em violeta (0xA855F7) e Antigravity em verde (0x3FB950)
     s_batt = ui_label(s_idle_view, &font_inter_20, COL_MUTED, NULL);
     lv_obj_align(s_batt, LV_ALIGN_TOP_RIGHT, -24, 24);
+
+    s_agentes_contagem_faixa = lv_obj_create(s_idle_view);
+    lv_obj_remove_style_all(s_agentes_contagem_faixa);
+    lv_obj_set_size(s_agentes_contagem_faixa, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(s_agentes_contagem_faixa, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(s_agentes_contagem_faixa, 8, 0);
+    lv_obj_align(s_agentes_contagem_faixa, LV_ALIGN_TOP_RIGHT, -96, 24);
+    lv_obj_add_flag(s_agentes_contagem_faixa, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_agentes_contagem_faixa, on_agentes_tap, LV_EVENT_CLICKED, NULL);
+
+    static const uint32_t cores_marca[3] = {0xD97757, 0xA855F7, 0x3FB950};
+    for (int i = 0; i < 3; i++) {
+        s_agentes_cnt_lbl[i] = ui_label(s_agentes_contagem_faixa, &font_inter_20, cores_marca[i], "");
+    }
+    lv_obj_set_hidden(s_agentes_contagem_faixa, true);
 
     // Hora sem alvo de toque.
     s_clock = ui_label(s_idle_view, &font_inter_80, COL_IVORY, NULL);
@@ -1472,9 +1544,13 @@ void app_main(void)
     disp_cfg.lv_adapter_cfg.task_stack_size = 16 * 1024;
     disp_cfg.lv_adapter_cfg.stack_in_psram = true;
     lv_display_t *disp = bsp_display_start_with_config(&disp_cfg);
+    // A tarefa do LVGL já está rodando: tudo que mexe no LVGL aqui precisa do lock, senão os eventos
+    // desta tarefa e os dela se cruzam e o event_head do LVGL fica apontando para esta pilha.
+    bsp_display_lock(-1);
     if (disp) use_internal_draw_buffers(disp);
     settings_ui_init();
     descanso_eco_init();
+    bsp_display_unlock();
 
     s_has_pmu = battery_init(bsp_i2c_get_handle()) == ESP_OK;
     battery_status_t b;
@@ -1528,6 +1604,7 @@ void app_main(void)
 
     bento_init();
     tasks_init();
+    agenda_ui_init();
     memory_init();
     alarms_init();
     weather_start();

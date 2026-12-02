@@ -30,7 +30,22 @@
 // 11025 = 25 blocos de 441 amostras, então um bloco nunca dá a volta no anel.
 #define PREROLL_SAMPLES (CHUNK_SAMPLES * 25)
 
-typedef enum { CMD_BEEP, CMD_CHIME, CMD_RECORD, CMD_RECORD_CB, CMD_PLAY_EXT, CMD_PLAY_FILE } cmd_t;
+typedef enum {
+    CMD_BEEP,
+    CMD_CHIME,
+    CMD_PLAY_TONE,
+    CMD_RECORD,
+    CMD_RECORD_CB,
+    CMD_PLAY_EXT,
+    CMD_PLAY_FILE
+} cmd_t;
+
+typedef struct {
+    cmd_t cmd;
+    int tone_id;
+    int gain_percent;
+} audio_cmd_msg_t;
+
 static audio_recorded_cb s_rec_cb;
 
 static const char *TAG = "audio";
@@ -52,6 +67,21 @@ static int s_vol = SPK_VOLUME;
 static char s_file_path[96];
 #define WAV_MAX_BYTES (6 * 1024 * 1024)  // ~140 s a 22050 Hz mono
 static const int16_t s_silence_flush[FLUSH_SAMPLES] = {0};
+
+static const char *const s_beep_names[AUDIO_BEEP_COUNT] = {
+    "Plim", "Arpejo", "Sino suave", "Gota d’água", "Pulso duplo"
+};
+
+typedef struct {
+    int sound_id;
+    int volume;
+} cat_audio_cfg_t;
+
+static cat_audio_cfg_t s_cat_cfg[AUDIO_CAT_COUNT] = {
+    [AUDIO_CAT_TAREFAS] = {.sound_id = 0, .volume = 100},
+    [AUDIO_CAT_ALARMES] = {.sound_id = 1, .volume = 120},
+    [AUDIO_CAT_AGENDA]  = {.sound_id = 2, .volume = 90},
+};
 
 static int level_from_samples(const int16_t *x, int n)
 {
@@ -139,8 +169,17 @@ static inline float soft_limit(float y)
     return y < 0 ? -l : l;
 }
 
-// Toca uma mistura de notas normalizada pelo pico (sem saturar): o volume vem só do codec.
-static void play_float_mix(const float *mix, int total_n, float peak_target)
+// Saturação segura e simétrica em int16_t
+static inline int16_t saturate_pcm16(int32_t sample)
+{
+    if (sample > 32767) return 32767;
+    if (sample < -32768) return -32768;
+    return (int16_t)sample;
+}
+
+// Toca uma mistura de notas com ganho em porcentagem (0-200%).
+// Para ganho até 100%, normaliza suavemente. Acima de 100%, aplica ganho adicional com limitador suave/saturação segura.
+static void play_float_mix_gain(const float *mix, int total_n, float base_peak, int gain_percent)
 {
     int16_t *pcm = heap_caps_malloc((size_t)total_n * sizeof(int16_t), MALLOC_CAP_SPIRAM);
     if (!pcm) return;
@@ -149,44 +188,93 @@ static void play_float_mix(const float *mix, int total_n, float peak_target)
         float a = fabsf(mix[i]);
         if (a > peak) peak = a;
     }
-    const float k = peak > 0.0f ? peak_target / peak : 0.0f;
-    for (int i = 0; i < total_n; i++) pcm[i] = (int16_t)(mix[i] * k * 32767.0f);
+    if (gain_percent < 0) gain_percent = 0;
+    if (gain_percent > 200) gain_percent = 200;
+
+    // Normalização padrão para 100% de volume relativo
+    const float k_base = peak > 0.0f ? base_peak / peak : 0.0f;
+    const float gain_mult = (float)gain_percent / 100.0f;
+
+    for (int i = 0; i < total_n; i++) {
+        float val = mix[i] * k_base * gain_mult;
+        // Limitador suave nos picos se ultrapassar
+        val = soft_limit(val);
+        pcm[i] = saturate_pcm16((int32_t)lroundf(val * 32767.0f));
+    }
     play(pcm, total_n);
     free(pcm);
 }
 
+// Gera o som específico de acordo com tone_id (0 a 4) e reproduz com gain_percent (0-200%)
+static void do_play_tone(int tone_id, int gain_percent)
+{
+    switch (tone_id) {
+    case 0: { // 0: Plim clássico (C6 -> G6)
+        const int total_n = (int)(0.21f * SAMPLE_RATE);
+        float *mix = heap_caps_calloc((size_t)total_n, sizeof(float), MALLOC_CAP_SPIRAM);
+        if (!mix) return;
+        mix_warm_note(mix, total_n, (int)(0.004f * SAMPLE_RATE), 1046.50f, 0.085f, 0.50f, 26.0f);  // C6
+        mix_warm_note(mix, total_n, (int)(0.058f * SAMPLE_RATE), 1567.98f, 0.150f, 0.46f, 18.0f);  // G6
+        play_float_mix_gain(mix, total_n, 0.70f, gain_percent);
+        free(mix);
+        break;
+    }
+    case 1: { // 1: Arpejo ascendente musical (C6 -> E6 -> G6 -> C7)
+        const int total_n = (int)(0.72f * SAMPLE_RATE);
+        float *mix = heap_caps_calloc((size_t)total_n, sizeof(float), MALLOC_CAP_SPIRAM);
+        if (!mix) return;
+        mix_warm_note(mix, total_n, (int)(0.008f * SAMPLE_RATE), 1046.50f, 0.24f, 0.48f, 8.5f);   // C6
+        mix_warm_note(mix, total_n, (int)(0.095f * SAMPLE_RATE), 1318.51f, 0.24f, 0.50f, 8.5f);   // E6
+        mix_warm_note(mix, total_n, (int)(0.182f * SAMPLE_RATE), 1567.98f, 0.26f, 0.52f, 8.0f);   // G6
+        mix_warm_note(mix, total_n, (int)(0.270f * SAMPLE_RATE), 2093.00f, 0.42f, 0.56f, 6.5f);   // C7
+        mix_warm_note(mix, total_n, (int)(0.008f * SAMPLE_RATE), 523.25f,  0.34f, 0.22f, 7.0f);   // C5
+        mix_warm_note(mix, total_n, (int)(0.270f * SAMPLE_RATE), 1046.50f, 0.42f, 0.26f, 6.5f);   // C6
+        play_float_mix_gain(mix, total_n, 0.85f, gain_percent);
+        free(mix);
+        break;
+    }
+    case 2: { // 2: Sino suave (A5 harmônico com sustentação macia)
+        const int total_n = (int)(0.50f * SAMPLE_RATE);
+        float *mix = heap_caps_calloc((size_t)total_n, sizeof(float), MALLOC_CAP_SPIRAM);
+        if (!mix) return;
+        mix_warm_note(mix, total_n, (int)(0.006f * SAMPLE_RATE), 880.00f,  0.45f, 0.60f, 7.0f);   // A5
+        mix_warm_note(mix, total_n, (int)(0.006f * SAMPLE_RATE), 1760.00f, 0.35f, 0.30f, 10.0f);  // A6
+        mix_warm_note(mix, total_n, (int)(0.050f * SAMPLE_RATE), 1320.00f, 0.38f, 0.25f, 9.0f);   // E6
+        play_float_mix_gain(mix, total_n, 0.75f, gain_percent);
+        free(mix);
+        break;
+    }
+    case 3: { // 3: Gota d’água (inflexão rápida de frequência E6 -> B6)
+        const int total_n = (int)(0.25f * SAMPLE_RATE);
+        float *mix = heap_caps_calloc((size_t)total_n, sizeof(float), MALLOC_CAP_SPIRAM);
+        if (!mix) return;
+        mix_warm_note(mix, total_n, (int)(0.005f * SAMPLE_RATE), 1318.51f, 0.08f, 0.35f, 22.0f);  // E6
+        mix_warm_note(mix, total_n, (int)(0.040f * SAMPLE_RATE), 1975.53f, 0.18f, 0.55f, 12.0f);  // B6
+        play_float_mix_gain(mix, total_n, 0.75f, gain_percent);
+        free(mix);
+        break;
+    }
+    case 4: default: { // 4: Pulso duplo (dois bipes secos e rápidos D6 + D6)
+        const int total_n = (int)(0.30f * SAMPLE_RATE);
+        float *mix = heap_caps_calloc((size_t)total_n, sizeof(float), MALLOC_CAP_SPIRAM);
+        if (!mix) return;
+        mix_warm_note(mix, total_n, (int)(0.005f * SAMPLE_RATE), 1174.66f, 0.09f, 0.50f, 24.0f);  // D6
+        mix_warm_note(mix, total_n, (int)(0.120f * SAMPLE_RATE), 1174.66f, 0.12f, 0.55f, 20.0f);  // D6
+        play_float_mix_gain(mix, total_n, 0.75f, gain_percent);
+        free(mix);
+        break;
+    }
+    }
+}
+
 static void do_beep(void)
 {
-    // "Plim" curto: quinta ascendente C6 -> G6, na faixa em que o alto-falante pequeno projeta
-    // melhor. Notas curtas que quase não se sobrepõem, normalizadas sem saturação.
-    const int total_n = (int)(0.21f * SAMPLE_RATE);
-    float *mix = heap_caps_calloc((size_t)total_n, sizeof(float), MALLOC_CAP_SPIRAM);
-    if (!mix) return;
-
-    mix_warm_note(mix, total_n, (int)(0.004f * SAMPLE_RATE), 1046.50f, 0.085f, 0.50f, 26.0f);  // C6
-    mix_warm_note(mix, total_n, (int)(0.058f * SAMPLE_RATE), 1567.98f, 0.150f, 0.46f, 18.0f);  // G6
-
-    play_float_mix(mix, total_n, 0.70f);
-    free(mix);
+    do_play_tone(0, 100);
 }
 
 static void do_chime(void)
 {
-    // Arpejo alto, limpo e musical na faixa de maior projeção do alto-falante (C6 -> E6 -> G6 -> C7)
-    const int total_n = (int)(0.72f * SAMPLE_RATE);
-    float *mix = heap_caps_calloc((size_t)total_n, sizeof(float), MALLOC_CAP_SPIRAM);
-    if (!mix) return;
-
-    mix_warm_note(mix, total_n, (int)(0.008f * SAMPLE_RATE), 1046.50f, 0.24f, 0.48f, 8.5f);   // C6
-    mix_warm_note(mix, total_n, (int)(0.095f * SAMPLE_RATE), 1318.51f, 0.24f, 0.50f, 8.5f);   // E6
-    mix_warm_note(mix, total_n, (int)(0.182f * SAMPLE_RATE), 1567.98f, 0.26f, 0.52f, 8.0f);   // G6
-    mix_warm_note(mix, total_n, (int)(0.270f * SAMPLE_RATE), 2093.00f, 0.42f, 0.56f, 6.5f);   // C7
-    // Corpo harmônico mais quente uma oitava abaixo
-    mix_warm_note(mix, total_n, (int)(0.008f * SAMPLE_RATE), 523.25f,  0.34f, 0.22f, 7.0f);   // C5
-    mix_warm_note(mix, total_n, (int)(0.270f * SAMPLE_RATE), 1046.50f, 0.42f, 0.26f, 6.5f);   // C6
-
-    play_float_mix(mix, total_n, 0.85f);
-    free(mix);
+    do_play_tone(1, 100);
 }
 
 // Condicionamento DSP para alto-falante pequeno: remove graves/DC que fazem vibrar,
@@ -392,13 +480,14 @@ static void audio_task(void *arg)
 {
     int16_t chunk[CHUNK_SAMPLES];
     for (;;) {
-        cmd_t cmd;
-        if (xQueueReceive(s_cmds, &cmd, 0) == pdTRUE) {
-            if (cmd == CMD_BEEP) do_beep();
-            else if (cmd == CMD_CHIME) do_chime();
-            else if (cmd == CMD_PLAY_EXT) do_play_ext();
-            else if (cmd == CMD_PLAY_FILE) do_play_file();
-            else if (cmd == CMD_RECORD_CB) do_record_cb();
+        audio_cmd_msg_t msg;
+        if (xQueueReceive(s_cmds, &msg, 0) == pdTRUE) {
+            if (msg.cmd == CMD_BEEP) do_beep();
+            else if (msg.cmd == CMD_CHIME) do_chime();
+            else if (msg.cmd == CMD_PLAY_TONE) do_play_tone(msg.tone_id, msg.gain_percent);
+            else if (msg.cmd == CMD_PLAY_EXT) do_play_ext();
+            else if (msg.cmd == CMD_PLAY_FILE) do_play_file();
+            else if (msg.cmd == CMD_RECORD_CB) do_record_cb();
             else do_record_and_play();
             // O que estava no anel é de antes do comando: não emenda com a próxima gravação.
             s_pre_fill = 0;
@@ -418,6 +507,9 @@ static void audio_task(void *arg)
         }
     }
 }
+
+static const char *s_cat_nvs_snd_keys[AUDIO_CAT_COUNT] = {"snd_tarefas", "snd_alarmes", "snd_agenda"};
+static const char *s_cat_nvs_vol_keys[AUDIO_CAT_COUNT] = {"vol_tarefas", "vol_alarmes", "vol_agenda"};
 
 bool audio_start(void)
 {
@@ -450,6 +542,17 @@ bool audio_start(void)
     if (nvs_open("ui", NVS_READONLY, &h) == ESP_OK) {
         int32_t v;
         if (nvs_get_i32(h, "vol", &v) == ESP_OK && v >= 0 && v <= SPK_VOL_MAX) s_vol = (int)v;
+
+        for (int c = 0; c < AUDIO_CAT_COUNT; c++) {
+            int32_t sval, vval;
+            if (nvs_get_i32(h, s_cat_nvs_snd_keys[c], &sval) == ESP_OK && sval >= 0 && sval < AUDIO_BEEP_COUNT) {
+                s_cat_cfg[c].sound_id = (int)sval;
+            }
+            int max_v = (c == AUDIO_CAT_AGENDA) ? 100 : 200;
+            if (nvs_get_i32(h, s_cat_nvs_vol_keys[c], &vval) == ESP_OK && vval >= 0 && vval <= max_v) {
+                s_cat_cfg[c].volume = (int)vval;
+            }
+        }
         nvs_close(h);
     }
     esp_codec_dev_set_out_vol(s_spk, s_vol);
@@ -458,7 +561,7 @@ bool audio_start(void)
     s_rec = heap_caps_malloc(REC_SAMPLES * sizeof(int16_t), MALLOC_CAP_SPIRAM);
     s_pre = heap_caps_malloc(PREROLL_SAMPLES * sizeof(int16_t), MALLOC_CAP_SPIRAM);
     if (!s_pre) ESP_LOGW(TAG, "sem PSRAM para o pré-roll: gravação começa no aperto");
-    s_cmds = xQueueCreate(2, sizeof(cmd_t));
+    s_cmds = xQueueCreate(4, sizeof(audio_cmd_msg_t));
     if (!s_rec || !s_cmds) {
         ESP_LOGE(TAG, "sem memória");
         return false;
@@ -473,16 +576,92 @@ bool audio_start(void)
     return true;
 }
 
-static void send(cmd_t c)
+static void send_msg(const audio_cmd_msg_t *msg)
 {
     // Só aceita comando se estiver parado e sem outro na fila (evita gravar duas vezes num duplo toque).
     if (s_cmds && s_state == AUDIO_IDLE && !s_rec_pending && uxQueueMessagesWaiting(s_cmds) == 0) {
-        xQueueSend(s_cmds, &c, 0);
+        xQueueSend(s_cmds, msg, 0);
     }
+}
+
+static void send(cmd_t c)
+{
+    audio_cmd_msg_t msg = {.cmd = c, .tone_id = 0, .gain_percent = 100};
+    send_msg(&msg);
 }
 
 void audio_beep(void) { send(CMD_BEEP); }
 void audio_chime(void) { send(CMD_CHIME); }
+
+void audio_play_beep_tone(int tone_id, int gain_percent)
+{
+    if (tone_id < 0) tone_id = 0;
+    if (tone_id >= AUDIO_BEEP_COUNT) tone_id = AUDIO_BEEP_COUNT - 1;
+    if (gain_percent < 0) gain_percent = 0;
+    if (gain_percent > 200) gain_percent = 200;
+
+    audio_cmd_msg_t msg = {
+        .cmd = CMD_PLAY_TONE,
+        .tone_id = tone_id,
+        .gain_percent = gain_percent,
+    };
+    send_msg(&msg);
+}
+
+void audio_play_category(audio_category_t cat)
+{
+    if (cat < 0 || cat >= AUDIO_CAT_COUNT) return;
+    audio_play_beep_tone(s_cat_cfg[cat].sound_id, s_cat_cfg[cat].volume);
+}
+
+void audio_set_cat_sound(audio_category_t cat, int sound_id)
+{
+    if (cat < 0 || cat >= AUDIO_CAT_COUNT) return;
+    if (sound_id < 0) sound_id = 0;
+    if (sound_id >= AUDIO_BEEP_COUNT) sound_id = AUDIO_BEEP_COUNT - 1;
+    s_cat_cfg[cat].sound_id = sound_id;
+
+    nvs_handle_t h;
+    if (nvs_open("ui", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_i32(h, s_cat_nvs_snd_keys[cat], sound_id);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+int audio_get_cat_sound(audio_category_t cat)
+{
+    if (cat < 0 || cat >= AUDIO_CAT_COUNT) return 0;
+    return s_cat_cfg[cat].sound_id;
+}
+
+void audio_set_cat_volume(audio_category_t cat, int vol_percent)
+{
+    if (cat < 0 || cat >= AUDIO_CAT_COUNT) return;
+    int max_v = (cat == AUDIO_CAT_AGENDA) ? 100 : 200;
+    if (vol_percent < 0) vol_percent = 0;
+    if (vol_percent > max_v) vol_percent = max_v;
+    s_cat_cfg[cat].volume = vol_percent;
+
+    nvs_handle_t h;
+    if (nvs_open("ui", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_i32(h, s_cat_nvs_vol_keys[cat], vol_percent);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+int audio_get_cat_volume(audio_category_t cat)
+{
+    if (cat < 0 || cat >= AUDIO_CAT_COUNT) return 100;
+    return s_cat_cfg[cat].volume;
+}
+
+const char *audio_get_beep_name(int beep_id)
+{
+    if (beep_id < 0 || beep_id >= AUDIO_BEEP_COUNT) return "";
+    return s_beep_names[beep_id];
+}
 
 bool audio_record_start(audio_recorded_cb cb)
 {
@@ -494,8 +673,8 @@ bool audio_record_start(audio_recorded_cb cb)
     s_rec_samples = 0;
     s_preroll = 0;
     s_rec_pending = true;
-    cmd_t c = cb ? CMD_RECORD_CB : CMD_RECORD;
-    if (xQueueSend(s_cmds, &c, 0) != pdTRUE) {
+    audio_cmd_msg_t msg = {.cmd = cb ? CMD_RECORD_CB : CMD_RECORD, .tone_id = 0, .gain_percent = 100};
+    if (xQueueSend(s_cmds, &msg, 0) != pdTRUE) {
         s_rec_pending = false;
         return false;
     }

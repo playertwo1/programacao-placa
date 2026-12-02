@@ -73,7 +73,19 @@ Lógica adaptada do [VibePulse](https://github.com/niclasvestlund-YT/vibepulse) 
 | `sm/<sala>/pc/uso` | lumen | sim | mesmos campos de `/api/tokens` + previsão e semanal do modelo mais pesado |
 | `sm/<sala>/pc/max-tracker` | lumen | sim | JSON v1 do Max Tracker, quando muda (no máximo 1 a cada 5 min) |
 
-**Snapshot de agentes (v2):** `{"v":2,"seq":N,"agents":{"claude":{"active_count":n,"jobs":[{"task_id","state","project","activity","model","effort","updated_ms"}]},"codex":{...}}}`. `state` ∈ `working`, `waiting`, `done`, `error`, `unknown`; `updated_ms` é idade em ms. Ativo = `working`, ou `waiting`/`error` com idade ≤ 120 s. No máximo 4 jobs por provedor; só o nome da pasta do projeto, nunca o caminho. O Lumen também envia `"antigravity":{...}` no mesmo formato, montado a partir dos hooks do Antigravity (ele não grava JSONL; `model` só quando o hook traz, `effort` nunca). A placa mostra, ao lado da bateria, um número por agente com atividades: Claude em âmbar, Codex em violeta e Antigravity em verde-menta.
+### Histórico de turnos (v1)
+
+O Lumen publica em `sm/<sala>/pc/agentes/historico-24h`, QoS 1, retido e cifrado no envelope da sala. O snapshot é completo dentro dos limites informados. O relógio de inatividade e a faixa de ativos continuam usando só a fonte atual.
+
+~~~json
+{"v":1,"generated_at":1800000000,"partial":false,"records":[{"id":"000000000000000000000001","provider":"claude","state":"done","ended_at":1799999900}]}
+~~~
+
+- Os tempos são segundos Unix UTC. Aceitar até 64 registros, cada um com ID opaco de 24 caracteres hexadecimais, provedor `claude` ou `codex` e estado `done`, `interrupted` ou `error`. O receptor recusa envelope de histórico maior que 10 KiB e snapshots inválidos, repetidos com conteúdo conflitante ou anteriores ao cache.
+- O Lumen usa somente eventos explícitos nos logs locais e sinaliza `partial` em erro de leitura ou quando os limites truncam a janela. Publica quando mudam os dados e renova a retida no máximo a cada seis horas quando não há mudanças. Antigravity permanece em Agora enquanto não houver evento terminal verificado.
+- Na placa, o envelope autenticado fica em cache local atomicamente e só abre com a chave atual da sala. Receber novamente a mesma lista não regrava a flash. A visualização usa hora local com janela móvel de 24 h, independente da hora de download.
+
+**Snapshot de agentes (v2):** `{"v":2,"seq":N,"agents":{"claude":{"active_count":n,"jobs":[{"task_id","state","project","activity","model","effort","updated_ms"}]},"codex":{...}}}`. `state` ∈ `working`, `waiting`, `done`, `error`, `unknown`; `updated_ms` é idade em ms. Ativo = `working`, ou `waiting`/`error` com idade ≤ 120 s. No máximo 4 jobs por provedor; só o nome da pasta do projeto, nunca o caminho. A placa também aceita `"antigravity":{...}` no mesmo formato e mostra, ao lado da bateria, um número por agente com atividades: Claude em âmbar, Codex em violeta e Antigravity em verde-menta.
 
 **Pedido pendente:** `{"request_id","provider":"claude"|"codex","kind":"question"|"permission","project","expires_at","hold_ms","view_sha256","can_approve","title","subtitle","prompt","options_total","tool"}`. Textos cortados em 96/64/64 bytes; `expires_at` em segundos Unix. Quem recebe ignora pedido vencido.
 

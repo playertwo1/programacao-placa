@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "esp_heap_caps.h"
+#include "esp_log.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "sdkconfig.h"
@@ -25,6 +26,10 @@
 #include "wifi_ui.h"
 
 #include "esp_app_desc.h"
+#include "esp_lcd_touch.h"
+#include "esp_lv_adapter_input.h"
+
+static const char *TAG = "settings";
 
 static const char *versao_firmware(void)
 {
@@ -33,6 +38,9 @@ static const char *versao_firmware(void)
 
 static lv_obj_t *s_panel = NULL;
 static lv_obj_t *s_av_panel = NULL;
+static lv_obj_t *s_tela_panel = NULL;
+static lv_obj_t *s_som_panel = NULL;
+static lv_obj_t *s_cat_panel = NULL;
 static lv_obj_t *s_vol_lbl = NULL;
 static lv_obj_t *s_bri_lbl = NULL;
 static lv_obj_t *s_con_panel = NULL;
@@ -42,6 +50,110 @@ static lv_timer_t *s_sobre_timer = NULL;
 static lv_obj_t *s_con_lbl[7] = {0};   // [0] resumo; [1..3] títulos; [4..6] detalhes
 static lv_obj_t *s_sobre_lbl[2] = {0}; // memória, tempo ligado
 static int s_brightness = 80;
+
+static void on_eco(lv_event_t *e);
+static lv_obj_t *av_bloco(lv_obj_t *p, int y_titulo, const char *titulo, lv_event_cb_t cb);
+
+static settings_charger_pos_t s_charger_pos = SETTINGS_CHARGER_RIGHT;
+
+// Toque. A calibração de base do BSP (swap_xy=1, mirror_x=0, mirror_y=1) casa
+// com o MADCTL 0xA0 da init, não com o 0x00 do padrão. Em duas etapas:
+//  1) ponto calibrado -> espaço da imagem em 0x00: x' = y, y' = N - x
+//     (o espelho do driver usa x_max = 480, então x vem em 1..480);
+//  2) o inverso do giro que o MADCTL aplica à imagem em relação a 0x00.
+// Corre dentro de lvgl_touch_read (esp_lvgl_adapter), antes de gravar last_point.
+// Escrito no task do LVGL (ou no boot, antes do primeiro toque).
+static volatile int s_touch_deg;
+static bool s_touch_hooked;
+
+static int32_t touch_clamp(int32_t v)
+{
+    const int32_t n = BSP_LCD_H_RES;
+    return v < 0 ? 0 : (v > n - 1 ? n - 1 : v);
+}
+
+static esp_err_t touch_read_rotated(esp_lcd_touch_handle_t tp, esp_lcd_touch_point_data_t *pts,
+                                    uint8_t *count, uint8_t max_count, void *user_ctx)
+{
+    (void)user_ctx;
+    esp_lcd_touch_read_data(tp);
+    esp_err_t ret = esp_lcd_touch_get_data(tp, pts, count, max_count);
+    if (ret != ESP_OK) return ret;
+
+    const int32_t n = BSP_LCD_H_RES;
+    const int deg = s_touch_deg;
+    for (uint8_t i = 0; i < *count; i++) {
+        const int32_t x = touch_clamp(pts[i].y);
+        const int32_t y = touch_clamp(n - pts[i].x);
+        int32_t nx = x, ny = y;
+        switch (deg) {
+        case 90:  nx = y;         ny = n - 1 - x; break;  // MADCTL 0x60
+        case 180: nx = n - 1 - x; ny = n - 1 - y; break;  // MADCTL 0xC0
+        case 270: nx = n - 1 - y; ny = x;         break;  // MADCTL 0xA0
+        default: break;                                    // MADCTL 0x00
+        }
+        pts[i].x = (uint16_t)nx;
+        pts[i].y = (uint16_t)ny;
+    }
+    return ESP_OK;
+}
+
+static void touch_hook(void)
+{
+    if (s_touch_hooked) return;
+    lv_indev_t *indev = bsp_display_get_input_dev();
+    esp_err_t err = ESP_ERR_INVALID_STATE;
+    if (indev) {
+        const esp_lv_adapter_touch_callbacks_t cbs = {.custom_touch_read = touch_read_rotated};
+        err = esp_lv_adapter_set_touch_callbacks(indev, &cbs);
+    }
+    s_touch_hooked = err == ESP_OK;
+    ESP_LOGI(TAG, "toque: custom_touch_read %s", esp_err_to_name(err));
+}
+
+settings_charger_pos_t settings_get_charger_pos(void)
+{
+    return s_charger_pos;
+}
+
+void settings_apply_rotation(void)
+{
+    bsp_display_rotation_t bsp_rot = BSP_DISPLAY_ROTATE_0;
+    int deg = 0;
+    switch (s_charger_pos) {
+    case SETTINGS_CHARGER_BOTTOM: bsp_rot = BSP_DISPLAY_ROTATE_90;  deg = 90;  break;
+    case SETTINGS_CHARGER_LEFT:   bsp_rot = BSP_DISPLAY_ROTATE_180; deg = 180; break;
+    case SETTINGS_CHARGER_TOP:    bsp_rot = BSP_DISPLAY_ROTATE_270; deg = 270; break;
+    default: break;
+    }
+
+    // O painel gira no MADCTL. O LVGL fica em 0; o adapter SPI não gira o flush.
+    bsp_display_rotation_set(bsp_rot);
+    lv_display_t *disp = lv_display_get_default();
+    if (disp) {
+        lv_display_set_rotation(disp, LV_DISPLAY_ROTATION_0);
+        lv_obj_t *scr = lv_display_get_screen_active(disp);
+        if (scr) lv_obj_invalidate(scr);
+        lv_obj_invalidate(lv_layer_top());
+    }
+
+    s_touch_deg = deg;
+    touch_hook();
+    ESP_LOGI(TAG, "orientação: charger_pos=%d rot=%d", (int)s_charger_pos, deg);
+}
+
+void settings_set_charger_pos(settings_charger_pos_t pos)
+{
+    if (pos >= SETTINGS_CHARGER_POS_COUNT) pos = SETTINGS_CHARGER_RIGHT;
+    s_charger_pos = pos;
+    nvs_handle_t h;
+    if (nvs_open("ui", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_i32(h, "charger_pos", (int32_t)s_charger_pos);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    settings_apply_rotation();
+}
 
 static void save_brightness(int val)
 {
@@ -65,9 +177,14 @@ void settings_ui_init(void)
         if (nvs_get_i32(h, "bright", &v) == ESP_OK && v >= 10 && v <= 100) {
             s_brightness = (int)v;
         }
+        int32_t cpos = 0;
+        if (nvs_get_i32(h, "charger_pos", &cpos) == ESP_OK && cpos >= 0 && cpos < SETTINGS_CHARGER_POS_COUNT) {
+            s_charger_pos = (settings_charger_pos_t)cpos;
+        }
         nvs_close(h);
     }
     bsp_display_brightness_set(s_brightness);
+    settings_apply_rotation();
 }
 
 int settings_get_brightness(void) { return s_brightness; }
@@ -103,13 +220,218 @@ static void nova_linha(lv_obj_t *p, int y, const char *titulo, const char *detal
 
 static void settings_voltar(void);
 static void av_voltar(void);
+static void tela_voltar(void);
+static void som_voltar(void);
+static void cat_voltar(void);
 static void con_voltar(void);
 static void sobre_voltar(void);
+
+// ---------- Tela (Orientação por posição do carregador e Brilho) ----------
+
+static lv_obj_t *s_tela_cpos_btns[SETTINGS_CHARGER_POS_COUNT] = {0};
+
+static void close_tela_panel(void)
+{
+    nav_pop_back(tela_voltar);
+    if (s_tela_panel) lv_obj_delete(s_tela_panel);
+    s_tela_panel = NULL;
+    memset(s_tela_cpos_btns, 0, sizeof(s_tela_cpos_btns));
+}
+
+static void tela_voltar(void) { close_tela_panel(); }
+
+static void atualizar_tela_cpos_botoes(void)
+{
+    for (int i = 0; i < SETTINGS_CHARGER_POS_COUNT; i++) {
+        if (!s_tela_cpos_btns[i]) continue;
+        bool sel = (i == (int)s_charger_pos);
+        lv_obj_set_style_border_color(s_tela_cpos_btns[i], lv_color_hex(sel ? COL_AMBER : COL_DIVIDER), 0);
+        lv_obj_t *lbl = lv_obj_get_child(s_tela_cpos_btns[i], 0);
+        if (lbl) {
+            lv_obj_set_style_text_color(lbl, lv_color_hex(sel ? COL_AMBER : COL_IVORY), 0);
+        }
+    }
+}
+
+static void on_charger_pos_click(lv_event_t *e)
+{
+    if (nav_gesture_consumed()) return;
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    settings_set_charger_pos((settings_charger_pos_t)idx);
+    atualizar_tela_cpos_botoes();
+    audio_beep();
+}
+
+static void open_tela_panel(void)
+{
+    close_tela_panel();
+    s_tela_panel = nova_tela("Tela", "Posição do carregador", NULL);
+
+    // 4 opções de posição: à direita (padrão), embaixo, à esquerda, em cima
+    const char *const titulos[SETTINGS_CHARGER_POS_COUNT] = {
+        "À direita (padrão)", "Embaixo", "À esquerda", "Em cima"
+    };
+
+    for (int i = 0; i < SETTINGS_CHARGER_POS_COUNT; i++) {
+        int col = i % 2;
+        int row = i / 2;
+        lv_obj_t *b = ui_button(s_tela_panel, 208, 80, 14, COL_SURFACE, COL_DIVIDER, 1,
+                                &font_inter_20, COL_IVORY, titulos[i],
+                                on_charger_pos_click, (void *)(intptr_t)i);
+        lv_obj_set_pos(b, col ? 248 : 24, 134 + row * 92);
+        s_tela_cpos_btns[i] = b;
+    }
+
+    lv_obj_t *eco = ui_button(s_tela_panel, 432, 80, 14, COL_SURFACE, COL_DIVIDER, 1,
+                              &font_inter_24, COL_IVORY, "Descanso econômico", on_eco, NULL);
+    lv_obj_set_pos(eco, 24, 344);
+
+    atualizar_tela_cpos_botoes();
+    nav_push_back(tela_voltar);
+}
+
+// ---------- Ajustes de Som por categoria (Tarefas, Alarmes, Agenda) ----------
+
+static audio_category_t s_selected_cat = AUDIO_CAT_TAREFAS;
+static lv_obj_t *s_cat_vol_lbl = NULL;
+static lv_obj_t *s_cat_snd_btns[AUDIO_BEEP_COUNT] = {0};
+
+static void close_cat_panel(void)
+{
+    nav_pop_back(cat_voltar);
+    if (s_cat_panel) lv_obj_delete(s_cat_panel);
+    s_cat_panel = NULL;
+    s_cat_vol_lbl = NULL;
+    memset(s_cat_snd_btns, 0, sizeof(s_cat_snd_btns));
+}
+
+static void cat_voltar(void) { close_cat_panel(); }
+
+static void refresh_cat_vol_label(void)
+{
+    if (s_cat_vol_lbl) {
+        char buf[16];
+        snprintf(buf, sizeof(buf), "%d%%", audio_get_cat_volume(s_selected_cat));
+        lv_label_set_text(s_cat_vol_lbl, buf);
+    }
+}
+
+static void atualizar_cat_snd_botoes(void)
+{
+    int current_snd = audio_get_cat_sound(s_selected_cat);
+    for (int i = 0; i < AUDIO_BEEP_COUNT; i++) {
+        if (!s_cat_snd_btns[i]) continue;
+        bool sel = (i == current_snd);
+        lv_obj_set_style_border_color(s_cat_snd_btns[i], lv_color_hex(sel ? COL_AMBER : COL_DIVIDER), 0);
+        lv_obj_t *lbl = lv_obj_get_child(s_cat_snd_btns[i], 0);
+        if (lbl) {
+            lv_obj_set_style_text_color(lbl, lv_color_hex(sel ? COL_AMBER : COL_IVORY), 0);
+        }
+    }
+}
+
+static void on_cat_vol_delta(lv_event_t *e)
+{
+    int delta = (int)(intptr_t)lv_event_get_user_data(e);
+    int cur = audio_get_cat_volume(s_selected_cat);
+    int max_v = (s_selected_cat == AUDIO_CAT_AGENDA) ? 100 : 200;
+    int nv = cur + delta;
+    if (nv < 0) nv = 0;
+    if (nv > max_v) nv = max_v;
+    audio_set_cat_volume(s_selected_cat, nv);
+    refresh_cat_vol_label();
+    // Toca prévia imediata com o novo ganho
+    audio_play_beep_tone(audio_get_cat_sound(s_selected_cat), nv);
+}
+
+static void on_cat_snd_click(lv_event_t *e)
+{
+    if (nav_gesture_consumed()) return;
+    int snd_id = (int)(intptr_t)lv_event_get_user_data(e);
+    audio_set_cat_sound(s_selected_cat, snd_id);
+    atualizar_cat_snd_botoes();
+    // Prévia imediata ao selecionar
+    audio_play_beep_tone(snd_id, audio_get_cat_volume(s_selected_cat));
+}
+
+static void open_cat_panel(audio_category_t cat)
+{
+    close_cat_panel();
+    s_selected_cat = cat;
+
+    const char *titulos[AUDIO_CAT_COUNT] = {"Som · Tarefas", "Som · Alarmes", "Som · Agenda"};
+    const char *sub = (cat == AUDIO_CAT_AGENDA) ? "Volume (0 a 100%)" : "Volume e Ganho (0 a 200%)";
+    s_cat_panel = nova_tela(titulos[cat], sub, NULL);
+
+    // Bloco de volume
+    s_cat_vol_lbl = av_bloco(s_cat_panel, 120, "Volume", on_cat_vol_delta);
+    refresh_cat_vol_label();
+
+    // 5 bipes distintos
+    lv_obj_set_pos(ui_label(s_cat_panel, &font_inter_24, COL_IVORY, "Tom"), 24, 238);
+
+    for (int i = 0; i < AUDIO_BEEP_COUNT; i++) {
+        const char *name = audio_get_beep_name(i);
+        lv_obj_t *b = NULL;
+        if (i < 4) {
+            int col = i % 2;
+            int row = i / 2;
+            b = ui_button(s_cat_panel, 208, 60, 14, COL_SURFACE, COL_DIVIDER, 1,
+                          &font_inter_20, COL_IVORY, name, on_cat_snd_click, (void *)(intptr_t)i);
+            lv_obj_set_pos(b, col ? 248 : 24, 274 + row * 68);
+        } else {
+            // 5º bipe centralizado ocupando a largura toda ou 432 px
+            b = ui_button(s_cat_panel, 432, 60, 14, COL_SURFACE, COL_DIVIDER, 1,
+                          &font_inter_20, COL_IVORY, name, on_cat_snd_click, (void *)(intptr_t)i);
+            lv_obj_set_pos(b, 24, 410);
+        }
+        s_cat_snd_btns[i] = b;
+    }
+    atualizar_cat_snd_botoes();
+    nav_push_back(cat_voltar);
+}
+
+// Subpainel geral de Som (com escolha entre Tarefas, Alarmes e Agenda)
+static void close_som_panel(void)
+{
+    close_cat_panel();
+    nav_pop_back(som_voltar);
+    if (s_som_panel) lv_obj_delete(s_som_panel);
+    s_som_panel = NULL;
+}
+
+static void som_voltar(void) { close_som_panel(); }
+
+static void on_cat_tarefas(lv_event_t *e) { (void)e; open_cat_panel(AUDIO_CAT_TAREFAS); }
+static void on_cat_alarmes(lv_event_t *e) { (void)e; open_cat_panel(AUDIO_CAT_ALARMES); }
+static void on_cat_agenda(lv_event_t *e) { (void)e; open_cat_panel(AUDIO_CAT_AGENDA); }
+
+static void open_som_panel(void)
+{
+    close_som_panel();
+    s_som_panel = nova_tela("Sons e Bipes", "Som e volume por categoria", NULL);
+
+    lv_obj_t *b_tar = ui_button(s_som_panel, 432, 80, 14, COL_SURFACE, COL_DIVIDER, 1,
+                                &font_inter_24, COL_IVORY, "Tarefas (ganho até 200%)", on_cat_tarefas, NULL);
+    lv_obj_set_pos(b_tar, 24, 134);
+
+    lv_obj_t *b_ala = ui_button(s_som_panel, 432, 80, 14, COL_SURFACE, COL_DIVIDER, 1,
+                                &font_inter_24, COL_IVORY, "Alarmes (ganho até 200%)", on_cat_alarmes, NULL);
+    lv_obj_set_pos(b_ala, 24, 230);
+
+    lv_obj_t *b_age = ui_button(s_som_panel, 432, 80, 14, COL_SURFACE, COL_DIVIDER, 1,
+                                &font_inter_24, COL_IVORY, "Agenda (0 a 100%)", on_cat_agenda, NULL);
+    lv_obj_set_pos(b_age, 24, 326);
+
+    nav_push_back(som_voltar);
+}
 
 // ---------- Som e Brilho (c07) ----------
 
 static void close_av_panel(void)
 {
+    close_tela_panel();
+    close_som_panel();
     nav_pop_back(av_voltar);
     if (s_av_panel) lv_obj_delete(s_av_panel);
     s_av_panel = NULL;
@@ -150,6 +472,18 @@ static void on_bri_delta(lv_event_t *e)
 
 static void av_voltar(void) { close_av_panel(); }
 
+static void on_tela_opt(lv_event_t *e)
+{
+    (void)e;
+    open_tela_panel();
+}
+
+static void on_som_opt(lv_event_t *e)
+{
+    (void)e;
+    open_som_panel();
+}
+
 static void on_eco(lv_event_t *e)
 {
     (void)e;
@@ -159,29 +493,35 @@ static void on_eco(lv_event_t *e)
 static lv_obj_t *av_bloco(lv_obj_t *p, int y_titulo, const char *titulo, lv_event_cb_t cb)
 {
     lv_obj_set_pos(ui_label(p, &font_inter_24, COL_IVORY, titulo), 24, y_titulo);
-    int y = y_titulo + 36;  // a geometria sobrepunha o rotulo (24 px) ao botao
-    lv_obj_t *menos = ui_button(p, 96, 80, 14, COL_SURFACE, COL_DIVIDER, 1, &font_inter_36, COL_IVORY,
+    int y = y_titulo + 36;
+    lv_obj_t *menos = ui_button(p, 96, 76, 14, COL_SURFACE, COL_DIVIDER, 1, &font_inter_36, COL_IVORY,
                                 "-", cb, (void *)(intptr_t)-10);
     lv_obj_set_pos(menos, 24, y);
-    lv_obj_t *mais = ui_button(p, 96, 80, 14, COL_SURFACE, COL_DIVIDER, 1, &font_inter_36, COL_IVORY,
+    lv_obj_t *mais = ui_button(p, 96, 76, 14, COL_SURFACE, COL_DIVIDER, 1, &font_inter_36, COL_IVORY,
                                "+", cb, (void *)(intptr_t)10);
     lv_obj_set_pos(mais, 360, y);
     lv_obj_t *v = ui_label(p, &font_inter_36, COL_IVORY, "");
     lv_obj_set_width(v, 200);
     lv_obj_set_style_text_align(v, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_pos(v, 140, y + 22);
+    lv_obj_set_pos(v, 140, y + 20);
     return v;
 }
 
 static void open_av_panel(void)
 {
     close_av_panel();
-    s_av_panel = nova_tela("Som e Brilho", "Ajustes da placa", NULL);
-    s_vol_lbl = av_bloco(s_av_panel, 120, "Volume", on_vol_delta);
-    s_bri_lbl = av_bloco(s_av_panel, 238, "Brilho", on_bri_delta);
-    lv_obj_t *eco = ui_button(s_av_panel, 432, 80, 14, COL_SURFACE, COL_DIVIDER, 1,
-                              &font_inter_24, COL_IVORY, "Descanso econômico", on_eco, NULL);
-    lv_obj_set_pos(eco, 24, 364);
+    s_av_panel = nova_tela("Som, Brilho e Tela", "Ajustes da placa", NULL);
+    s_vol_lbl = av_bloco(s_av_panel, 118, "Volume geral", on_vol_delta);
+    s_bri_lbl = av_bloco(s_av_panel, 230, "Brilho", on_bri_delta);
+
+    lv_obj_t *b_tela = ui_button(s_av_panel, 208, 76, 14, COL_SURFACE, COL_DIVIDER, 1,
+                                 &font_inter_20, COL_IVORY, "Orientação / Tela", on_tela_opt, NULL);
+    lv_obj_set_pos(b_tela, 24, 350);
+
+    lv_obj_t *b_som = ui_button(s_av_panel, 208, 76, 14, COL_SURFACE, COL_DIVIDER, 1,
+                                &font_inter_20, COL_IVORY, "Sons por categoria", on_som_opt, NULL);
+    lv_obj_set_pos(b_som, 248, 350);
+
     refresh_av_labels();
     nav_push_back(av_voltar);
 }
@@ -353,6 +693,8 @@ void settings_ui_open(void)
 void settings_ui_close(void)
 {
     descanso_eco_ajustes_fechar();
+    close_tela_panel();
+    close_som_panel();
     close_av_panel();
     close_con_panel();
     close_sobre_panel();
@@ -365,5 +707,6 @@ static void settings_voltar(void) { settings_ui_close(); }
 
 bool settings_ui_is_open(void)
 {
-    return s_panel != NULL || s_av_panel != NULL || s_con_panel != NULL || s_sobre_panel != NULL;
+    return s_panel != NULL || s_av_panel != NULL || s_tela_panel != NULL ||
+           s_som_panel != NULL || s_cat_panel != NULL || s_con_panel != NULL || s_sobre_panel != NULL;
 }

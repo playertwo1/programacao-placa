@@ -29,6 +29,7 @@
 #include "extras.h"
 #include "fonts.h"
 #include "hub.h"
+#include "historico_agentes.h"
 #include "nav.h"
 #include "agenda_ui.h"
 #include "crypto_box.h"
@@ -594,10 +595,10 @@ static void handle_line(const char *line)
             usj_printf("%s hmac panico\n", vetores & 2 ? "OK" : "FAIL");
             // LWW em tarefa temporaria: remoto mais novo vence, empate/velho mantem o local.
             const char *uid = "selftest-lww";
-            tasks_upsert_remote(uid, "lww base", false, 0, 1000);
-            bool a = !tasks_upsert_remote(uid, "lww velho", false, 0, 900);
-            bool b = !tasks_upsert_remote(uid, "lww empate", false, 0, 1000);
-            bool c = tasks_upsert_remote(uid, "lww novo", true, 0, 1100);
+            tasks_upsert_remote_full(uid, "lww base", NULL, false, 0, -1, -1, 1000, false);
+            bool a = !tasks_upsert_remote_full(uid, "lww velho", NULL, false, 0, -1, -1, 900, false);
+            bool b = !tasks_upsert_remote_full(uid, "lww empate", NULL, false, 0, -1, -1, 1000, false);
+            bool c = tasks_upsert_remote_full(uid, "lww novo", NULL, true, 0, -1, -1, 1100, false);
             usj_printf("%s lww velho=%d empate=%d novo=%d\n", (a && b && c) ? "OK" : "FAIL", a, b, c);
             bool d = tasks_delete_remote(uid) && !tasks_delete_remote(uid);
             usj_printf("%s apagar remoto sem tombstone (tomb=%d)\n",
@@ -843,8 +844,20 @@ static void handle_line(const char *line)
         bento_showcase_set(x1, (bento_face_state_t)y1);
         bsp_display_unlock();
         usj_printf("OK bento %d %d %s\n", x1, y1, bento_character_name(x1));
+    } else if (!strcmp(line, "agent_history selftest")) {
+        usj_printf(hist_ag_teste() ? "OK agent_history selftest\n" : "FAIL agent_history selftest\n");
     } else if (strncmp(line, "ui ", 3) == 0) {
         const char *m = line + 3;
+        if (!strcmp(m, "agent_history_preview")) {
+            bsp_display_lock(-1);
+            fechar_telas_de_previa();
+            ui_set_preview(UI_PREVIEW_IDLE);
+            nav_goto(NAV_AGENTES);
+            hist_ag_previa();
+            bsp_display_unlock();
+            usj_printf("OK ui agent_history_preview\n");
+            return;
+        }
         if (strncmp(m, "agent ", 6) == 0) {
             // ui agent <claude|codex|antigravity> <modelo>|<esforço>
             char buf[96];

@@ -231,7 +231,7 @@ static void atualizar(bool tem_pmu)
     }
     weather_get_city(buf, sizeof(buf));
     rotulo(cidade, buf);
-    rotulo(wifi, net_connected() ? LV_SYMBOL_WIFI : "Sem Wi-Fi");
+    rotulo(wifi, net_connected() ? LV_SYMBOL_WIFI : "");
     battery_status_t b;
     if (tem_pmu && battery_read(&b) == ESP_OK && b.battery_present && b.percent >= 0) {
         snprintf(buf, sizeof(buf), "%d%%", b.percent);
@@ -243,11 +243,11 @@ static void atualizar(bool tem_pmu)
 
     unsigned contagem[3];
     bool disponivel = hub_contar_trabalhando(contagem);
-    static const char *const nomes_agentes[] = {"Claude", "Codex", "Antigravity"};
     for (unsigned i = 0; i < 3; i++) {
-        if (disponivel) snprintf(buf, sizeof(buf), "%u %s", contagem[i], nomes_agentes[i]);
-        else snprintf(buf, sizeof(buf), "– %s", nomes_agentes[i]);
+        if (disponivel && contagem[i] > 0) snprintf(buf, sizeof(buf), "%u", contagem[i]);
+        else buf[0] = '\0';
         rotulo(agentes[i], buf);
+        lv_obj_set_hidden(agentes[i], !disponivel || contagem[i] == 0);
     }
 }
 
@@ -299,9 +299,9 @@ static void abrir(bool tem_pmu)
     lv_obj_set_clickable(faixa, false);
     lv_obj_set_size(faixa, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
     lv_obj_set_flex_flow(faixa, LV_FLEX_FLOW_ROW);
-    lv_obj_set_style_pad_column(faixa, 17, 0);
-    lv_obj_align(faixa, LV_ALIGN_TOP_MID, 0, 360);
-    static const uint32_t cores[] = {COL_AMBER, COL_CODEX, 0x9ACDB5};
+    lv_obj_set_style_pad_column(faixa, 8, 0);
+    lv_obj_align(faixa, LV_ALIGN_TOP_RIGHT, -96, 28);
+    static const uint32_t cores[] = {0xD97757, 0xA855F7, 0x3FB950};
     for (unsigned i = 0; i < 3; i++) agentes[i] = ui_label(faixa, &font_inter_20, cores[i], "");
     hora = minuto = -1;
     atualizar(tem_pmu);
