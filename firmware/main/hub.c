@@ -200,6 +200,7 @@ typedef struct hub_mqtt_dados {
 
 static EXT_RAM_BSS_ATTR hub_mqtt_dados_t s_mqtt;
 static EXT_RAM_BSS_ATTR int64_t s_lan_us;
+static EXT_RAM_BSS_ATTR time_t s_uso_em;
 // Presenca retida do Lumen: -1 nunca recebida, 0 offline, 1 online (sob s_lock).
 static int s_presenca = -1;
 // Protege fila de encerro, lista de sessoes vistas e s_reconectado_lumen (HTTP/MQTT/LVGL).
@@ -438,6 +439,8 @@ static bool parse_usage_json(const char *json_str, bool via_relay)
     if (!ler_uso(json_str, via_relay, &uso)) return false;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_usage = uso;
+    time_t agora = time(NULL);
+    if (agora >= 1700000000) s_uso_em = agora;
     xSemaphoreGive(s_lock);
     return true;
 }
@@ -949,7 +952,11 @@ static void atualizar_fontes(void)
     fonte_t fonte = fonte_locked();
     if (fonte == FONTE_MQTT) {
         if (recebido_mqtt(&s_mqtt, HUB_MQTT_STATUS)) s_status_agentes = s_mqtt.status;
-        if (recebido_mqtt(&s_mqtt, HUB_MQTT_USO)) s_usage = s_mqtt.uso;
+        if (recebido_mqtt(&s_mqtt, HUB_MQTT_USO)) {
+            s_usage = s_mqtt.uso;
+            time_t agora = time(NULL);
+            if (agora >= 1700000000) s_uso_em = agora;
+        }
         if (recebido_mqtt(&s_mqtt, HUB_MQTT_HISTORICO) &&
             memcmp(&s_mqtt.historico, &s_historico, sizeof(s_historico))) {
             s_historico = s_mqtt.historico;
@@ -1416,6 +1423,15 @@ bool hub_usage_snapshot(hub_usage_t *out)
         out->codex_ritmo = (hub_ritmo_t){0};
     }
     return out->has_data;
+}
+
+time_t hub_uso_atualizado_em(void)
+{
+    if (!s_lock) return 0;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    time_t em = s_uso_em;
+    xSemaphoreGive(s_lock);
+    return em;
 }
 
 bool hub_agenda_idle(char *buf, size_t len)

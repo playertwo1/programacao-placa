@@ -124,8 +124,8 @@ static void ao_status_clique(lv_event_t *e)
 {
     (void)e;
     if (nav_gesture_consumed()) return;
-    // H4 ligará diretamente a tela Saúde; por ora abre Configurações.
-    settings_ui_open();
+    if (!s_embutida && s_painel) casa_ui_close();
+    settings_conexoes_open();
 }
 
 static void atualizar_uso_faixa(void)

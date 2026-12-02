@@ -92,6 +92,7 @@ bool hub_bridge_ask_wav(const uint8_t *wav, int wav_len,
 bool hub_bridge_ask_text(const char *prompt, char *out_ans, size_t al);
 
 bool hub_usage_snapshot(hub_usage_t *out);
+time_t hub_uso_atualizado_em(void);
 bool hub_agenda_idle(char *buf, size_t len);
 // Eventos de hoje vindos do PC (até 6). time pode vir vazio. Copia sob lock.
 typedef struct {

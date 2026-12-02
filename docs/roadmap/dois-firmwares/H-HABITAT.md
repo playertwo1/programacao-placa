@@ -33,6 +33,7 @@ Volta ao [roadmap do Habitat/Programação](../HABITAT-PROGRAMACAO.md). Referên
 ## H4 — Saúde
 - Ganchos instalados, ligação com o PC (MQTT/LAN), hora da última atualização por fonte. Dado antigo nunca aparece como atual.
 - **CPH4:** desligar Lumen e ganchos um de cada vez e ver a tela certa.
+> **Andamento H4 (02/12/2026):** `Configurações → Conexões` evoluiu para `Saúde` no alvo `programacao` (gancho `.saude` em `produto.h`/`produto_ganchos.c`, `settings_ui.c` e atalho tocando na barra de status da Casa Viva via `settings_conexoes_open()` e `!ui saude`). Mostra ligação com o PC, estado e hora da última leitura do Habitat (HTTP), saúde dos ganchos por agente (`Claude`, `Codex`, `AG`) somente quando o resumo é atual (dado antigo exibe "Desatualizado" e nunca aparece como atual) e Lumen/MQTT com hora da última atualização. Provado no simulador `-Produto programacao`: tudo OK, Lumen desligado (`tecla k`), ganchos desligados (`sem-ganchos`) e `cache-habitat` antigo no boot. Build ESP-IDF `programacao` compilou (`bento_programacao.bin` = `0x1e6fb0` B). Teste na placa (`COM7`): `NOT_RUN`.
 
 ## H5 — Aceite real
 - Claude Code, Codex e Antigravity reais (junto com a P6 da VibePulse), incluindo um pedido de atenção respondido.

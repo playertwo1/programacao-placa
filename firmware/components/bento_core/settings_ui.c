@@ -529,6 +529,18 @@ static void open_av_panel(void)
 static void atualizar_conexoes(void)
 {
     if (!s_con_panel) return;
+    if (produto()->saude) {
+        char sub[96] = "", t[3][48] = {{0}}, d[3][96] = {{0}};
+        uint32_t cor[3] = {0};
+        produto()->saude(sub, sizeof sub, t, d, cor);
+        lv_label_set_text(s_con_lbl[0], sub);
+        for (int i = 0; i < 3; i++) {
+            lv_label_set_text(s_con_lbl[1 + i], t[i]);
+            lv_obj_set_style_text_color(s_con_lbl[1 + i], lv_color_hex(cor[i] ? cor[i] : COL_IVORY), 0);
+            lv_label_set_text(s_con_lbl[4 + i], d[i]);
+        }
+        return;
+    }
     char b[96], t[48], d[96], m[64];
     b[0] = t[0] = d[0] = m[0] = 0;
     if (produto()->conexoes) produto()->conexoes(b, sizeof b, t, sizeof t, d, sizeof d, m, sizeof m);
@@ -562,7 +574,11 @@ static void con_voltar(void) { close_con_panel(); }
 static void open_con_panel(void)
 {
     close_con_panel();
+#ifdef CONFIG_APP_PROGRAMACAO
+    s_con_panel = nova_tela("Saúde", "", &s_con_lbl[0]);
+#else
     s_con_panel = nova_tela("Conexões", "", &s_con_lbl[0]);
+#endif
     // O host do broker e longo: uma linha com reticencias, sem passar da borda.
     lv_obj_set_width(s_con_lbl[0], 432);
     lv_label_set_long_mode(s_con_lbl[0], LV_LABEL_LONG_MODE_DOTS);
@@ -570,9 +586,19 @@ static void open_con_panel(void)
     nova_linha(s_con_panel, 134, "", "", &s_con_lbl[1], &s_con_lbl[4]);
     nova_linha(s_con_panel, 214, "", "", &s_con_lbl[2], &s_con_lbl[5]);
     nova_linha(s_con_panel, 294, "", "", &s_con_lbl[3], &s_con_lbl[6]);
+    for (int i = 0; i < 3; i++) {
+        lv_obj_set_width(s_con_lbl[4 + i], 432);
+        lv_label_set_long_mode(s_con_lbl[4 + i], LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_set_height(s_con_lbl[4 + i], lv_font_get_line_height(&font_inter_20));
+    }
     atualizar_conexoes();
     s_con_timer = lv_timer_create(on_con_timer, 1000, NULL);
     nav_push_back(con_voltar);
+}
+
+void settings_conexoes_open(void)
+{
+    open_con_panel();
 }
 
 // ---------- Sobre (c09) ----------
@@ -665,7 +691,11 @@ void settings_ui_open(void)
     s_panel = nova_tela("Configurações", "Ajustes da placa", NULL);
 
     add_grid_btn(s_panel, 0, 0, "Wi-Fi e Portal", &font_inter_24, on_wifi);
+#ifdef CONFIG_APP_PROGRAMACAO
+    add_grid_btn(s_panel, 1, 0, "Saúde", &font_inter_24, on_con);
+#else
     add_grid_btn(s_panel, 1, 0, "Conexões", &font_inter_24, on_con);
+#endif
     add_grid_btn(s_panel, 0, 1, "Pareamento", &font_inter_24, on_pair);
     add_grid_btn(s_panel, 1, 1, "Personagem", &font_inter_24, on_char);
     add_grid_btn(s_panel, 0, 2, "Som, brilho e tela", &font_inter_20, on_av);

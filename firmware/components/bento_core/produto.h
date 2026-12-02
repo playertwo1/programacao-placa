@@ -3,6 +3,7 @@
 // quem monta o firmware (main) registra aqui o que o núcleo precisa chamar. Gancho não registrado = nada acontece.
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -16,6 +17,8 @@ typedef struct {
     // Linhas da tela Conexões: resumo do broker, título e detalhe do Lumen, detalhe das mensagens (MQTT).
     void (*conexoes)(char *broker, size_t nb, char *lumen_titulo, size_t nt, char *lumen_detalhe, size_t nd,
                      char *mensagens, size_t nm);
+    // Tela Saúde (programação): se preenchido, substitui o conteúdo de Conexões.
+    void (*saude)(char *sub, size_t ns, char t[3][48], char d[3][96], uint32_t cor_t[3]);
     void (*cidade)(char *saida, size_t n);
     bool (*contar_trabalhando)(unsigned contagem[3]);
 } produto_ganchos_t;

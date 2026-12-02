@@ -984,7 +984,7 @@ static void handle_line(const char *line)
             strcmp(m, "needs_you_private") == 0 || strcmp(m, "needs_you_pc_only") == 0 ||
             strcmp(m, "agentes") == 0 || strcmp(m, "agenda") == 0 || strcmp(m, "agent_turn") == 0 || strcmp(m, "agent_approve") == 0 ||
             strcmp(m, "pair") == 0 || strcmp(m, "notif") == 0 ||
-            strcmp(m, "settings") == 0) {
+            strcmp(m, "settings") == 0 || strcmp(m, "saude") == 0) {
             bsp_display_lock(-1);
             fechar_telas_de_previa();
             if (strcmp(m, "sd_info") == 0) sdcard_ui_open();
@@ -1003,6 +1003,7 @@ static void handle_line(const char *line)
             else if (strcmp(m, "pair") == 0) hub_pair_ui_open();
             else if (strcmp(m, "notif") == 0) notif_ui_set_preview();
             else if (strcmp(m, "settings") == 0) settings_ui_open();
+            else if (strcmp(m, "saude") == 0) settings_conexoes_open();
             bsp_display_unlock();
             usj_printf("OK ui %s\n", m);
             return;

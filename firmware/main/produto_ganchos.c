@@ -9,7 +9,10 @@
 #include "habitat.h"
 #include "hub.h"
 #include "mqtt_link.h"
+#include "net.h"
 #include "portal.h"
+#include "sdkconfig.h"
+#include "ui_common.h"
 #include "weather.h"
 #include "wifi_ui.h"
 
@@ -63,12 +66,138 @@ static bool contar_trabalhando(unsigned contagem[3])
     return false;
 }
 
+static const char *gancho_txt(int8_t v)
+{
+    if (v == 1) return "OK";
+    if (v == 0) return "Deslig.";
+    return "Indisp.";
+}
+
+static void fmt_hhmm(time_t ts, char out[8])
+{
+    struct tm tm_;
+    localtime_r(&ts, &tm_);
+    snprintf(out, 8, "%02d:%02d", tm_.tm_hour, tm_.tm_min);
+}
+
+#ifdef CONFIG_APP_PROGRAMACAO
+static void saude_linhas(char *sub, size_t ns, char t[3][48], char d[3][96], uint32_t cor_t[3])
+{
+    hab_resumo_t hr = {0};
+    time_t hab_em = 0;
+    orbit_estado_t he = habitat_obter(&hr, &hab_em);
+    hab_saude_t hs = {0};
+    habitat_saude_obter(&hs);
+
+    static hub_usage_t uso;
+    bool tem_uso = hub_usage_snapshot(&uso);
+    bool uso_on = tem_uso && uso.online;
+    time_t uso_em = hub_uso_atualizado_em();
+    mqtt_link_status_t st = {0};
+    mqtt_link_status(&st);
+
+    bool wifi_ok = net_connected();
+    if (!wifi_ok) snprintf(sub, ns, "Sem Wi-Fi · Dados locais");
+    else if (he == ORBIT_ATUAL && uso_on) snprintf(sub, ns, "PC conectado · Habitat e Lumen OK");
+    else if (he == ORBIT_ATUAL) snprintf(sub, ns, "PC conectado · Só Habitat");
+    else if (uso_on) snprintf(sub, ns, "PC conectado · Só Lumen");
+    else snprintf(sub, ns, "Sem ligação atual com o PC");
+
+    char hm[8] = "--:--";
+    if (hab_em > 0) fmt_hhmm(hab_em, hm);
+
+    // Linha 1: Habitat (HTTP)
+    if (he == ORBIT_ATUAL) {
+        snprintf(t[0], 48, "Habitat · Atualizado %s", hm);
+        cor_t[0] = COL_IVORY;
+        if (hs.ultimo_http == 200) snprintf(d[0], 96, "Rede local · HTTP 200");
+        else snprintf(d[0], 96, "Leitura ativa · %s", hm);
+    } else if (he == ORBIT_DESATUALIZADO) {
+        snprintf(t[0], 48, "Habitat · Desatualizado às %s", hm);
+        cor_t[0] = COL_AMBER;
+        if (hs.ultimo_http == 503) snprintf(d[0], 96, "App fechado (HTTP 503) · Última %s", hm);
+        else if (hs.ultimo_http && hs.ultimo_http != 200) snprintf(d[0], 96, "HTTP %d · Última às %s", hs.ultimo_http, hm);
+        else snprintf(d[0], 96, "Leitura antiga (%s) · Sem animação", hm);
+    } else {
+        snprintf(t[0], 48, "Habitat · Indisponível");
+        cor_t[0] = COL_MUTED;
+        if (!hs.configurado) snprintf(d[0], 96, "URL não configurada");
+        else if (hs.ultimo_http == 503) snprintf(d[0], 96, "App do Habitat fechado (HTTP 503)");
+        else if (hs.ultimo_http == 401 || hs.ultimo_http == 403) snprintf(d[0], 96, "Chave recusada (HTTP %d)", hs.ultimo_http);
+        else if (hs.ultimo_http != 0) snprintf(d[0], 96, "Sem resposta (HTTP %d)", hs.ultimo_http);
+        else snprintf(d[0], 96, "Aguardando primeira leitura");
+    }
+
+    // Linha 2: Ganchos (dado antigo nunca aparece como atual)
+    if (he == ORBIT_NUNCA) {
+        snprintf(t[1], 48, "Ganchos · Indisponível");
+        cor_t[1] = COL_MUTED;
+        snprintf(d[1], 96, "Aguardando resumo do Habitat");
+    } else if (he == ORBIT_DESATUALIZADO) {
+        snprintf(t[1], 48, "Ganchos · Desatualizado");
+        cor_t[1] = COL_AMBER;
+        snprintf(d[1], 96, "Última leitura às %s (não atual)", hm);
+    } else {
+        int ok = 0, falha = 0;
+        for (int i = 0; i < HAB_N; i++) {
+            if (hr.a[i].ganchos == 1) ok++;
+            else if (hr.a[i].ganchos == 0) falha++;
+        }
+        if (falha > 0) {
+            snprintf(t[1], 48, "Ganchos · Com falha");
+            cor_t[1] = COL_RED;
+        } else if (ok == HAB_N) {
+            snprintf(t[1], 48, "Ganchos · Todos OK");
+            cor_t[1] = COL_IVORY;
+        } else if (ok > 0) {
+            snprintf(t[1], 48, "Ganchos · Parcial");
+            cor_t[1] = COL_AMBER;
+        } else {
+            snprintf(t[1], 48, "Ganchos · Indisponível");
+            cor_t[1] = COL_MUTED;
+        }
+        snprintf(d[1], 96, "Claude: %s · Codex: %s · AG: %s",
+                 gancho_txt(hr.a[0].ganchos), gancho_txt(hr.a[1].ganchos), gancho_txt(hr.a[2].ganchos));
+    }
+
+    // Linha 3: Lumen / MQTT
+    const char *mqtt_st = !st.has_broker ? "N/C" : st.connected ? "OK" : "Off";
+    if (uso_on) {
+        const char *via = uso.via_mqtt ? "Broker" : uso.via_relay ? "Relay" : "LAN";
+        snprintf(t[2], 48, "Lumen · Online (%s)", via);
+        cor_t[2] = COL_IVORY;
+        if (uso_em > 0) {
+            char um[8];
+            fmt_hhmm(uso_em, um);
+            snprintf(d[2], 96, "Atualizado %s · MQTT %s", um, mqtt_st);
+        } else {
+            snprintf(d[2], 96, "Leitura ativa · MQTT %s", mqtt_st);
+        }
+    } else {
+        snprintf(t[2], 48, "Lumen · Offline");
+        cor_t[2] = tem_uso ? COL_AMBER : COL_MUTED;
+        if (tem_uso && uso_em > 0) {
+            char um[8];
+            fmt_hhmm(uso_em, um);
+            snprintf(d[2], 96, "Dados antigos às %s · MQTT %s", um, mqtt_st);
+        } else if (tem_uso) {
+            snprintf(d[2], 96, "Dados antigos · MQTT %s", mqtt_st);
+        } else {
+            snprintf(d[2], 96, "Sem dados · MQTT %s", mqtt_st);
+        }
+    }
+}
+#endif
+
 static const produto_ganchos_t k_ganchos = {
     .fechar_antes = fechar_antes,
     .fechar_depois = fechar_depois,
     .abrir_wifi = abrir_wifi,
     .parear = parear,
     .conexoes = conexoes,
+#ifdef CONFIG_APP_PROGRAMACAO
+    .saude = saude_linhas,
+#endif
     .cidade = cidade,
     .contar_trabalhando = contar_trabalhando,
 };

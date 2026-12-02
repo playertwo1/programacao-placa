@@ -320,6 +320,7 @@ static void *console_thread(void *arg)
     char l[300];
     while (fgets(l, sizeof l, stdin)) {
         for (size_t n = strlen(l); n && (l[n - 1] == 13 || l[n - 1] == 10); ) l[--n] = 0;
+        fprintf(stderr, "CMD[%s]\n", l);
         if (!strncmp(l, "tecla ", 6)) {
             SDL_Keycode k = SDL_GetKeyFromName(l + 6);
             SDL_Event e = {0};
@@ -392,6 +393,7 @@ static void *console_thread(void *arg)
         } else if (!strncmp(l, "casa_tocar ", 11)) {
             pthread_mutex_lock(&s_lv_lock);
             if (!strcmp(l + 11, "janela")) casa_ui_tocar_janela();
+            else if (!strcmp(l + 11, "status")) settings_conexoes_open();
             else casa_ui_tocar_morador(atoi(l + 11));
             pthread_mutex_unlock(&s_lv_lock);
         } else if (!strncmp(l, "orbit_msg ", 10)) {  // "orbit_msg nome-da-fixture": última mensagem sem resposta
