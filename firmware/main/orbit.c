@@ -75,6 +75,8 @@ static bool horario_z(const char *s, time_t *saida)
     return true;
 }
 
+bool orbit_horario_z(const char *s, time_t *saida) { return horario_z(s, saida); }
+
 // Campo de horário: ausente = não informado; null = informado, sem horário.
 static bool horario_campo(const cJSON *obj, const char *campo, time_t *t, bool *ok)
 {

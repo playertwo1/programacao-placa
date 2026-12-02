@@ -1,0 +1,184 @@
+#include "habitat.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "cJSON.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "persist.h"
+
+static const char *TAG = "habitat";
+#define MAX_BYTES 768
+#define CACHE "cache-habitat"
+
+static SemaphoreHandle_t s_lock;
+static hab_resumo_t s_resumo;
+static bool s_tem;
+static time_t s_recebido_em;
+static int64_t s_recebido_us;
+
+static const char *const k_nomes[HAB_N + 1] = {"claude", "codex", "antigravity", NULL};
+
+static bool dentro(const cJSON *obj, const char *const *permitidos)
+{
+    for (const cJSON *c = obj->child; c; c = c->next) {
+        bool achou = false;
+        for (const char *const *p = permitidos; *p; p++) achou |= c->string && !strcmp(c->string, *p);
+        if (!achou) return false;
+    }
+    return true;
+}
+
+static bool bit(const cJSON *o, const char *campo, int8_t *saida)
+{
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, campo);
+    *saida = HAB_AUSENTE;
+    if (!v) return true;
+    if (!cJSON_IsBool(v)) return false;
+    *saida = cJSON_IsTrue(v) ? 1 : 0;
+    return true;
+}
+
+bool habitat_ler(const char *json, hab_resumo_t *r)
+{
+    if (!json || strlen(json) > MAX_BYTES) return false;
+    cJSON *j = cJSON_Parse(json);
+    bool ok = false;
+    if (!cJSON_IsObject(j)) goto fim;
+    static const char *const raiz[] = {"schema", "generatedAt", "agents", NULL};
+    if (!dentro(j, raiz)) goto fim;
+    const cJSON *schema = cJSON_GetObjectItemCaseSensitive(j, "schema");
+    if (!cJSON_IsNumber(schema) || schema->valuedouble != 1) goto fim;
+    *r = (hab_resumo_t){0};
+    const cJSON *g = cJSON_GetObjectItemCaseSensitive(j, "generatedAt");
+    if (!cJSON_IsString(g) || !orbit_horario_z(g->valuestring, &r->gerado)) goto fim;
+    for (int i = 0; i < HAB_N; i++) r->a[i] = (hab_agente_resumo_t){HAB_AUSENTE, HAB_AUSENTE, HAB_AUSENTE, 0, false};
+    const cJSON *ags = cJSON_GetObjectItemCaseSensitive(j, "agents");
+    if (!cJSON_IsObject(ags) || !dentro(ags, k_nomes)) goto fim;
+    for (int i = 0; i < HAB_N; i++) {
+        const cJSON *a = cJSON_GetObjectItemCaseSensitive(ags, k_nomes[i]);
+        if (!a) continue;
+        static const char *const p[] = {"working", "attention", "lastDoneAt", "hooks", NULL};
+        if (!cJSON_IsObject(a) || !dentro(a, p)) goto fim;
+        hab_agente_resumo_t *x = &r->a[i];
+        if (!bit(a, "working", &x->trabalhando) || !bit(a, "attention", &x->atencao) || !bit(a, "hooks", &x->ganchos)) goto fim;
+        const cJSON *f = cJSON_GetObjectItemCaseSensitive(a, "lastDoneAt");
+        if (f) {
+            if (cJSON_IsNull(f)) x->fim_ok = true;
+            else if (cJSON_IsString(f) && orbit_horario_z(f->valuestring, &x->fim)) x->fim_ok = true;
+            else goto fim;
+        }
+    }
+    ok = true;
+fim:
+    cJSON_Delete(j);
+    return ok;
+}
+
+static void guardar(const hab_resumo_t *r, bool persistir, const char *json)
+{
+    if (!s_lock) s_lock = xSemaphoreCreateMutex();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_resumo = *r;
+    s_tem = true;
+    s_recebido_em = time(NULL);
+    s_recebido_us = persistir ? 0 : -1;
+    xSemaphoreGive(s_lock);
+    if (persistir && json) persist_save(CACHE, json);
+}
+
+bool habitat_injetar(const char *json)
+{
+    hab_resumo_t r;
+    if (!habitat_ler(json, &r)) return false;
+    guardar(&r, true, json);
+    return true;
+}
+
+void habitat_esquecer(void)
+{
+    if (!s_lock) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_tem = false;
+    xSemaphoreGive(s_lock);
+}
+
+orbit_estado_t habitat_obter(hab_resumo_t *saida, time_t *recebido_em)
+{
+    if (!s_lock) return ORBIT_NUNCA;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    orbit_estado_t e = ORBIT_NUNCA;
+    if (s_tem) {
+        if (saida) *saida = s_resumo;
+        if (recebido_em) *recebido_em = s_recebido_em;
+        // Cache lido no boot (s_recebido_us < 0) nunca vale como atual.
+        bool velho = s_recebido_us < 0 || time(NULL) - s_recebido_em > HAB_VALIDADE_S;
+        e = velho ? ORBIT_DESATUALIZADO : ORBIT_ATUAL;
+    }
+    xSemaphoreGive(s_lock);
+    return e;
+}
+
+void habitat_iniciar(void)
+{
+    if (!s_lock) s_lock = xSemaphoreCreateMutex();
+    char *cache = persist_load(CACHE, MAX_BYTES + 1, NULL);
+    if (!cache) return;
+    hab_resumo_t r;
+    if (habitat_ler(cache, &r)) {
+        guardar(&r, false, NULL);
+        s_recebido_em = r.gerado;
+        ESP_LOGI(TAG, "cache-habitat lido (desatualizado até chegar um resumo novo)");
+    }
+    free(cache);
+}
+
+// ---------- Casa Viva ----------
+
+static void trocar(casa_morador_t *m, casa_fase_t f, int64_t agora)
+{
+    m->fase = f;
+    m->desde_ms = agora;
+}
+
+void casa_passo(casa_morador_t *m, int trabalhando, int atencao, int64_t agora)
+{
+    if (atencao != HAB_AUSENTE) m->janela = atencao == 1;
+    int64_t t = agora - m->desde_ms;
+    bool trab = trabalhando == 1;
+    switch (m->fase) {
+    case CASA_EM_CASA:
+        if (trab) trocar(m, CASA_SAINDO, agora);
+        break;
+    case CASA_SAINDO:
+        if (t >= CASA_SAIDA_MS) trocar(m, trab ? CASA_TRABALHANDO : CASA_COMEMORANDO, agora);
+        break;
+    case CASA_TRABALHANDO:
+        if (trabalhando == 0) trocar(m, CASA_COMEMORANDO, agora);  // ausente não conclui nada
+        break;
+    case CASA_COMEMORANDO:
+        if (t >= CASA_FESTA_MS) trocar(m, CASA_VOLTANDO, agora);
+        break;
+    case CASA_VOLTANDO:
+        if (t >= CASA_VOLTA_MS) trocar(m, trab ? CASA_SAINDO : CASA_EM_CASA, agora);
+        break;
+    }
+}
+
+int casa_cena(const casa_morador_t m[HAB_N])
+{
+    int c = 0;
+    for (int i = 0; i < HAB_N; i++) if (m[i].fase != CASA_EM_CASA) c |= 1 << i;
+    return c;
+}
+
+void casa_cena_nome(int cena, char out[4])
+{
+    out[0] = cena & 1 ? '1' : '0';
+    out[1] = cena & 2 ? '1' : '0';
+    out[2] = cena & 4 ? '1' : '0';
+    out[3] = 0;
+}

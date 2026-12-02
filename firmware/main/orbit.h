@@ -28,6 +28,9 @@ typedef struct {
 
 typedef enum { ORBIT_NUNCA, ORBIT_ATUAL, ORBIT_DESATUALIZADO } orbit_estado_t;
 
+// ISO 8601 UTC "AAAA-MM-DDTHH:MM:SSZ" -> time_t (usado também pelo habitat.c).
+bool orbit_horario_z(const char *s, time_t *saida);
+
 // Valida e lê o JSON do contrato. Recusa o payload inteiro com qualquer campo fora da lista.
 bool orbit_ler(const char *json, orbit_resumo_t *saida);
 

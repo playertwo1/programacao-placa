@@ -15,12 +15,16 @@ Volta ao [índice](../DOIS-FIRMWARES.md). Fonte: [Plano v0.1](PLANO-v0.1.md), se
 - F1.3 Regra do alarme vencido durante o reinício: toca uma vez no firmware que subir, nunca duas. Marcar "tocado" antes de reiniciar.
 - **CPF1:** criar tarefas e alarmes num alvo, gravar o outro alvo pela USB na bancada e conferir tudo igual; alarme vencido durante a troca toca uma vez.
 
+> **Andamento F1 (02/12/2026):** F1.1 feito para tarefas e alarmes: os arquivos passam a levar `"v":1` (`PERSIST_FORMATO` em `persist.h`). Arquivo com versão maior é lido, mas o firmware não grava por cima (log "leitura só"). Provado no simulador: `alarms.json` com `"v":2` ficou byte a byte igual depois de criar um alarme; com `"v":1` voltou a gravar. Configurações ficam no NVS e ainda não têm versão. F1.2: o cache do Orbit já é `cache-orbit`; o do Habitat nasce como `cache-habitat` (H1.3) e o do Lumen (`max-tracker`) continua como está, cada firmware só lê o seu. F1.3 (alarme vencido na troca) depende do F4 e de teste na placa.
+
 ## F2 — Mapa de partições (sem gravar a placa em uso)
 - F2.1 Candidato: `nvs` e `phy_init` nos mesmos offsets; `otadata`; `ota_0` 4 MiB (Trabalho) e `ota_1` 4 MiB (Programação); `storage` FAT 7 MiB e `coredump` 512 KiB nos mesmos offsets e tamanhos de hoje. Conferir se FAT e coredump podem ficar no lugar (hoje vêm depois de `factory` de 8 MiB, então o espaço dos apps cabe na mesma faixa).
 - F2.2 Gerar o mapa com `gen_esp32part.py`, conferir alinhamento de 64 KiB e que nenhum offset de dado mudou.
 - F2.3 Medir os dois `.bin` de uso com `esp_idf_size`; exigir pelo menos 25% de folga em cada slot de 4 MiB (sem voz, D7; a arte da Casa Viva conta no tamanho).
 - F2.4 Desligar a atualização automática padrão que grava "o próximo slot": cada slot só é gravado por procedimento explícito pela USB.
 - **CPF2:** mapa gerado e comparado com o atual, tabela de tamanhos e folgas registrada.
+
+> **Andamento F2 (02/12/2026):** mapa candidato em `firmware/partitions-dois-firmwares.csv` (`nvs`, `phy_init`, `storage` e `coredump` nos mesmos offsets e tamanhos de hoje; `otadata` 8 KiB em 0x10000; `ota_0` 0x20000 e `ota_1` 0x410000, cada um com 0x3F0000 = 4032 KiB). Gerado e relido com `gen_esp32part.py` sem erro; alinhamento de 64 KiB conferido. Folga medida: trabalho 52,9% e programação 52,3% do slot (mínimo exigido 25%). `firmware/sdkconfig.particoes` aponta o build para esse mapa; o `partitions.csv` atual não mudou e nada foi gravado na placa. O build de teste com o mapa novo está em `build/ota-trabalho`. F2.4: nenhum código atual faz OTA automático; só o procedimento explícito do F4 gravará um slot.
 
 ## F3 — Backup e restauração
 - F3.1 Ler a flash inteira (bootloader, tabela, NVS, FAT, app) com `esptool read_flash`, guardar fora do git com SHA-256.

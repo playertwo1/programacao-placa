@@ -86,12 +86,16 @@ static void make_uid(char *out, size_t len)
     snprintf(out, len, "esp-%08lx%08lx", (unsigned long)esp_random(), (unsigned long)esp_random());
 }
 
+static bool s_formato_novo = false;  // arquivo de versão maior: não gravar por cima (F1.1)
+
 static void on_save_timer(void)
 {
+    if (s_formato_novo) return;
     cJSON *root = cJSON_CreateObject();
     if (!root) return;
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    cJSON_AddNumberToObject(root, "v", PERSIST_FORMATO);
     cJSON_AddNumberToObject(root, "next", (double)s_next_id);
     cJSON *arr = cJSON_AddArrayToObject(root, "items");
     for (int i = 0; i < s_count; i++) {
@@ -134,6 +138,9 @@ static void load_tasks_json(const char *json, bool *need_save)
 {
     cJSON *root = cJSON_Parse(json);
     if (!root) return;
+    cJSON *ver = cJSON_GetObjectItem(root, "v");
+    s_formato_novo = cJSON_IsNumber(ver) && ver->valueint > PERSIST_FORMATO;
+    if (s_formato_novo) ESP_LOGW(TAG, "tasks.json é do formato %d (este firmware entende %d): leitura só", ver->valueint, PERSIST_FORMATO);
     cJSON *nxt = cJSON_GetObjectItem(root, "next");
     if (cJSON_IsNumber(nxt) && nxt->valuedouble >= 1) {
         s_next_id = (uint32_t)nxt->valuedouble;

@@ -159,12 +159,16 @@ static void format_repeat(const alarm_item_t *a, char *out, size_t len)
     }
 }
 
+static bool s_formato_novo = false;  // arquivo de versão maior: não gravar por cima (F1.1)
+
 static void on_save_timer(void)
 {
+    if (s_formato_novo) return;
     cJSON *root = cJSON_CreateObject();
     if (!root) return;
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    cJSON_AddNumberToObject(root, "v", PERSIST_FORMATO);
     cJSON_AddNumberToObject(root, "next", (double)s_next_id);
     cJSON_AddNumberToObject(root, "snooze_sec", s_snooze_duration_sec);
     // Sem hora válida (relógio ainda não sincronizado), preserva o saved_time anterior em vez de gravar lixo
@@ -222,6 +226,9 @@ void alarms_init(void)
     if (json) {
         cJSON *root = cJSON_Parse(json);
         if (root) {
+            cJSON *ver = cJSON_GetObjectItem(root, "v");
+            s_formato_novo = cJSON_IsNumber(ver) && ver->valueint > PERSIST_FORMATO;
+            if (s_formato_novo) ESP_LOGW(TAG, "alarms.json é do formato %d (este firmware entende %d): leitura só", ver->valueint, PERSIST_FORMATO);
             cJSON *nxt = cJSON_GetObjectItem(root, "next");
             if (cJSON_IsNumber(nxt) && nxt->valuedouble >= 1) {
                 s_next_id = (uint32_t)nxt->valuedouble;

@@ -36,6 +36,11 @@ typedef struct {
 void persist_debounce_init(persist_debounce_t *d, const char *name, void (*cb)(void));
 void persist_debounce_kick(persist_debounce_t *d);
 
+// F1.1: formato versionado dos arquivos de tarefas e alarmes, lidos pelos dois firmwares.
+// Gravamos "v":PERSIST_FORMATO. Se o arquivo vier com versão MAIOR (gravado por um firmware mais novo),
+// este firmware lê o que entende e NÃO grava por cima: o arquivo fica como está.
+#define PERSIST_FORMATO 1
+
 #ifdef __cplusplus
 }
 #endif

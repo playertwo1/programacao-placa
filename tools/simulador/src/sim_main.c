@@ -14,6 +14,8 @@
 #include "harness.h"
 #include "historico_agentes.h"
 #include "hub.h"
+#include "habitat.h"
+#include "casa_ui.h"
 #include "nav.h"
 #include "notif_ui.h"
 #include "orbit.h"
@@ -230,6 +232,55 @@ static int orbit_teste(void)
     return falhas;
 }
 
+// Casa Viva: leitor do habitat.summary contra as fixtures e máquina de estados com um dia sintético.
+static int habitat_teste(void)
+{
+    static const char *const pastas[2] = {"../../tools/fixtures/habitat_summary", "../../tools/fixtures/habitat_summary/invalidos"};
+    int falhas = 0;
+    for (int v = 0; v < 2; v++) {
+        char padrao[260];
+        snprintf(padrao, sizeof padrao, "%s/*.json", pastas[v]);
+        WIN32_FIND_DATAA fd;
+        HANDLE h = FindFirstFileA(padrao, &fd);
+        if (h == INVALID_HANDLE_VALUE) { printf("ERR pasta %s\n", pastas[v]); return 1; }
+        do {
+            char caminho[300], json[2048];
+            snprintf(caminho, sizeof caminho, "%s/%s", pastas[v], fd.cFileName);
+            FILE *f = fopen(caminho, "rb");
+            if (!f) { falhas++; continue; }
+            size_t n = fread(json, 1, sizeof json - 1, f);
+            fclose(f);
+            json[n] = 0;
+            hab_resumo_t r;
+            bool aceito = habitat_ler(json, &r);
+            bool certo = v == 0 ? aceito : !aceito;
+            printf("%s %s %s\n", certo ? "OK  " : "FALHA", v == 0 ? "valido  " : "invalido", fd.cFileName);
+            falhas += !certo;
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    // Máquina: casa -> saindo -> trabalhando -> comemorando -> voltando -> casa; ausente não muda nada.
+    casa_morador_t m = {0};
+    struct { int64_t t; int trab; casa_fase_t esperado; } passos[] = {
+        {0, 0, CASA_EM_CASA}, {100, 1, CASA_SAINDO}, {1700, 1, CASA_TRABALHANDO}, {5000, HAB_AUSENTE, CASA_TRABALHANDO},
+        {6000, 0, CASA_COMEMORANDO}, {9100, 0, CASA_VOLTANDO}, {10700, 0, CASA_EM_CASA}};
+    for (unsigned i = 0; i < sizeof passos / sizeof passos[0]; i++) {
+        casa_passo(&m, passos[i].trab, HAB_AUSENTE, passos[i].t);
+        bool certo = m.fase == passos[i].esperado;
+        printf("%s casa t=%lld fase=%d esperado=%d\n", certo ? "OK  " : "FALHA", (long long)passos[i].t, m.fase, passos[i].esperado);
+        falhas += !certo;
+    }
+    casa_morador_t tres[HAB_N] = {{CASA_TRABALHANDO, 0, false}, {CASA_EM_CASA, 0, false}, {CASA_SAINDO, 0, false}};
+    char nome[4];
+    casa_cena_nome(casa_cena(tres), nome);
+    bool certo = !strcmp(nome, "101");
+    printf("%s cena %s (esperado 101)\n", certo ? "OK  " : "FALHA", nome);
+    falhas += !certo;
+    printf("%s\n", falhas ? "habitat_teste: FALHOU" : "habitat_teste: tudo certo");
+    fflush(stdout);
+    return falhas;
+}
+
 // Linhas na entrada padrão: "tecla X", "snap arquivo.bmp", "esperar ms", "sair".
 static void *console_thread(void *arg)
 {
@@ -279,6 +330,33 @@ static void *console_thread(void *arg)
             m.type = SDL_MOUSEBUTTONUP; m.button.state = SDL_RELEASED; SDL_PushEvent(&m);
         } else if (!strncmp(l, "orbit_concluir ", 15)) {
             orbit_tarefa_concluir((uint32_t)atoi(l + 15));
+        } else if (!strcmp(l, "habitat_teste")) {
+            habitat_teste();
+        } else if (!strncmp(l, "habitat ", 8)) {  // "habitat nome-da-fixture": injeta o resumo (sem .json)
+            char caminho[300], json[2048], nm[100];
+            snprintf(nm, sizeof nm, "%s", l + 8);
+            nm[strcspn(nm, "\r\n")] = 0;
+            snprintf(caminho, sizeof caminho, "../../tools/fixtures/habitat_summary/%s.json", nm);
+            FILE *f = fopen(caminho, "rb");
+            if (f) {
+                size_t n = fread(json, 1, sizeof json - 1, f);
+                fclose(f);
+                json[n] = 0;
+                // a hora do resumo vira "agora" para ele valer como atual
+                time_t agora = time(NULL);
+                struct tm g;
+                gmtime_s(&g, &agora);
+                char iso[24];
+                strftime(iso, sizeof iso, "%Y-%m-%dT%H:%M:%SZ", &g);
+                char *p = strstr(json, "2026-12-02T17:42:00Z");
+                if (p) memcpy(p, iso, 20);
+                printf("%s habitat %s\n", habitat_injetar(json) ? "OK" : "ERR", nm);
+            } else printf("ERR fixture %s\n", nm);
+            fflush(stdout);
+        } else if (!strcmp(l, "casa")) {
+            pthread_mutex_lock(&s_lv_lock);
+            if (casa_ui_is_open()) casa_ui_close(); else casa_ui_open();
+            pthread_mutex_unlock(&s_lv_lock);
         } else if (!strcmp(l, "orbit_teste")) {
             orbit_teste();
         } else if (!strcmp(l, "sair")) {

@@ -11,8 +11,8 @@ Este arquivo é só um índice. Para trabalhar numa fase, leia apenas o document
 | Fase | Resultado | Checkpoint | Estado | Documento |
 |---|---|---|---|---|
 | F0 | Núcleo comum e dois alvos de build, sem mudar o que a placa faz hoje | CPF0 | Em andamento (F0.2 e F0.3 feitos: os dois alvos compilam; falta F0.1, separar `bento_core`, e a prova na `COM7`) | [Fundação](dois-firmwares/F-FUNDACAO.md) |
-| F1 | Formato único de tarefas, alarmes e configurações, com versão; caches separados por firmware | CPF1 | Não iniciada | [Fundação](dois-firmwares/F-FUNDACAO.md) |
-| F2 | Novo mapa de partições validado e tamanhos medidos, sem gravar a placa em uso | CPF2 | Não iniciada | [Fundação](dois-firmwares/F-FUNDACAO.md) |
+| F1 | Formato único de tarefas, alarmes e configurações, com versão; caches separados por firmware | CPF1 | Em andamento (F1.1 feito e provado no simulador; falta teste de troca na placa) | [Fundação](dois-firmwares/F-FUNDACAO.md) |
+| F2 | Novo mapa de partições validado e tamanhos medidos, sem gravar a placa em uso | CPF2 | Em andamento (mapa gerado e medido; falta só a revisão do Rafael antes do F3) | [Fundação](dois-firmwares/F-FUNDACAO.md) |
 | F3 | Backup completo, restauração provada e autorização para mexer na placa | CPF3 | Não iniciada | [Fundação](dois-firmwares/F-FUNDACAO.md) |
 | F4 | Troca por Configurações, autoteste e retorno automático; 5 ciclos A → B → A com e sem rede | CPF4 | Não iniciada | [Fundação](dois-firmwares/F-FUNDACAO.md) |
 | O1 | Contrato do resumo do Orbit para a placa (só contagens), com fixture | CPO1 | Concluída (contrato aprovado) | [Trabalho / Orbit](dois-firmwares/O-ORBIT.md) |
@@ -21,8 +21,8 @@ Este arquivo é só um índice. Para trabalhar numa fase, leia apenas o document
 | O4 | Telas do firmware Trabalho com fixture e depois com dado real | CPO4 | Em andamento (telas, bipe D12 e alarme prontos; falta F0) | [Trabalho / Orbit](dois-firmwares/O-ORBIT.md) |
 | O5 | Tarefas do Trabalho vêm do Meu Dia do Orbit (D4; depende da C2 do Orbit) | CPO5 | Em andamento (concluir e adiar funcionam; falta teste na placa) | [Trabalho / Orbit](dois-firmwares/O-ORBIT.md) |
 | O6 | Aceite real: um dia de trabalho usando só o firmware Trabalho | CPO6 | Não iniciada | [Trabalho / Orbit](dois-firmwares/O-ORBIT.md) |
-| H1 | Placa lê o Habitat direto por um acesso só leitura novo no Habitat (D5) | CPH1 | Não iniciada | [Programação / Habitat](dois-firmwares/H-HABITAT.md) |
-| H2 | Casa Viva: 8 cenas, artes atuais dos moradores, entrar, trabalhar, comemorar e voltar | CPH2 | Não iniciada | [Programação / Habitat](dois-firmwares/H-HABITAT.md) |
+| H1 | Placa lê o Habitat direto por um acesso só leitura novo no Habitat (D5) | CPH1 | Em andamento (contrato `habitat.summary` v1, leitor e cache na placa prontos; falta o acesso no repositório do Habitat) | [Programação / Habitat](dois-firmwares/H-HABITAT.md) |
+| H2 | Casa Viva: 8 cenas, artes atuais dos moradores, entrar, trabalhar, comemorar e voltar | CPH2 | Em andamento (máquina de estados e cenas 000–111 com formas simples, provadas no simulador; faltam as artes convertidas, H2.1, e a medição de FPS na placa) | [Programação / Habitat](dois-firmwares/H-HABITAT.md) |
 | H3 | Telas existentes ligadas à Casa Viva: Agentes, NEEDS YOU, Uso, histórico e avisos de conclusão | CPH3 | Não iniciada | [Programação / Habitat](dois-firmwares/H-HABITAT.md) |
 | H4 | Tela Saúde: ganchos, ligação com o PC e hora da última atualização | CPH4 | Não iniciada | [Programação / Habitat](dois-firmwares/H-HABITAT.md) |
 | H5 | Aceite real com Claude Code, Codex e Antigravity de verdade | CPH5 | Não iniciada | [Programação / Habitat](dois-firmwares/H-HABITAT.md) |
