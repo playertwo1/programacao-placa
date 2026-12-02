@@ -26,12 +26,34 @@
 void firmware_app_main(void);  // app_main() do firmware, renomeado na compilação
 extern int sim_botao_lateral, sim_botao_boot;
 extern bool sim_pc_ligado;
-extern bool sim_orbit_falha_envio, sim_orbit_falha_geracao;
+extern int sim_orbit_envio_modo;
+extern bool sim_orbit_falha_geracao;
 void sim_fixtures_gravar_agenda(void);
 
 static pthread_mutex_t s_lv_lock;
 static lv_display_t *s_disp;
 static lv_indev_t *s_mouse;
+static lv_indev_read_cb_t s_sdl_read;
+static volatile bool s_vt_down;
+static volatile int s_vt_x, s_vt_y, s_vt_rel;
+
+static void sim_mouse_read(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    if (s_vt_down) {
+        data->point.x = s_vt_x;
+        data->point.y = s_vt_y;
+        data->state = LV_INDEV_STATE_PRESSED;
+        return;
+    }
+    if (s_vt_rel > 0) {
+        s_vt_rel--;
+        data->point.x = s_vt_x;
+        data->point.y = s_vt_y;
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
+    if (s_sdl_read) s_sdl_read(indev, data);
+}
 
 // ---- "BSP" ----
 lv_display_t *bsp_display_start_with_config(const bsp_display_cfg_t *c)
@@ -40,6 +62,9 @@ lv_display_t *bsp_display_start_with_config(const bsp_display_cfg_t *c)
     s_disp = lv_sdl_window_create(BSP_LCD_H_RES, BSP_LCD_V_RES);
     lv_sdl_window_set_title(s_disp, "Bento — simulador do firmware");
     s_mouse = lv_sdl_mouse_create();
+    s_sdl_read = lv_indev_get_read_cb(s_mouse);
+    lv_indev_set_read_cb(s_mouse, sim_mouse_read);
+    lv_indev_set_mode(s_mouse, LV_INDEV_MODE_TIMER);
     return s_disp;
 }
 lv_indev_t *bsp_display_get_input_dev(void) { return s_mouse; }
@@ -353,15 +378,13 @@ static void *console_thread(void *arg)
                 alarms_add(h, m, 0x7F, rot);
                 pthread_mutex_unlock(&s_lv_lock);
             }
-        } else if (!strncmp(l, "toque ", 6)) {  // "toque X Y": clique do mouse na janela
+        } else if (!strncmp(l, "toque ", 6)) {  // "toque X Y": toque virtual na tela LVGL
             int x = 0, y = 0;
             sscanf(l + 6, "%d %d", &x, &y);
-            SDL_Event m;
-            memset(&m, 0, sizeof m);
-            m.motion.windowID = 1; m.button.windowID = 1; m.type = SDL_MOUSEMOTION; m.motion.x = x; m.motion.y = y; SDL_PushEvent(&m);
-            m.type = SDL_MOUSEBUTTONDOWN; m.button.button = SDL_BUTTON_LEFT; m.button.state = SDL_PRESSED; m.button.x = x; m.button.y = y; SDL_PushEvent(&m);
-            Sleep(80);
-            m.type = SDL_MOUSEBUTTONUP; m.button.state = SDL_RELEASED; SDL_PushEvent(&m);
+            s_vt_x = x; s_vt_y = y; s_vt_down = true;
+            Sleep(90);
+            s_vt_rel = 2; s_vt_down = false;
+            Sleep(60);
         } else if (!strncmp(l, "orbit_concluir ", 15)) {
             orbit_tarefa_concluir((uint32_t)atoi(l + 15));
         } else if (!strcmp(l, "habitat_teste")) {
@@ -425,8 +448,13 @@ static void *console_thread(void *arg)
             pthread_mutex_lock(&s_lv_lock);
             trabalho_ui_rolar(atoi(l + 6));
             pthread_mutex_unlock(&s_lv_lock);
-        } else if (!strncmp(l, "orbit_falha_envio ", 18)) {  // 1 = o envio para aprovação falha ("Não enviado")
-            sim_orbit_falha_envio = atoi(l + 18) != 0;
+        } else if (!strncmp(l, "orbit_falha_envio ", 18)) {  // 0 = enviado, 1 = "Não enviado", 2 = "Envio incerto" (D74)
+            sim_orbit_envio_modo = atoi(l + 18);
+        } else if (!strcmp(l, "sha_teste")) {  // SHA-256 de "abc" = ba7816bf8f01cfea...
+            char sh[17];
+            orbit_resp_sha("abc", sh);
+            printf("%s sha_teste %s\n", !strcmp(sh, "ba7816bf8f01cfea") ? "OK" : "ERR", sh);
+            fflush(stdout);
         } else if (!strncmp(l, "orbit_falha_geracao ", 20)) {  // 1 = a IA falha ao gerar o rascunho
             sim_orbit_falha_geracao = atoi(l + 20) != 0;
         } else if (!strcmp(l, "orbit_teste")) {

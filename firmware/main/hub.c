@@ -1726,6 +1726,20 @@ static lv_obj_t *envoltorio_linha(lv_obj_t *lista, int altura)
     return w;
 }
 
+#ifdef CONFIG_APP_PROGRAMACAO
+#define HUB_PRESSED_BG  0x302638
+#define HUB_SLOT_VAZIO  0x302638
+#define HUB_SEM_USO_BG  0x141318
+#define HUB_ATTN_BG     0x24232A
+#define HUB_ATTN_BORDA  COL_AMBER
+#else
+#define HUB_PRESSED_BG  0x2C2A27
+#define HUB_SLOT_VAZIO  0x2B2A28
+#define HUB_SEM_USO_BG  0x141413
+#define HUB_ATTN_BG     0x21190F
+#define HUB_ATTN_BORDA  0x604622
+#endif
+
 static lv_obj_t *cartao_base(lv_obj_t *pai, int y, int altura, uint32_t fundo, uint32_t borda, lv_event_cb_t cb, void *dados)
 {
     lv_obj_t *c = lv_obj_create(pai);
@@ -1737,7 +1751,7 @@ static lv_obj_t *cartao_base(lv_obj_t *pai, int y, int altura, uint32_t fundo, u
     lv_obj_set_style_bg_opa(c, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(c, 1, 0);
     lv_obj_set_style_border_color(c, lv_color_hex(borda), 0);
-    lv_obj_set_style_bg_color(c, lv_color_hex(0x2C2A27), LV_STATE_PRESSED);
+    lv_obj_set_style_bg_color(c, lv_color_hex(HUB_PRESSED_BG), LV_STATE_PRESSED);
     lv_obj_set_scrollable(c, false);
     lv_obj_set_clickable(c, true);
     lv_obj_set_ext_click_area(c, 3);
@@ -1778,7 +1792,7 @@ static void linha_job(lv_obj_t *lista, const status_job_t *j, unsigned indice, b
 static void cartao_pedido(lv_obj_t *lista, const agentes_vista_t *v)
 {
     lv_obj_t *w = envoltorio_linha(lista, 104);
-    lv_obj_t *c = cartao_base(w, 0, 96, 0x21190F, 0x604622, ao_pedido_agentes, NULL);
+    lv_obj_t *c = cartao_base(w, 0, 96, HUB_ATTN_BG, HUB_ATTN_BORDA, ao_pedido_agentes, NULL);
     lv_obj_set_ext_click_area(c, 0);
     lv_obj_set_pos(ui_label(c, &font_inter_24, COL_AMBER, "Precisa de você"), 16, 12);
     char prazo[16];
@@ -1862,7 +1876,7 @@ static void ao_pedido_habitat(lv_event_t *e)
 static void cartao_pedido_habitat(lv_obj_t *lista, int prov)
 {
     lv_obj_t *w = envoltorio_linha(lista, 104);
-    lv_obj_t *c = cartao_base(w, 0, 96, 0x21190F, 0x604622, ao_pedido_habitat, (void *)(intptr_t)prov);
+    lv_obj_t *c = cartao_base(w, 0, 96, HUB_ATTN_BG, HUB_ATTN_BORDA, ao_pedido_habitat, (void *)(intptr_t)prov);
     lv_obj_set_ext_click_area(c, 0);
     char tit[40];
     snprintf(tit, sizeof(tit), "%s · Precisa de você", NOME_AGENTE[prov < AGENTES ? prov : 0]);
@@ -2298,7 +2312,7 @@ static void barra_modulos(lv_obj_t *card, int pct, int y, uint32_t cor)
         lv_obj_set_pos(m, 16 + i * 10, y);
         lv_obj_set_style_radius(m, 2, 0);
         lv_obj_set_style_bg_opa(m, LV_OPA_COVER, 0);
-        lv_obj_set_style_bg_color(m, lv_color_hex(i < cheios ? preenchido : 0x2B2A28), 0);
+        lv_obj_set_style_bg_color(m, lv_color_hex(i < cheios ? preenchido : HUB_SLOT_VAZIO), 0);
     }
 }
 
@@ -2382,7 +2396,7 @@ static void cartao_uso(lv_obj_t *pai, int y, unsigned provedor, bool tocavel, bo
     lv_obj_set_style_border_width(card, 1, 0);
     lv_obj_set_style_border_color(card, lv_color_hex(COL_DIVIDER), 0);
     if (tocavel) {
-        lv_obj_set_style_bg_color(card, lv_color_hex(0x2C2A27), LV_STATE_PRESSED);
+        lv_obj_set_style_bg_color(card, lv_color_hex(HUB_PRESSED_BG), LV_STATE_PRESSED);
         lv_obj_set_clickable(card, true);
         lv_obj_add_event_cb(card, ao_toque_cartao_uso, LV_EVENT_CLICKED, (void *)(uintptr_t)provedor);
         lv_obj_t *ch = ui_label(card, &font_inter_20, cor, LV_SYMBOL_RIGHT);
@@ -2537,10 +2551,10 @@ static lv_color_t cor_do_dia(dia_historico_t dia, bool codex)
     const uint32_t base = cor_provedor_hist(codex);
     const uint32_t fraco = codex ? 0x3C3057 : 0x543019;
     if (dia.pico < 0) {
-        if (dia.atividade < 0) return lv_color_hex(0x2B2A28);       // sem dado
-        return lv_color_hex(dia.atividade == 0 ? 0x141413 : fraco);  // sem uso / atividade sem pico
+        if (dia.atividade < 0) return lv_color_hex(HUB_SLOT_VAZIO);       // sem dado
+        return lv_color_hex(dia.atividade == 0 ? HUB_SEM_USO_BG : fraco);  // sem uso / atividade sem pico
     }
-    if (dia.pico == 0) return lv_color_hex(0x141413);
+    if (dia.pico == 0) return lv_color_hex(HUB_SEM_USO_BG);
     if (dia.pico >= 100) return lv_color_hex(COL_RED);
     return lv_color_mix(lv_color_hex(base), lv_color_hex(fraco), (uint8_t)(dia.pico * 255 / 100));
 }
@@ -2598,7 +2612,7 @@ static void aba_historico(bool codex, bool ativa)
     lv_obj_set_size(linha, 206, ativa ? 2 : 1);
     lv_obj_set_pos(linha, 0, 58);
     lv_obj_set_style_bg_opa(linha, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(linha, lv_color_hex(ativa ? cor_provedor_hist(codex) : 0x4A4743), 0);
+    lv_obj_set_style_bg_color(linha, lv_color_hex(ativa ? cor_provedor_hist(codex) : COL_DIVIDER), 0);
 }
 
 static void legenda_historico(void)
@@ -2611,7 +2625,7 @@ static void legenda_historico(void)
     lv_obj_set_clickable(alvo, true);
     lv_obj_add_event_cb(alvo, ao_mapa_historico, LV_EVENT_CLICKED, NULL);
     static const char *const textos[] = {"0% · sem uso", "Parcial", "100% · no máximo", "Sem dado"};
-    const uint32_t cores[] = {0x141413, cor_provedor_hist(s_historico_codex), COL_RED, 0x2B2A28};
+    const uint32_t cores[] = {HUB_SEM_USO_BG, cor_provedor_hist(s_historico_codex), COL_RED, HUB_SLOT_VAZIO};
     for (int i = 0; i < 4; i++) {
         int y = 5 + i * 52;
         lv_obj_t *q = lv_obj_create(alvo);
@@ -2624,7 +2638,7 @@ static void legenda_historico(void)
         lv_obj_set_style_bg_color(q, lv_color_hex(cores[i]), 0);
         if (i == 0) {
             lv_obj_set_style_border_width(q, 1, 0);
-            lv_obj_set_style_border_color(q, lv_color_hex(0x4A4743), 0);
+            lv_obj_set_style_border_color(q, lv_color_hex(COL_DIVIDER), 0);
         }
         lv_obj_set_pos(ui_label(alvo, &font_inter_24, COL_IVORY, textos[i]), 36, y);
     }

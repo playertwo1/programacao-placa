@@ -42,6 +42,8 @@ static lv_timer_t *s_timer;
 static int s_cena;
 static bool s_embutida;
 static int64_t s_ultimo_tick_ms;
+static casa_artes_estado_t s_ultimo_est;
+static bool s_quadro_estatico_ok;
 
 static int lerp(int a, int b, int64_t t, int64_t dur)
 {
@@ -259,10 +261,29 @@ void casa_ui_tick(void)
     s_estado_iniciado = true;
     s_cena = casa_cena(s_m);
 
-    casa_artes_estado_t est;
-    preencher_estado_artes(&est, agora, e);
-    if (casa_artes_desenhar(&est, agora)) {
-        lv_obj_invalidate(s_img);
+    bool visivel = !s_embutida || (nav_current() == NAV_DESCANSO && !nav_in_detail());
+    if (!visivel) {
+        s_quadro_estatico_ok = false;
+        s_ultimo_tick_ms = 0;
+    } else {
+        casa_artes_estado_t est;
+        preencher_estado_artes(&est, agora, e);
+        // Economia total em repouso (000): se não há movimento/fumaça/ajudantes e o estado
+        // visual é idêntico ao quadro anterior, não recompõe nem invalida o canvas.
+        bool animando = est.fumaca;
+        for (int i = 0; i < HAB_N; i++) {
+            if (s_m[i].fase != CASA_EM_CASA || est.mor[i].ajudantes > 0) {
+                animando = true;
+                break;
+            }
+        }
+        if (animando || !s_quadro_estatico_ok || memcmp(&est, &s_ultimo_est, sizeof est) != 0) {
+            if (casa_artes_desenhar(&est, agora)) {
+                lv_obj_invalidate(s_img);
+                s_ultimo_est = est;
+                s_quadro_estatico_ok = !animando;
+            }
+        }
     }
 
     if (s_toast && s_toast_lbl) {
@@ -308,6 +329,7 @@ static void construir(lv_obj_t *pai, bool embutida)
     s_estado_iniciado = false;
     s_toast_prov = -1;
     s_ultimo_tick_ms = 0;
+    s_quadro_estatico_ok = false;
 
     int64_t agora = esp_timer_get_time() / 1000;
     for (int i = 0; i < HAB_N; i++) s_m[i].desde_ms = agora;
@@ -450,6 +472,7 @@ void casa_ui_close(void)
     memset(s_pil_dot, 0, sizeof s_pil_dot);
     memset(s_pil_lbl, 0, sizeof s_pil_lbl);
     s_embutida = false;
+    s_quadro_estatico_ok = false;
 }
 
 bool casa_ui_is_open(void) { return s_painel != NULL; }

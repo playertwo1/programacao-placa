@@ -1294,7 +1294,12 @@ static void render_list(void)
         lv_obj_set_width(e1, 432);
         lv_obj_set_style_text_align(e1, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_pos(e1, 24, 297);
-        lv_obj_t *e2 = ui_label(s_panel, &font_inter_24, COL_MUTED, "Diga “anota…”");
+#if defined(CONFIG_APP_PROGRAMACAO) || defined(CONFIG_APP_TRABALHO)
+        const char *dica = "Nenhuma tarefa na placa";
+#else
+        const char *dica = "Diga “anota…”";
+#endif
+        lv_obj_t *e2 = ui_label(s_panel, &font_inter_24, COL_MUTED, dica);
         lv_obj_set_width(e2, 432);
         lv_obj_set_style_text_align(e2, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_pos(e2, 24, 335);

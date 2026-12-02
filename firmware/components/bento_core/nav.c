@@ -8,6 +8,7 @@
 // nav_goto() apenas esvazia a pilha de "voltar" sem chamar nada.
 #include "nav.h"
 #include "descanso_eco.h"
+#include "ui_common.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -123,7 +124,7 @@ static void edge_feedback(bool right_edge)
     lv_obj_set_size(s_edge, 4, 64);
     lv_obj_set_pos(s_edge, right_edge ? 476 : 0, 208);
     lv_obj_set_style_radius(s_edge, 2, 0);
-    lv_obj_set_style_bg_color(s_edge, lv_color_hex(0xF3EEE6), 0);
+    lv_obj_set_style_bg_color(s_edge, lv_color_hex(COL_IVORY), 0);
     lv_obj_set_style_bg_opa(s_edge, LV_OPA_COVER, 0);
     lv_obj_remove_flag(s_edge, LV_OBJ_FLAG_CLICKABLE);
     lv_timer_t *t = lv_timer_create(edge_timer_cb, EDGE_MS, NULL);
@@ -267,7 +268,7 @@ lv_obj_t *nav_dots_create(lv_obj_t *parent, nav_page_t p, bool on_light)
             lv_obj_set_style_bg_color(d, lv_color_hex(0x34252B), 0);
             lv_obj_set_style_bg_opa(d, atual ? LV_OPA_COVER : LV_OPA_20, 0);
         } else {
-            lv_obj_set_style_bg_color(d, lv_color_hex(atual ? 0xF3EEE6 : 0xAAA6A0), 0);
+            lv_obj_set_style_bg_color(d, lv_color_hex(atual ? COL_IVORY : COL_MUTED), 0);
             lv_obj_set_style_bg_opa(d, LV_OPA_COVER, 0);
         }
     }
