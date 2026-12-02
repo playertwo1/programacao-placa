@@ -6,6 +6,7 @@
 
 #include "cJSON.h"
 #include "audio.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -30,11 +31,17 @@ static bool s_tem;
 static time_t s_recebido_em;
 static int64_t s_recebido_us;
 static char s_url[160], s_chave[96];  // s_url é a base: as rotas /api/device/* saem dela
-static orbit_tarefas_t s_tarefas;
+static orbit_tarefas_t *s_tarefas;  // PSRAM: 40 tarefas não cabem na RAM interna estática
 static bool s_tem_tarefas;
 static time_t s_tarefas_em;
 static int64_t s_tarefas_us;
-#define MAX_TAREFAS_BYTES 2560
+static orbit_mensagem_t s_msg;
+static bool s_tem_msg;
+static time_t s_msg_em;
+static int64_t s_msg_us;
+static uint32_t s_versao;
+#define MAX_TAREFAS_BYTES 6144  // uma página v2 de 20 tarefas com acentos
+#define MAX_MENSAGEM_BYTES 1536
 
 // ---------- leitura estrita do contrato ----------
 
@@ -181,6 +188,7 @@ static void guardar(const orbit_resumo_t *r, bool persistir, const char *json)
     s_tem = true;
     s_recebido_em = time(NULL);
     s_recebido_us = esp_timer_get_time();
+    s_versao++;
     xSemaphoreGive(s_lock);
     if (bipar) audio_beep();
     if (persistir && json) persist_save(CACHE, json);
@@ -220,10 +228,29 @@ void orbit_esquecer(void)
     garantir_lock();
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_tem = false;
+    s_versao++;
     xSemaphoreGive(s_lock);
 }
 
-// ---------- tarefas (orbit.tasks v1) ----------
+// ---------- tarefas (orbit.tasks v1 e v2) ----------
+
+static void *aloc(size_t n)
+{
+    void *p = heap_caps_calloc(1, n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    return p ? p : calloc(1, n);
+}
+
+orbit_tarefas_t *orbit_tarefas_novo(void) { return aloc(sizeof(orbit_tarefas_t)); }
+
+// Copia sem partir um caractere UTF-8 ao meio.
+static void copiar_utf8(char *dst, size_t n, const char *src)
+{
+    size_t k = strnlen(src, n - 1);
+    if (k == n - 1 && src[k] && ((unsigned char)src[k] & 0xC0) == 0x80)
+        while (k > 0 && ((unsigned char)src[k] & 0xC0) == 0x80) k--;
+    memcpy(dst, src, k);
+    dst[k] = 0;
+}
 
 static void copiar_hora(char *dst, const cJSON *v)
 {
@@ -234,32 +261,53 @@ static void copiar_hora(char *dst, const cJSON *v)
     }
 }
 
-bool orbit_tarefas_ler(const char *json, orbit_tarefas_t *saida)
+bool orbit_tarefas_ler_pagina(const char *json, orbit_tarefas_t *acc, bool *tem_mais)
 {
-    if (!json || strlen(json) > MAX_TAREFAS_BYTES) return false;
+    if (tem_mais) *tem_mais = false;
+    if (!json || !acc || strlen(json) > MAX_TAREFAS_BYTES) return false;
     cJSON *raiz = cJSON_Parse(json);
     if (!raiz) return false;
-    static const char *const raiz_ok[] = {"schema", "generatedAt", "timezone", "day", "clientTasksOpen", "items", "truncated", NULL};
-    static const char *const item_ok[] = {"id", "title", "dueTime", "alarmTime", "overdue", "done", NULL};
-    bool ok = cJSON_IsObject(raiz) && dentro(raiz, raiz_ok);
+    static const char *const raiz_v1[] = {"schema", "generatedAt", "timezone", "day", "clientTasksOpen", "items", "truncated", NULL};
+    static const char *const raiz_v2[] = {"schema", "generatedAt", "timezone", "day", "total", "offset", "hasMore", "items", NULL};
+    static const char *const item_v1[] = {"id", "title", "dueTime", "alarmTime", "overdue", "done", NULL};
+    static const char *const item_v2[] = {"id", "title", "client", "dueTime", "alarmTime", "overdue", "done", NULL};
+    bool ok = cJSON_IsObject(raiz);
     const cJSON *sch = ok ? cJSON_GetObjectItemCaseSensitive(raiz, "schema") : NULL;
-    ok = ok && cJSON_IsNumber(sch) && sch->valuedouble == 1;
+    int versao = ok && cJSON_IsNumber(sch) ? (int)sch->valuedouble : 0;
+    ok = ok && (versao == 1 || versao == 2) && sch->valuedouble == versao;
+    ok = ok && dentro(raiz, versao == 2 ? raiz_v2 : raiz_v1);
     const cJSON *itens = ok ? cJSON_GetObjectItemCaseSensitive(raiz, "items") : NULL;
-    ok = ok && cJSON_IsArray(itens) && cJSON_GetArraySize(itens) <= ORBIT_TAREFAS_MAX;
-    orbit_tarefas_t r = {0};
-    if (ok) ok = contagem(raiz, "clientTasksOpen", &r.com_cliente) && r.com_cliente != ORBIT_AUSENTE;
+    int max_pagina = versao == 2 ? 20 : 12;
+    ok = ok && cJSON_IsArray(itens) && cJSON_GetArraySize(itens) <= max_pagina;
+    bool mais = false;
+    int total = 0, com_cliente = 0;
+    if (ok && versao == 1) {
+        // v1 é sempre a lista inteira: começa do zero.
+        ok = acc->n == 0 && contagem(raiz, "clientTasksOpen", &com_cliente) && com_cliente != ORBIT_AUSENTE;
+    } else if (ok) {
+        int offset = 0;
+        const cJSON *hm = cJSON_GetObjectItemCaseSensitive(raiz, "hasMore");
+        ok = contagem(raiz, "total", &total) && total != ORBIT_AUSENTE && contagem(raiz, "offset", &offset) &&
+             offset == acc->n && cJSON_IsBool(hm) && acc->n + cJSON_GetArraySize(itens) <= ORBIT_TAREFAS_MAX;
+        mais = ok && cJSON_IsTrue(hm);
+    }
+    int n0 = acc->n;
     if (ok) {
         const cJSON *it;
         cJSON_ArrayForEach(it, itens) {
             const cJSON *id = cJSON_GetObjectItemCaseSensitive(it, "id");
             const cJSON *ti = cJSON_GetObjectItemCaseSensitive(it, "title");
+            const cJSON *cl = cJSON_GetObjectItemCaseSensitive(it, "client");
             const cJSON *od = cJSON_GetObjectItemCaseSensitive(it, "overdue");
             const cJSON *dn = cJSON_GetObjectItemCaseSensitive(it, "done");
-            if (!cJSON_IsObject(it) || !dentro(it, item_ok) || !cJSON_IsNumber(id) || id->valuedouble < 1 ||
-                !cJSON_IsString(ti) || !cJSON_IsBool(od) || !cJSON_IsBool(dn)) { ok = false; break; }
-            orbit_tarefa_t *t = &r.t[r.n++];
+            if (!cJSON_IsObject(it) || !dentro(it, versao == 2 ? item_v2 : item_v1) || !cJSON_IsNumber(id) ||
+                id->valuedouble < 1 || !cJSON_IsString(ti) || (cl && !cJSON_IsString(cl)) || !cJSON_IsBool(od) ||
+                !cJSON_IsBool(dn)) { ok = false; break; }
+            orbit_tarefa_t *t = &acc->t[acc->n++];
+            memset(t, 0, sizeof *t);
             t->id = (uint32_t)id->valuedouble;
-            snprintf(t->titulo, sizeof t->titulo, "%s", ti->valuestring);
+            copiar_utf8(t->titulo, sizeof t->titulo, ti->valuestring);
+            if (cl) copiar_utf8(t->cliente, sizeof t->cliente, cl->valuestring);
             copiar_hora(t->hora, cJSON_GetObjectItemCaseSensitive(it, "dueTime"));
             copiar_hora(t->alarme, cJSON_GetObjectItemCaseSensitive(it, "alarmTime"));
             t->atrasada = cJSON_IsTrue(od);
@@ -267,39 +315,68 @@ bool orbit_tarefas_ler(const char *json, orbit_tarefas_t *saida)
         }
     }
     cJSON_Delete(raiz);
-    if (ok && saida) *saida = r;
-    return ok;
+    if (!ok) {
+        acc->n = n0;  // página recusada não deixa lixo na lista
+        return false;
+    }
+    acc->v2 = versao == 2;
+    acc->total = versao == 2 ? total : acc->n;
+    if (versao == 1) acc->com_cliente = com_cliente;
+    if (tem_mais) *tem_mais = mais;
+    return true;
+}
+
+bool orbit_tarefas_ler(const char *json, orbit_tarefas_t *saida)
+{
+    if (!saida) return false;
+    memset(saida, 0, sizeof *saida);
+    return orbit_tarefas_ler_pagina(json, saida, NULL);
 }
 
 static void guardar_tarefas(const orbit_tarefas_t *r)
 {
     garantir_lock();
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_tarefas = *r;
-    s_tem_tarefas = true;
-    s_tarefas_em = time(NULL);
-    s_tarefas_us = esp_timer_get_time();
+    if (!s_tarefas) s_tarefas = orbit_tarefas_novo();
+    if (s_tarefas) {
+        *s_tarefas = *r;
+        s_tem_tarefas = true;
+        s_tarefas_em = time(NULL);
+        s_tarefas_us = esp_timer_get_time();
+        s_versao++;
+    }
     xSemaphoreGive(s_lock);
 }
 
 bool orbit_tarefas_injetar(const char *json)
 {
-    orbit_tarefas_t r;
-    if (!orbit_tarefas_ler(json, &r)) return false;
-    guardar_tarefas(&r);
-    return true;
+    orbit_tarefas_t *r = orbit_tarefas_novo();
+    if (!r) return false;
+    bool ok = orbit_tarefas_ler(json, r);
+    if (ok) guardar_tarefas(r);
+    free(r);
+    return ok;
 }
 
 orbit_estado_t orbit_tarefas_obter(orbit_tarefas_t *saida, time_t *recebido_em)
 {
     garantir_lock();
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    bool tem = s_tem_tarefas;
-    if (tem && saida) *saida = s_tarefas;
+    bool tem = s_tem_tarefas && s_tarefas;
+    if (tem && saida) *saida = *s_tarefas;
     if (tem && recebido_em) *recebido_em = s_tarefas_em;
     bool velho = tem && (esp_timer_get_time() - s_tarefas_us) > (int64_t)ORBIT_VALIDADE_S * 1000000;
     xSemaphoreGive(s_lock);
     return !tem ? ORBIT_NUNCA : velho ? ORBIT_DESATUALIZADO : ORBIT_ATUAL;
+}
+
+uint32_t orbit_versao(void)
+{
+    garantir_lock();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    uint32_t v = s_versao;
+    xSemaphoreGive(s_lock);
+    return v;
 }
 
 typedef struct { uint32_t id; char acao[8]; char corpo[48]; } pedido_t;
@@ -336,8 +413,10 @@ void orbit_tarefa_concluir(uint32_t id)
 {
     garantir_lock();
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    for (int i = 0; i < s_tarefas.n; i++)
-        if (s_tarefas.t[i].id == id) s_tarefas.t[i].feita = true;
+    if (s_tarefas)
+        for (int i = 0; i < s_tarefas->n; i++)
+            if (s_tarefas->t[i].id == id) s_tarefas->t[i].feita = true;
+    s_versao++;
     xSemaphoreGive(s_lock);
     despachar(id, "done", "{}");
 }
@@ -349,12 +428,15 @@ void orbit_tarefa_adiar(uint32_t id, bool amanha, const char *hhmm)
     else snprintf(corpo, sizeof corpo, "{\"preset\":\"later_today\",\"time\":\"%.5s\"}", hhmm);
     garantir_lock();
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    for (int i = 0; i < s_tarefas.n; i++)
-        if (s_tarefas.t[i].id == id) {  // some da lista até o Orbit confirmar
-            memmove(&s_tarefas.t[i], &s_tarefas.t[i + 1], (size_t)(s_tarefas.n - i - 1) * sizeof(orbit_tarefa_t));
-            s_tarefas.n--;
-            break;
-        }
+    if (s_tarefas)
+        for (int i = 0; i < s_tarefas->n; i++)
+            if (s_tarefas->t[i].id == id) {  // some da lista até o Orbit confirmar
+                memmove(&s_tarefas->t[i], &s_tarefas->t[i + 1], (size_t)(s_tarefas->n - i - 1) * sizeof(orbit_tarefa_t));
+                s_tarefas->n--;
+                if (s_tarefas->total > 0) s_tarefas->total--;
+                break;
+            }
+    s_versao++;
     xSemaphoreGive(s_lock);
     despachar(id, "snooze", corpo);
 }
@@ -365,6 +447,295 @@ void orbit_obter_url(char *saida, size_t n)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     snprintf(saida, n, "%s", s_url);
     xSemaphoreGive(s_lock);
+}
+
+// ---------- última mensagem sem resposta (orbit.message v1) ----------
+
+static bool texto_obrigatorio(const cJSON *obj, const char *campo, size_t max_bytes, char *dst, size_t n)
+{
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(obj, campo);
+    if (!cJSON_IsString(v) || !v->valuestring || strlen(v->valuestring) > max_bytes) return false;
+    copiar_utf8(dst, n, v->valuestring);
+    return true;
+}
+
+bool orbit_mensagem_ler(const char *json, orbit_mensagem_t *saida)
+{
+    if (!json || strlen(json) > MAX_MENSAGEM_BYTES) return false;
+    cJSON *j = cJSON_Parse(json);
+    bool ok = false;
+    orbit_mensagem_t m = {0};
+    if (!cJSON_IsObject(j)) goto fim;
+    static const char *const raiz[] = {"schema", "generatedAt", "awaitingReply", "last", NULL};
+    static const char *const ult[] = {"ref", "name", "text", "waitingMin", NULL};
+    if (!dentro(j, raiz)) goto fim;
+    const cJSON *sch = cJSON_GetObjectItemCaseSensitive(j, "schema");
+    const cJSON *g = cJSON_GetObjectItemCaseSensitive(j, "generatedAt");
+    if (!cJSON_IsNumber(sch) || sch->valuedouble != 1 || !cJSON_IsString(g) || !horario_z(g->valuestring, &m.gerado)) goto fim;
+    if (!contagem(j, "awaitingReply", &m.sem_resposta) || m.sem_resposta == ORBIT_AUSENTE) goto fim;
+    const cJSON *l = cJSON_GetObjectItemCaseSensitive(j, "last");
+    if (!l) goto fim;  // obrigatório: null quando não há conversa esperando
+    if (!cJSON_IsNull(l)) {
+        if (!cJSON_IsObject(l) || !dentro(l, ult)) goto fim;
+        char ref[24];
+        if (!texto_obrigatorio(l, "ref", 16, ref, sizeof ref) || strlen(ref) != 16) goto fim;
+        for (int i = 0; i < 16; i++)
+            if (!((ref[i] >= '0' && ref[i] <= '9') || (ref[i] >= 'a' && ref[i] <= 'f'))) goto fim;
+        memcpy(m.ref, ref, 17);
+        if (!texto_obrigatorio(l, "name", 100, m.nome, sizeof m.nome) ||
+            !texto_obrigatorio(l, "text", 580, m.texto, sizeof m.texto) ||
+            !contagem_ate(l, "waitingMin", &m.espera_min, MAX_ESPERA_MIN) || m.espera_min == ORBIT_AUSENTE) goto fim;
+        m.tem = true;
+    }
+    ok = true;
+fim:
+    cJSON_Delete(j);
+    if (ok && saida) *saida = m;
+    return ok;
+}
+
+static void guardar_mensagem(const orbit_mensagem_t *m)
+{
+    garantir_lock();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_msg = *m;
+    s_tem_msg = true;
+    s_msg_em = time(NULL);
+    s_msg_us = esp_timer_get_time();
+    s_versao++;
+    xSemaphoreGive(s_lock);
+}
+
+orbit_estado_t orbit_mensagem_obter(orbit_mensagem_t *saida, time_t *recebido_em)
+{
+    garantir_lock();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool tem = s_tem_msg;
+    if (tem && saida) *saida = s_msg;
+    if (tem && recebido_em) *recebido_em = s_msg_em;
+    bool velho = tem && (esp_timer_get_time() - s_msg_us) > (int64_t)ORBIT_VALIDADE_S * 1000000;
+    xSemaphoreGive(s_lock);
+    return !tem ? ORBIT_NUNCA : velho ? ORBIT_DESATUALIZADO : ORBIT_ATUAL;
+}
+
+bool orbit_mensagem_injetar(const char *json)
+{
+    orbit_mensagem_t m;
+    if (!orbit_mensagem_ler(json, &m)) return false;
+    guardar_mensagem(&m);
+    return true;
+}
+
+// ---------- responder pela placa ----------
+
+typedef struct {
+    orbit_resp_estado_t estado;
+    uint32_t geracao;  // muda a cada geração/cancelamento: tarefas antigas percebem e saem
+    char ref[17], job[17];
+    char erro[8];
+    char texto[ORBIT_RESP_TEXTO_MAX];
+} resp_t;
+static resp_t *s_resp;
+
+static resp_t *resp_get(void)  // com o lock
+{
+    if (!s_resp) s_resp = aloc(sizeof *s_resp);
+    return s_resp;
+}
+
+static void resp_mudar(orbit_resp_estado_t e, const char *erro)  // com o lock
+{
+    s_resp->estado = e;
+    snprintf(s_resp->erro, sizeof s_resp->erro, "%s", erro ? erro : "");
+    s_versao++;
+}
+
+static void acesso(char *base, size_t nb, char *chave, size_t nc)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    snprintf(base, nb, "%s", s_url);
+    snprintf(chave, nc, "%s", s_chave);
+    xSemaphoreGive(s_lock);
+}
+
+// Lê a resposta de .../draft. Devolve o estado textual em `estado` e preenche job/texto/erro.
+static bool resp_ler_json(const char *json, char *estado, size_t ne, char *job, char *erro, char *texto, size_t nt)
+{
+    cJSON *j = cJSON_Parse(json);
+    if (!cJSON_IsObject(j)) { cJSON_Delete(j); return false; }
+    const cJSON *st = cJSON_GetObjectItemCaseSensitive(j, "state");
+    const cJSON *jb = cJSON_GetObjectItemCaseSensitive(j, "job");
+    const cJSON *er = cJSON_GetObjectItemCaseSensitive(j, "error");
+    const cJSON *tx = cJSON_GetObjectItemCaseSensitive(j, "text");
+    bool ok = cJSON_IsString(st) && st->valuestring;
+    if (ok) snprintf(estado, ne, "%s", st->valuestring);
+    if (ok && cJSON_IsString(jb) && jb->valuestring && strlen(jb->valuestring) == 16) snprintf(job, 17, "%s", jb->valuestring);
+    if (ok && cJSON_IsString(er) && er->valuestring) snprintf(erro, 8, "%s", er->valuestring);
+    if (ok && cJSON_IsString(tx) && tx->valuestring && strlen(tx->valuestring) < nt) snprintf(texto, nt, "%s", tx->valuestring);
+    cJSON_Delete(j);
+    return ok;
+}
+
+static void resp_gerar_tarefa(void *arg)
+{
+    uint32_t geracao = (uint32_t)(uintptr_t)arg;
+    char base[160], chave[96], ref[17], url[240];
+    acesso(base, sizeof base, chave, sizeof chave);
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    snprintf(ref, sizeof ref, "%s", s_resp->ref);
+    xSemaphoreGive(s_lock);
+    snprintf(url, sizeof url, "%s/api/device/messages/%s/draft", base, ref);
+    char estado[12] = "", job[17] = "", erro[8] = "";
+    char *texto = aloc(ORBIT_RESP_TEXTO_MAX);
+    char *resp = NULL;
+    int st = http_request_psram(url, HTTP_METHOD_POST, chave, "application/json", "{}", 2, 5000, &resp, 512);
+    bool ok = texto && (st == 202 || st == 200);
+    if (ok && resp) ok = resp_ler_json(resp, estado, sizeof estado, job, erro, texto, ORBIT_RESP_TEXTO_MAX);
+    free(resp);
+    resp = NULL;
+    const char *falha = NULL;
+    if (!ok || !texto) falha = st == 429 ? "ocupado" : st == 404 ? "mudou" : "rede";
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool vigente = s_resp->geracao == geracao;
+    if (vigente && job[0]) snprintf(s_resp->job, sizeof s_resp->job, "%s", job);
+    if (vigente && falha) resp_mudar(ORBIT_RESP_FALHOU, falha);
+    xSemaphoreGive(s_lock);
+    // O rascunho é gerado em segundo plano no Orbit: pergunta a cada 2 s, no máximo ~100 s.
+    for (int i = 0; vigente && !falha && i < 50; i++) {
+        if (!strcmp(estado, "ready") || !strcmp(estado, "failed") || !strcmp(estado, "sent")) break;
+        vTaskDelay(pdMS_TO_TICKS(2000));
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        vigente = s_resp->geracao == geracao;
+        xSemaphoreGive(s_lock);
+        if (!vigente) break;
+        estado[0] = 0;
+        st = http_request_psram(url, HTTP_METHOD_GET, chave, NULL, NULL, 0, 5000, &resp, ORBIT_RESP_TEXTO_MAX + 512);
+        if (st == 200 && resp) resp_ler_json(resp, estado, sizeof estado, job, erro, texto, ORBIT_RESP_TEXTO_MAX);
+        else if (st == 404) { snprintf(estado, sizeof estado, "failed"); snprintf(erro, sizeof erro, "mudou"); }
+        free(resp);
+        resp = NULL;
+    }
+    if (vigente) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        if (s_resp->geracao == geracao && s_resp->estado == ORBIT_RESP_GERANDO) {
+            if (!strcmp(estado, "ready") && texto && texto[0]) {
+                snprintf(s_resp->texto, sizeof s_resp->texto, "%s", texto);
+                snprintf(s_resp->job, sizeof s_resp->job, "%s", job);
+                resp_mudar(ORBIT_RESP_PRONTA, NULL);
+            } else if (!strcmp(estado, "sent")) resp_mudar(ORBIT_RESP_APROVACAO, NULL);
+            else resp_mudar(ORBIT_RESP_FALHOU, !strcmp(estado, "failed") && erro[0] ? erro : "tempo");
+        }
+        xSemaphoreGive(s_lock);
+    }
+    free(texto);
+    vTaskDelete(NULL);
+}
+
+bool orbit_resp_gerar(const char *ref)
+{
+    if (!ref || strlen(ref) != 16) return false;
+    garantir_lock();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    resp_t *r = resp_get();
+    bool pode = r && s_url[0] && r->estado != ORBIT_RESP_GERANDO && r->estado != ORBIT_RESP_ENVIANDO;
+    uint32_t geracao = 0;
+    if (pode) {
+        r->geracao++;
+        geracao = r->geracao;
+        snprintf(r->ref, sizeof r->ref, "%s", ref);
+        r->job[0] = 0;
+        r->texto[0] = 0;
+        resp_mudar(ORBIT_RESP_GERANDO, NULL);
+    }
+    xSemaphoreGive(s_lock);
+    if (!pode) return false;
+    if (xTaskCreate(resp_gerar_tarefa, "orbit_rg", 6144, (void *)(uintptr_t)geracao, 3, NULL) != pdPASS) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        resp_mudar(ORBIT_RESP_FALHOU, "rede");
+        xSemaphoreGive(s_lock);
+        return false;
+    }
+    return true;
+}
+
+static void resp_enviar_tarefa(void *arg)
+{
+    uint32_t geracao = (uint32_t)(uintptr_t)arg;
+    char base[160], chave[96], url[240], corpo[48];
+    acesso(base, sizeof base, chave, sizeof chave);
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    snprintf(url, sizeof url, "%s/api/device/messages/%s/send", base, s_resp->ref);
+    snprintf(corpo, sizeof corpo, "{\"job\":\"%s\"}", s_resp->job);
+    xSemaphoreGive(s_lock);
+    char *resp = NULL;
+    // Uma única tentativa, sem repetição automática: o Orbit é idempotente por job, mas quem decide
+    // tentar de novo é um novo toque explícito.
+    int st = http_request_psram(url, HTTP_METHOD_POST, chave, "application/json", corpo, (int)strlen(corpo), 8000, &resp, 256);
+    free(resp);
+    if (st != 200) ESP_LOGW(TAG, "resposta: envio para aprovação falhou (http %d)", st);
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_resp->geracao == geracao && s_resp->estado == ORBIT_RESP_ENVIANDO)
+        resp_mudar(st == 200 ? ORBIT_RESP_APROVACAO : ORBIT_RESP_NAO_ENVIADO, NULL);
+    xSemaphoreGive(s_lock);
+    vTaskDelete(NULL);
+}
+
+bool orbit_resp_enviar(void)
+{
+    garantir_lock();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    resp_t *r = resp_get();
+    bool pode = r && (r->estado == ORBIT_RESP_PRONTA || r->estado == ORBIT_RESP_NAO_ENVIADO) && r->job[0] && s_url[0];
+    uint32_t geracao = 0;
+    if (pode) {
+        geracao = r->geracao;
+        resp_mudar(ORBIT_RESP_ENVIANDO, NULL);  // um segundo toque aqui já não passa
+    }
+    xSemaphoreGive(s_lock);
+    if (!pode) return false;
+    if (xTaskCreate(resp_enviar_tarefa, "orbit_rs", 5120, (void *)(uintptr_t)geracao, 3, NULL) != pdPASS) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        resp_mudar(ORBIT_RESP_NAO_ENVIADO, NULL);
+        xSemaphoreGive(s_lock);
+        return false;
+    }
+    return true;
+}
+
+void orbit_resp_cancelar(void)
+{
+    garantir_lock();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    resp_t *r = resp_get();
+    if (r && r->estado != ORBIT_RESP_ENVIANDO) {
+        r->geracao++;
+        r->texto[0] = 0;
+        r->job[0] = 0;
+        resp_mudar(ORBIT_RESP_NENHUMA, NULL);
+    }
+    xSemaphoreGive(s_lock);
+}
+
+orbit_resp_estado_t orbit_resp_estado(char *erro, size_t erro_n)
+{
+    garantir_lock();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    resp_t *r = resp_get();
+    orbit_resp_estado_t e = r ? r->estado : ORBIT_RESP_NENHUMA;
+    if (erro && erro_n) snprintf(erro, erro_n, "%s", r ? r->erro : "");
+    xSemaphoreGive(s_lock);
+    return e;
+}
+
+size_t orbit_resp_texto(char *dst, size_t n)
+{
+    garantir_lock();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    resp_t *r = resp_get();
+    if (r && n) snprintf(dst, n, "%s", r->texto); else if (n) dst[0] = 0;
+    size_t k = n ? strlen(dst) : 0;
+    xSemaphoreGive(s_lock);
+    return k;
 }
 
 // ---------- consulta pela rede local ----------
@@ -383,6 +754,38 @@ void orbit_definir_acesso(const char *url, const char *chave)
         nvs_commit(h);
         nvs_close(h);
     }
+}
+
+// Busca as páginas de tarefas (v2); um Orbit antigo responde v1 e o leitor aceita.
+static void consultar_tarefas(const char *url, const char *chave)
+{
+    orbit_tarefas_t *acc = orbit_tarefas_novo();
+    if (!acc) return;
+    char rota[220];
+    bool ok = false;
+    for (int pagina = 0; pagina < ORBIT_TAREFAS_MAX / 20; pagina++) {
+        snprintf(rota, sizeof rota, "%s/api/device/tasks?v=2&offset=%d&limit=20", url, acc->n);
+        char *resp = NULL;
+        int st = http_request_psram(rota, HTTP_METHOD_GET, chave, NULL, NULL, 0, 8000, &resp, MAX_TAREFAS_BYTES + 1);
+        bool mais = false;
+        ok = st == 200 && resp && orbit_tarefas_ler_pagina(resp, acc, &mais);
+        free(resp);
+        if (!ok || !mais) break;
+    }
+    if (ok) guardar_tarefas(acc);
+    free(acc);
+}
+
+static void consultar_mensagem(const char *url, const char *chave)
+{
+    char rota[200];
+    snprintf(rota, sizeof rota, "%s/api/device/messages/last", url);
+    char *resp = NULL;
+    int st = http_request_psram(rota, HTTP_METHOD_GET, chave, NULL, NULL, 0, 8000, &resp, MAX_MENSAGEM_BYTES + 1);
+    orbit_mensagem_t m;
+    // 503 (ponte fora) ou payload recusado: a última mensagem continua até envelhecer; nunca vira "nenhuma".
+    if (st == 200 && resp && orbit_mensagem_ler(resp, &m)) guardar_mensagem(&m);
+    free(resp);
 }
 
 static void tarefa(void *arg)
@@ -418,12 +821,8 @@ static void tarefa(void *arg)
             espera_s = espera_s < 120 ? espera_s * 2 : 120;
         }
         free(resp);
-        resp = NULL;
-        snprintf(rota, sizeof rota, "%s/api/device/tasks", url);
-        st = http_request_psram(rota, HTTP_METHOD_GET, chave, NULL, NULL, 0, 8000, &resp, MAX_TAREFAS_BYTES + 1);
-        orbit_tarefas_t tr;
-        if (st == 200 && resp && orbit_tarefas_ler(resp, &tr)) guardar_tarefas(&tr);
-        free(resp);
+        consultar_tarefas(url, chave);
+        consultar_mensagem(url, chave);
         vTaskDelay(pdMS_TO_TICKS(espera_s * 1000));
     }
 }

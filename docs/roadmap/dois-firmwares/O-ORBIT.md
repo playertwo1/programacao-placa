@@ -52,3 +52,5 @@ Volta ao [roadmap do Orbit/Trabalho](../ORBIT-TRABALHO.md). Repositório do dado
 ## O6 — Aceite real
 - Um dia de trabalho com o firmware Trabalho: dados certos, alarmes no horário, notebook dormindo sem travar a placa, troca para Programação e volta no fim do dia.
 - **CPO6:** relatório do dia neste arquivo.
+
+> **D73 (02/12/2026):** Rafael revogou "sem dado de cliente / só acompanha" para o Trabalho. O Orbit expõe `orbit.tasks` v2 (`?v=2`, com cliente, concluir/adiar sem 403) e `orbit.message` v1 (última sem resposta, gerar resposta, enviar = rascunho pendente). Riscos aceitos: HTTP sem TLS na LAN com Bearer; placa vista ou perdida. Commit do Orbit `4508a78`. O item C2 acima passa a incluir tarefas de clientes.

@@ -88,8 +88,8 @@ static int http_real(const char *url, int post, const char *bearer, const char *
              post ? "POST" : "GET", bearer ? bearer : "", body ? "-d '" : "", body ? body : "", body ? "'" : "", url);
     FILE *p = _popen(cmd, "r");
     if (!p) return -1;
-    char *buf = calloc(1, 4096);
-    size_t n = fread(buf, 1, 4095, p);
+    char *buf = calloc(1, 8192);
+    size_t n = fread(buf, 1, 8191, p);
     _pclose(p);
     buf[n] = 0;
     int st = strncmp(buf, "HTTP/", 5) == 0 ? atoi(buf + 9) : -1;
@@ -99,11 +99,49 @@ static int http_real(const char *url, int post, const char *bearer, const char *
     return st > 0 ? st : -1;
 }
 
+// Orbit "de mentira" (http://orbit-sim) só para a resposta pela placa: gera o rascunho em ~4 s e cria o
+// rascunho pendente. Nada sai da máquina. `orbit_falha_envio 1` faz o envio falhar ("Não enviado").
+bool sim_orbit_falha_envio, sim_orbit_falha_geracao;
+static time_t s_sim_rascunho_t0;
+static int orbit_sim(const char *url, int post, char **out)
+{
+    const char *r = strstr(url, "/api/device/messages/");
+    if (!r) return 404;
+    const char *resp = NULL;
+    int st = 404;
+    if (strstr(r, "/draft")) {
+        if (post) {
+            s_sim_rascunho_t0 = time(NULL);
+            resp = "{\"state\":\"running\",\"job\":\"0123456789abcdef\",\"name\":\"Maria Souza Exemplo\"}";
+            st = 202;
+        } else if (sim_orbit_falha_geracao) {
+            resp = "{\"state\":\"failed\",\"job\":\"0123456789abcdef\",\"error\":\"ia\"}";
+            st = 200;
+        } else if (time(NULL) - s_sim_rascunho_t0 < 4) {
+            resp = "{\"state\":\"running\",\"job\":\"0123456789abcdef\",\"name\":\"Maria Souza Exemplo\"}";
+            st = 200;
+        } else {
+            resp = "{\"state\":\"ready\",\"job\":\"0123456789abcdef\",\"name\":\"Maria Souza Exemplo\",\"text\":"
+                   "\"Olá, Maria! Tudo bem? Vou revisar o contrato com as cláusulas que você citou e envio ainda hoje, até o fim da tarde.\\n\\n"
+                   "Se der, confirmo também o horário da reunião de amanhã com o time jurídico para alinharmos os pontos em aberto. "
+                   "Qualquer ajuste que você queira antes disso, é só me avisar por aqui.\\n\\nUm abraço!\"}";
+            st = 200;
+        }
+    } else if (strstr(r, "/send")) {
+        resp = sim_orbit_falha_envio ? "{\"error\":\"Não enviado\",\"sent\":false}"
+                                     : "{\"ok\":true,\"sent\":false,\"state\":\"pending_approval\"}";
+        st = sim_orbit_falha_envio ? 502 : 200;
+    }
+    if (out && resp) *out = copiar(resp);
+    return st;
+}
+
 int http_request_psram(const char *url, esp_http_client_method_t m, const char *bearer, const char *ctype,
                        const char *body, int body_len, int timeout_ms, char **out, size_t max)
 {
     (void)ctype; (void)body_len; (void)timeout_ms; (void)max;
     if (out) *out = NULL;
+    if (strstr(url, "//orbit-sim")) return orbit_sim(url, m == HTTP_METHOD_POST, out);
     if (strstr(url, "/api/device/")) return http_real(url, m == HTTP_METHOD_POST, bearer, body, out);
     if (!sim_pc_ligado) return -1;
     char *resp = NULL;

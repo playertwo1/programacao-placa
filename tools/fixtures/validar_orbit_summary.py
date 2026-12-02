@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Valida o contrato orbit.summary v1.1 (docs/roadmap/dois-firmwares/contratos/ORBIT-SUMMARY-v1.md).
+"""Valida os contratos do Orbit para a placa: orbit.summary v1.1 (ORBIT-SUMMARY-v1.md), orbit.tasks v1/v2
+(ORBIT-TASKS-v1.md) e orbit.message v1 (ORBIT-MESSAGE-v1.md), em docs/roadmap/dois-firmwares/contratos/.
 
 Uso:
-  python tools/fixtures/validar_orbit_summary.py            # roda as fixtures (validas e invalidas)
-  python tools/fixtures/validar_orbit_summary.py arq.json   # valida um arquivo
+  python tools/fixtures/validar_orbit_summary.py            # roda as fixtures dos tres contratos (validas e invalidas)
+  python tools/fixtures/validar_orbit_summary.py arq.json   # valida um arquivo de orbit.summary
+  python tools/fixtures/validar_orbit_summary.py --tasks arq.json | --message arq.json
 Sai com codigo 1 se algo falhar.
 """
 import json
@@ -88,21 +90,143 @@ def validar(texto):
     return erros
 
 
+MAX_TASKS_BYTES = 6144
+MAX_MESSAGE_BYTES = 1536
+HORA = re.compile(r"^\d{2}:\d{2}$")
+REF = re.compile(r"^[0-9a-f]{16}$")
+ITEM_V1 = {"id", "title", "dueTime", "alarmTime", "overdue", "done"}
+ITEM_V2 = ITEM_V1 | {"client"}
+
+
+def _hora_ok(v):
+    return v is None or (isinstance(v, str) and HORA.match(v) is not None)
+
+
+def validar_tasks(texto):
+    """orbit.tasks v1 (so tarefas sem cliente) ou v2 (todas, com cliente, paginadas)."""
+    erros = []
+    if len(texto.encode("utf-8")) > MAX_TASKS_BYTES:
+        erros.append(f"maior que {MAX_TASKS_BYTES} bytes")
+    try:
+        j = json.loads(texto)
+    except ValueError as e:
+        return [f"JSON invalido: {e}"]
+    if not isinstance(j, dict):
+        return ["a raiz precisa ser um objeto"]
+    v = j.get("schema")
+    if v not in (1, 2) or isinstance(v, bool):
+        return ["schema precisa ser 1 ou 2"]
+    raiz = {"schema", "generatedAt", "timezone", "day", "items"} | ({"total", "offset", "hasMore"} if v == 2 else {"clientTasksOpen", "truncated"})
+    for k in j:
+        if k not in raiz:
+            erros.append(f"campo fora da lista: {k}")
+    if not (isinstance(j.get("generatedAt"), str) and ISO_Z.match(j["generatedAt"])):
+        erros.append("generatedAt obrigatorio, ISO 8601 UTC com Z")
+    itens = j.get("items")
+    maximo = 20 if v == 2 else 12
+    if not isinstance(itens, list) or len(itens) > maximo:
+        erros.append(f"items: lista de ate {maximo}")
+        itens = []
+    if v == 2:
+        if not contagem_ok(j.get("total")):
+            erros.append("total: contagem inteira")
+        if j.get("offset") != 0 or isinstance(j.get("offset"), bool):
+            # a primeira pagina e a unica validada isoladamente; as seguintes continuam a lista (offset == n)
+            erros.append("offset: a pagina isolada comeca em 0")
+        if not isinstance(j.get("hasMore"), bool):
+            erros.append("hasMore: booleano")
+    elif not contagem_ok(j.get("clientTasksOpen")):
+        erros.append("clientTasksOpen: contagem inteira")
+    permitido = ITEM_V2 if v == 2 else ITEM_V1
+    for i, it in enumerate(itens):
+        if not isinstance(it, dict):
+            erros.append(f"items[{i}]: precisa ser objeto")
+            continue
+        for k in it:
+            if k not in permitido:
+                erros.append(f"items[{i}].{k}: campo fora da lista")
+        if not (isinstance(it.get("id"), int) and not isinstance(it.get("id"), bool) and it["id"] >= 1):
+            erros.append(f"items[{i}].id: inteiro >= 1")
+        if not isinstance(it.get("title"), str):
+            erros.append(f"items[{i}].title: texto")
+        if "client" in it and not isinstance(it["client"], str):
+            erros.append(f"items[{i}].client: texto")
+        for k in ("dueTime", "alarmTime"):
+            if not _hora_ok(it.get(k)):
+                erros.append(f"items[{i}].{k}: HH:MM ou null")
+        for k in ("overdue", "done"):
+            if not isinstance(it.get(k), bool):
+                erros.append(f"items[{i}].{k}: booleano")
+    return erros
+
+
+def validar_message(texto):
+    """orbit.message v1: a ultima conversa sem resposta (nome e trecho, sem telefone nem JID)."""
+    erros = []
+    if len(texto.encode("utf-8")) > MAX_MESSAGE_BYTES:
+        erros.append(f"maior que {MAX_MESSAGE_BYTES} bytes")
+    try:
+        j = json.loads(texto)
+    except ValueError as e:
+        return [f"JSON invalido: {e}"]
+    if not isinstance(j, dict):
+        return ["a raiz precisa ser um objeto"]
+    for k in j:
+        if k not in {"schema", "generatedAt", "awaitingReply", "last"}:
+            erros.append(f"campo fora da lista: {k}")
+    if j.get("schema") != 1 or isinstance(j.get("schema"), bool):
+        erros.append("schema precisa ser 1")
+    if not (isinstance(j.get("generatedAt"), str) and ISO_Z.match(j["generatedAt"])):
+        erros.append("generatedAt obrigatorio, ISO 8601 UTC com Z")
+    if not contagem_ok(j.get("awaitingReply")):
+        erros.append("awaitingReply: contagem inteira")
+    if "last" not in j:
+        erros.append("last: obrigatorio (objeto ou null)")
+    elif j["last"] is not None:
+        u = j["last"]
+        if not isinstance(u, dict):
+            return erros + ["last: objeto ou null"]
+        for k in u:
+            if k not in {"ref", "name", "text", "waitingMin"}:
+                erros.append(f"last.{k}: campo fora da lista")
+        if not (isinstance(u.get("ref"), str) and REF.match(u["ref"])):
+            erros.append("last.ref: 16 caracteres hex minusculos")
+        if not (isinstance(u.get("name"), str) and len(u["name"]) <= 32):
+            erros.append("last.name: texto de ate 32 caracteres")
+        if not (isinstance(u.get("text"), str) and len(u["text"]) <= 240):
+            erros.append("last.text: texto de ate 240 caracteres")
+        if not contagem_ok(u.get("waitingMin"), MAX_ESPERA_MIN):
+            erros.append("last.waitingMin: minutos inteiros")
+    return erros
+
+
+def rodar_pasta(base, validador, nome):
+    falhas = 0
+    for arq in sorted(base.glob("*.json")):
+        erros = validador(arq.read_text(encoding="utf-8"))
+        print(("OK     " if not erros else "FALHA  ") + f"valido    {nome}/{arq.name}", *erros)
+        falhas += bool(erros)
+    for arq in sorted((base / "invalidos").glob("*.json")):
+        erros = validador(arq.read_text(encoding="utf-8"))
+        print(("OK     " if erros else "FALHA  ") + f"invalido  {nome}/{arq.name}  ->", erros[0] if erros else "(foi aceito!)")
+        falhas += not erros
+    return falhas
+
+
 def main(argv):
+    if len(argv) > 2 and argv[1] in ("--tasks", "--message"):
+        v = validar_tasks if argv[1] == "--tasks" else validar_message
+        erros = v(Path(argv[2]).read_text(encoding="utf-8"))
+        print("OK" if not erros else "\n".join(erros))
+        return 1 if erros else 0
     if len(argv) > 1:
         erros = validar(Path(argv[1]).read_text(encoding="utf-8"))
         print("OK" if not erros else "\n".join(erros))
         return 1 if erros else 0
-    base = Path(__file__).parent / "orbit_summary"
-    falhas = 0
-    for arq in sorted(base.glob("*.json")):
-        erros = validar(arq.read_text(encoding="utf-8"))
-        print(("OK     " if not erros else "FALHA  ") + f"valido    {arq.name}", *erros)
-        falhas += bool(erros)
-    for arq in sorted((base / "invalidos").glob("*.json")):
-        erros = validar(arq.read_text(encoding="utf-8"))
-        print(("OK     " if erros else "FALHA  ") + f"invalido  {arq.name}  ->", erros[0] if erros else "(foi aceito!)")
-        falhas += not erros
+    raiz = Path(__file__).parent
+    falhas = rodar_pasta(raiz / "orbit_summary", validar, "orbit_summary")
+    falhas += rodar_pasta(raiz / "orbit_tasks", validar_tasks, "orbit_tasks")
+    falhas += rodar_pasta(raiz / "orbit_message", validar_message, "orbit_message")
     print("\n" + ("tudo certo" if not falhas else f"{falhas} falha(s)"))
     return 1 if falhas else 0
 

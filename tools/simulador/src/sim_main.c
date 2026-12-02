@@ -320,10 +320,10 @@ static void *console_thread(void *arg)
     char l[300];
     while (fgets(l, sizeof l, stdin)) {
         for (size_t n = strlen(l); n && (l[n - 1] == 13 || l[n - 1] == 10); ) l[--n] = 0;
-        fprintf(stderr, "CMD[%s]\n", l);
         if (!strncmp(l, "tecla ", 6)) {
             SDL_Keycode k = SDL_GetKeyFromName(l + 6);
-            SDL_Event e = {0};
+            SDL_Event e;
+            memset(&e, 0, sizeof e);  // {0} só zera o 1º membro da união: o resto (key.repeat) vinha com lixo da pilha
             e.type = SDL_KEYDOWN; e.key.keysym.sym = k; e.key.state = SDL_PRESSED;
             SDL_PushEvent(&e);
             e.type = SDL_KEYUP; e.key.state = SDL_RELEASED;
@@ -356,7 +356,8 @@ static void *console_thread(void *arg)
         } else if (!strncmp(l, "toque ", 6)) {  // "toque X Y": clique do mouse na janela
             int x = 0, y = 0;
             sscanf(l + 6, "%d %d", &x, &y);
-            SDL_Event m = {0};
+            SDL_Event m;
+            memset(&m, 0, sizeof m);
             m.motion.windowID = 1; m.button.windowID = 1; m.type = SDL_MOUSEMOTION; m.motion.x = x; m.motion.y = y; SDL_PushEvent(&m);
             m.type = SDL_MOUSEBUTTONDOWN; m.button.button = SDL_BUTTON_LEFT; m.button.state = SDL_PRESSED; m.button.x = x; m.button.y = y; SDL_PushEvent(&m);
             Sleep(80);
