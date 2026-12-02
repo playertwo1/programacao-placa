@@ -4,6 +4,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "driver/gpio.h"
 #include "fonts.h"
 #include "alarms.h"
 #include "orbit.h"
@@ -317,6 +318,22 @@ static void gesto(lv_event_t *ev)
     montar();
 }
 
+// Botões de cima: BOOT (GPIO0) volta uma página, o lateral (GPIO18) avança. Dispara ao soltar.
+static lv_timer_t *s_timer_botoes;
+static void botoes(lv_timer_t *t)
+{
+    (void)t;
+    static int ant_boot = 1, ant_lat = 1;
+    int boot = gpio_get_level(GPIO_NUM_0), lat = gpio_get_level(GPIO_NUM_18);
+    int dir = 0;
+    if (boot == 1 && ant_boot == 0) dir = -1;
+    if (lat == 1 && ant_lat == 0) dir = 1;
+    ant_boot = boot;
+    ant_lat = lat;
+    int p = s_pagina + dir;
+    if (dir && p >= 0 && p < N_PAGINAS) trabalho_ui_ir(p);
+}
+
 static void tick(lv_timer_t *t)
 {
     (void)t;
@@ -349,12 +366,18 @@ void trabalho_ui_open(void)
     s_pagina = 0;
     montar();
     s_timer = lv_timer_create(tick, 1000, NULL);
+    gpio_config_t cfg = {.pin_bit_mask = 1ULL << GPIO_NUM_0, .mode = GPIO_MODE_INPUT, .pull_up_en = GPIO_PULLUP_ENABLE,
+                         .pull_down_en = GPIO_PULLDOWN_DISABLE, .intr_type = GPIO_INTR_DISABLE};
+    gpio_config(&cfg);
+    s_timer_botoes = lv_timer_create(botoes, 20, NULL);
 }
 
 void trabalho_ui_close(void)
 {
     if (s_timer) lv_timer_delete(s_timer);
     s_timer = NULL;
+    if (s_timer_botoes) lv_timer_delete(s_timer_botoes);
+    s_timer_botoes = NULL;
     if (s_painel) lv_obj_delete(s_painel);
     s_painel = NULL;
     s_conteudo = NULL;

@@ -39,6 +39,7 @@
 #include "settings_ui.h"
 #include "descanso_eco.h"
 #include "tasks_ui.h"
+#include "trabalho_ui.h"
 #include "ui_state.h"
 #include "weather.h"
 #include "wifi_ui.h"
@@ -235,6 +236,7 @@ static void poll_hold_inputs(void)
             s_btn_down = raw_down;
             if (s_btn_down) {
                 ESP_LOGI(TAG, "GPIO18 pressionado");
+                if (trabalho_ui_is_open()) return;  // no Trabalho o lateral troca de página
                 if (descanso_eco_acordar()) return;
                 if (hub_pedido_pendente()) inicio_panico = esp_timer_get_time();
                 else if (!wifi_ui_is_open()) {

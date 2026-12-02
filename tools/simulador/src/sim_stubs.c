@@ -21,8 +21,8 @@
 #include "driver/gpio.h"
 
 // ---- botão lateral: solto (nível 1) ----
-int sim_botao_lateral = 1;
-int gpio_get_level(int pin) { (void)pin; return sim_botao_lateral; }
+int sim_botao_lateral = 1, sim_botao_boot = 1;
+int gpio_get_level(int pin) { return pin == 0 ? sim_botao_boot : sim_botao_lateral; }
 
 // ---- bateria ----
 esp_err_t battery_init(i2c_master_bus_handle_t b) { (void)b; return ESP_OK; }

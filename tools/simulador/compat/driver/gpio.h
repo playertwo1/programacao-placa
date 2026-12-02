@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include "esp_err.h"
+#define GPIO_NUM_0 0
 #define GPIO_NUM_18 18
 typedef enum { GPIO_MODE_INPUT = 1 } gpio_mode_t;
 typedef enum { GPIO_PULLUP_DISABLE, GPIO_PULLUP_ENABLE } gpio_pullup_t;

@@ -22,7 +22,7 @@
 #include "ui_state.h"
 
 void firmware_app_main(void);  // app_main() do firmware, renomeado na compilação
-extern int sim_botao_lateral;
+extern int sim_botao_lateral, sim_botao_boot;
 extern bool sim_pc_ligado;
 void sim_fixtures_gravar_agenda(void);
 
@@ -97,6 +97,7 @@ static int tecla(void *u, SDL_Event *e)
 
 static int tecla_impl(SDL_Event *e)
 {
+    if (e->type == SDL_KEYUP && e->key.keysym.sym == SDLK_v) { sim_botao_boot = 1; return 0; }
     if (e->type == SDL_KEYUP && e->key.keysym.sym == SDLK_b) { sim_botao_lateral = 1; return 0; }
     if (e->type != SDL_KEYDOWN || e->key.repeat) return 0;
     switch (e->key.keysym.sym) {
@@ -136,6 +137,7 @@ static int tecla_impl(SDL_Event *e)
     case SDLK_r: hub_usage_ui_preview_ritmo(); break;
     case SDLK_p: notif_ui_set_preview(); break;
     case SDLK_b: sim_botao_lateral = 0; break;
+    case SDLK_v: sim_botao_boot = 0; break;
     case SDLK_k:
         sim_pc_ligado = !sim_pc_ligado;
         fprintf(stderr, "PC (Lumen) %s\n", sim_pc_ligado ? "ligado" : "desligado");
@@ -230,6 +232,9 @@ static void *console_thread(void *arg)
             SDL_PushEvent(&e);
             e.type = SDL_KEYUP; e.key.state = SDL_RELEASED;
             SDL_PushEvent(&e);
+        } else if (!strncmp(l, "botao ", 6)) {  // "botao boot" ou "botao lateral": aperta por 100 ms
+            int *b = !strcmp(l + 6, "boot") ? &sim_botao_boot : &sim_botao_lateral;
+            *b = 0; Sleep(100); *b = 1;
         } else if (!strncmp(l, "snap ", 5)) {
             pthread_mutex_lock(&s_lv_lock);
             bool ok = salvar_bmp(l + 5);
