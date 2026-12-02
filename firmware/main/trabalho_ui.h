@@ -9,6 +9,7 @@ extern "C" {
 void trabalho_ui_open(void);
 void trabalho_ui_close(void);
 bool trabalho_ui_is_open(void);
+void trabalho_ui_ir(int pagina);  // 0 Hoje · 1 Mensagens · 2 Meu Dia · 3 Agenda · 4 Alarmes · 5 Mais
 
 #ifdef __cplusplus
 }

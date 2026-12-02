@@ -110,6 +110,14 @@ static int tecla_impl(SDL_Event *e)
     case SDLK_w:
         if (trabalho_ui_is_open()) trabalho_ui_close(); else trabalho_ui_open();
         break;
+    case SDLK_LEFT: case SDLK_RIGHT: {
+        static int pg;
+        pg += e->key.keysym.sym == SDLK_RIGHT ? 1 : -1;
+        if (pg < 0) pg = 0;
+        if (pg > 5) pg = 5;
+        trabalho_ui_ir(pg);
+        break;
+    }
     case SDLK_o:
         // cada toque troca a fixture: completo, dia vazio, parcial, com falha, e por fim "nunca recebeu"
         if (s_orbit < sizeof k_orbit_fixtures / sizeof k_orbit_fixtures[0]) orbit_carregar(k_orbit_fixtures[s_orbit++]);

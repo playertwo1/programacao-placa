@@ -5,20 +5,23 @@
 #include <time.h>
 
 #include "fonts.h"
+#include "alarms.h"
 #include "orbit.h"
+#include "tasks_ui.h"
 #include "ui_common.h"
 
 #define COL_ATENCAO COL_AMBER
 #define COL_OBSERVAR 0x8FB0E8
+// Estilo Sinal (docs/design/referencias/trabalho/sinal/)
+#define COL_LARANJA 0xFF6B35
+#define COL_CARTAO 0x0D0E11
+#define COL_BORDA 0x1E2026
+#define N_PAGINAS 6
 
-typedef struct {
-    lv_obj_t *cartao, *valor, *legenda;
-} cartao_t;
-
-static lv_obj_t *s_painel;
+static lv_obj_t *s_painel, *s_conteudo, *s_pontos[N_PAGINAS];
 static lv_timer_t *s_timer;
-static lv_obj_t *s_estado, *s_retorno_tit, *s_retorno, *s_radar[3], *s_radar_dot[3], *s_rodape;
-static cartao_t s_c[4];
+static int s_pagina;
+static void montar(void);
 
 static void hhmm(time_t t, char *o, size_t n)
 {
@@ -35,106 +38,296 @@ static bool mesmo_dia(time_t a, time_t b)
     return x.tm_year == y.tm_year && x.tm_yday == y.tm_yday;
 }
 
-// Contagem ausente aparece como "—", nunca como 0.
-static void definir_contagem(cartao_t *c, int v, uint32_t cor_alerta, bool atual)
+static lv_obj_t *caixa(lv_obj_t *pai, int x, int y, int w, int h, int raio)
 {
-    char b[8];
-    if (v == ORBIT_AUSENTE) snprintf(b, sizeof b, "—");
-    else snprintf(b, sizeof b, "%d", v);
-    lv_label_set_text(c->valor, b);
-    uint32_t cor = v == ORBIT_AUSENTE || !atual ? COL_MUTED : (v > 0 && cor_alerta ? cor_alerta : COL_IVORY);
-    lv_obj_set_style_text_color(c->valor, lv_color_hex(cor), 0);
+    lv_obj_t *o = lv_obj_create(pai);
+    lv_obj_remove_style_all(o);
+    lv_obj_set_pos(o, x, y);
+    lv_obj_set_size(o, w, h);
+    lv_obj_remove_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+    if (raio >= 0) {
+        lv_obj_set_style_bg_color(o, lv_color_hex(COL_CARTAO), 0);
+        lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(o, raio, 0);
+        lv_obj_set_style_border_color(o, lv_color_hex(COL_BORDA), 0);
+        lv_obj_set_style_border_width(o, 1, 0);
+    }
+    return o;
 }
 
-static void atualizar(void)
+static lv_obj_t *texto(lv_obj_t *pai, const lv_font_t *f, uint32_t cor, int x, int y, const char *t)
+{
+    lv_obj_t *l = ui_label(pai, f, cor, t);
+    lv_obj_set_pos(l, x, y);
+    return l;
+}
+
+static void cabecalho(const char *sup, const char *titulo)
+{
+    texto(s_conteudo, &font_inter_20, COL_MUTED, 24, 14, sup);
+    texto(s_conteudo, &font_inter_36, COL_IVORY, 24, 40, titulo);
+}
+
+static const char *const k_mes[] = {"JAN", "FEV", "MAR", "ABR", "MAI", "JUN", "JUL", "AGO", "SET", "OUT", "NOV", "DEZ"};
+static const char *const k_dia[] = {"DOM", "SEG", "TER", "QUA", "QUI", "SEX", "SÁB"};
+
+// Contagem ausente aparece como "—", nunca como 0.
+static void contagem_txt(int v, char *b, size_t n)
+{
+    if (v == ORBIT_AUSENTE) snprintf(b, n, "—");
+    else snprintf(b, n, "%d", v);
+}
+
+static void cartao_num(int x, int y, int w, int h, int v, const char *legenda, uint32_t cor_alerta, bool atual)
+{
+    char b[8];
+    lv_obj_t *c = caixa(s_conteudo, x, y, w, h, 16);
+    contagem_txt(v, b, sizeof b);
+    uint32_t cor = v == ORBIT_AUSENTE || !atual ? COL_MUTED : (v > 0 && cor_alerta ? cor_alerta : COL_IVORY);
+    texto(c, &font_inter_36, cor, 12, 6, b);
+    lv_obj_t *lg = texto(c, &font_inter_20, COL_MUTED, 12, 44, legenda);
+    lv_label_set_long_mode(lg, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(lg, w - 20);
+}
+
+static void pagina_hoje(const orbit_resumo_t *r, orbit_estado_t e, time_t recebido)
+{
+    bool atual = e == ORBIT_ATUAL;
+    char b[64], h[8];
+    time_t agora = time(NULL);
+    struct tm tm_;
+    localtime_r(&agora, &tm_);
+    snprintf(b, sizeof b, "%s, %02d %s", k_dia[tm_.tm_wday], tm_.tm_mday, k_mes[tm_.tm_mon]);
+    cabecalho(b, "Hoje");
+
+    if (e == ORBIT_NUNCA) snprintf(b, sizeof b, "Indisponível");
+    else {
+        hhmm(recebido, h, sizeof h);
+        snprintf(b, sizeof b, atual ? "Atualizado %s" : "Desatualizado às %s", h);
+    }
+    lv_obj_t *est = texto(s_conteudo, &font_inter_20, atual ? COL_MUTED : (e == ORBIT_NUNCA ? COL_MUTED : COL_AMBER), 0, 14, b);
+    lv_obj_align(est, LV_ALIGN_TOP_RIGHT, -24, 14);
+
+    // Cartão principal: retorno atrasado > falha > próximo retorno.
+    lv_obj_t *hero = caixa(s_conteudo, 20, 102, 440, 120, 24);
+    const char *tag = NULL, *tit = "Indisponível", *sub = "";
+    uint32_t cor_sub = COL_MUTED;
+    int falhas = (r->automacoes_falhas > 0 ? r->automacoes_falhas : 0) + (r->envios_falhas > 0 ? r->envios_falhas : 0);
+    if (e == ORBIT_NUNCA) { tit = "Indisponível"; sub = "Sem resposta do Orbit"; }
+    else if (atual && r->atrasados > 0) {
+        tag = "AGORA"; tit = "Retorno atrasado"; cor_sub = COL_LARANJA;
+        snprintf(b, sizeof b, r->atrasados == 1 ? "1 follow-up vencido" : "%d follow-ups vencidos", r->atrasados);
+        sub = b;
+    } else if (atual && falhas) {
+        tag = "FALHA"; tit = "Algo falhou"; cor_sub = COL_RED;
+        snprintf(b, sizeof b, falhas == 1 ? "1 falha de automação ou envio" : "%d falhas de automação ou envio", falhas);
+        sub = b;
+    } else if (!r->prox_retorno_ok) { tit = "Próximo retorno"; sub = "Indisponível"; }
+    else if (r->prox_retorno == 0) { tit = "Tudo em dia"; sub = "Sem retorno com horário"; cor_sub = atual ? COL_MUTED : COL_DIVIDER; }
+    else {
+        hhmm(r->prox_retorno, h, sizeof h);
+        tit = "Próximo retorno";
+        snprintf(b, sizeof b, mesmo_dia(r->prox_retorno, agora) ? "Hoje às %s" : "Às %s", h);
+        sub = b; cor_sub = atual ? COL_IVORY : COL_MUTED;
+    }
+    int y0 = 16;
+    if (tag) {
+        lv_obj_t *pill = caixa(hero, 16, 14, 76, 26, LV_RADIUS_CIRCLE);
+        lv_obj_set_style_bg_color(pill, lv_color_hex(0x3A1E10), 0);
+        lv_obj_set_style_border_width(pill, 0, 0);
+        lv_obj_t *pt = texto(pill, &font_inter_20, COL_LARANJA, 0, 0, tag);
+        lv_obj_center(pt);
+        y0 = 48;
+    }
+    texto(hero, &font_inter_36, atual ? COL_IVORY : COL_MUTED, 16, y0 - (tag ? 0 : 0) + (tag ? 0 : 10), tit);
+    texto(hero, &font_inter_20, cor_sub, 16, y0 + (tag ? 46 : 56), sub);
+
+    cartao_num(20, 232, 142, 96, r->sem_resposta, "Sem resposta", COL_LARANJA, atual);
+    cartao_num(169, 232, 142, 96, r->rascunhos, "Rascunhos", 0, atual);
+    cartao_num(318, 232, 142, 96, r->pend_hoje, "Retornos hoje", 0, atual);
+
+    texto(s_conteudo, &font_inter_24, COL_IVORY, 24, 338, "Agenda");
+    lv_obj_t *ag = caixa(s_conteudo, 20, 372, 440, 56, 16);
+    if (r->prox_compromisso_ok && r->prox_compromisso) {
+        hhmm(r->prox_compromisso, h, sizeof h);
+        texto(ag, &font_inter_24, COL_IVORY, 16, 14, h);
+        texto(ag, &font_inter_24, COL_MUTED, 112, 14, "Próximo compromisso");
+    } else {
+        texto(ag, &font_inter_24, COL_MUTED, 16, 14, r->prox_compromisso_ok ? "Sem compromisso" : "Indisponível");
+    }
+}
+
+static void pagina_mensagens(const orbit_resumo_t *r, bool atual)
+{
+    cabecalho("CONVERSAS", "Mensagens");
+    cartao_num(20, 100, 216, 100, r->sem_resposta, "Sem resposta", COL_LARANJA, atual);
+    cartao_num(244, 100, 216, 100, r->rascunhos, "Rascunhos aguardando", 0, atual);
+    lv_obj_t *c = caixa(s_conteudo, 20, 214, 440, 150, 22);
+    const char *msg = r->sem_resposta == ORBIT_AUSENTE ? "Indisponível"
+                      : (r->sem_resposta == 0 && r->rascunhos == 0) ? "Nenhuma conversa esperando"
+                      : "Conversas e respostas ficam no notebook";
+    lv_obj_t *l = texto(c, &font_inter_24, COL_MUTED, 20, 0, msg);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(l, 400);
+    lv_obj_align(l, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+}
+
+static void marcar_feita(lv_event_t *ev)
+{
+    uint32_t id = (uint32_t)(uintptr_t)lv_event_get_user_data(ev);
+    tasks_complete_id(id);
+    montar();
+}
+
+static void pagina_meu_dia(void)
+{
+    time_t agora = time(NULL);
+    struct tm d;
+    localtime_r(&agora, &d);
+    d.tm_hour = 0; d.tm_min = 0; d.tm_sec = 0;
+    int64_t ini = (int64_t)mktime(&d), fim = ini + 86399;
+    task_brief_t t[7];
+    int n = tasks_list_due(1, fim, t, 7);  // atrasadas e de hoje, por horário
+    char b[40];
+    snprintf(b, sizeof b, n == 1 ? "1 PENDENTE" : "%d PENDENTES", n);
+    cabecalho(b, "Meu Dia");
+    lv_obj_t *c = caixa(s_conteudo, 20, 100, 440, 336, 24);
+    if (n == 0) {
+        lv_obj_t *l = texto(c, &font_inter_24, COL_MUTED, 0, 0, "Tudo feito por hoje");
+        lv_obj_center(l);
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        bool atrasada = t[i].due_ts < ini;
+        int y = 6 + i * 46;
+        lv_obj_t *circ = caixa(c, 14, y + 4, 30, 30, -1);
+        lv_obj_set_style_radius(circ, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_border_width(circ, 2, 0);
+        lv_obj_set_style_border_color(circ, lv_color_hex(atrasada ? COL_RED : COL_MUTED), 0);
+        lv_obj_add_flag(circ, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_ext_click_area(circ, 12);
+        lv_obj_add_event_cb(circ, marcar_feita, LV_EVENT_CLICKED, (void *)(uintptr_t)t[i].id);
+        lv_obj_t *tit = texto(c, &font_inter_24, COL_IVORY, 60, y + 4, t[i].title);
+        lv_label_set_long_mode(tit, LV_LABEL_LONG_DOT);
+        lv_obj_set_width(tit, 270);
+        char h[8];
+        hhmm((time_t)t[i].due_ts, h, sizeof h);
+        lv_obj_t *hl = texto(c, &font_inter_20, atrasada ? COL_RED : COL_MUTED, 0, y + 6, h);
+        lv_obj_align(hl, LV_ALIGN_TOP_RIGHT, -16, y + 6);
+        if (i < n - 1) ui_divider(c, 60, y + 43, 360);
+    }
+}
+
+static void pagina_agenda(const orbit_resumo_t *r)
+{
+    cabecalho("HOJE", "Agenda");
+    lv_obj_t *c = caixa(s_conteudo, 20, 100, 440, 110, 22);
+    char h[8];
+    if (r->prox_compromisso_ok && r->prox_compromisso) {
+        hhmm(r->prox_compromisso, h, sizeof h);
+        texto(c, &font_inter_36, COL_LARANJA, 18, 14, h);
+        texto(c, &font_inter_24, COL_MUTED, 18, 62, "Próximo compromisso");
+    } else {
+        texto(c, &font_inter_24, COL_MUTED, 18, 40, r->prox_compromisso_ok ? "Sem compromisso hoje" : "Indisponível");
+    }
+}
+
+static void pagina_alarmes(void)
+{
+    cabecalho("DESPERTADOR", "Alarmes");
+    lv_obj_t *c = caixa(s_conteudo, 20, 100, 440, 110, 22);
+    char b[32];
+    int n = alarms_count();
+    snprintf(b, sizeof b, n == 1 ? "1 alarme" : "%d alarmes", n);
+    texto(c, &font_inter_36, n ? COL_IVORY : COL_MUTED, 18, 36, n ? b : "Nenhum alarme");
+}
+
+static void linha_mais(lv_obj_t *c, int y, const char *nome, int v, uint32_t cor, bool atual)
+{
+    char b[8];
+    lv_obj_t *d = caixa(c, 18, y + 12, 14, 14, -1);
+    lv_obj_set_style_radius(d, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_opa(d, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(d, lv_color_hex(v == ORBIT_AUSENTE || !atual ? COL_DIVIDER : cor), 0);
+    texto(c, &font_inter_24, COL_IVORY, 46, y + 6, nome);
+    contagem_txt(v, b, sizeof b);
+    lv_obj_t *n = texto(c, &font_inter_24, v == ORBIT_AUSENTE || !atual ? COL_MUTED : COL_IVORY, 0, y + 6, b);
+    lv_obj_align(n, LV_ALIGN_TOP_RIGHT, -18, y + 6);
+}
+
+static void pagina_mais(const orbit_resumo_t *r, bool atual)
+{
+    cabecalho("CARTEIRA", "Radar");
+    lv_obj_t *c = caixa(s_conteudo, 20, 100, 440, 150, 22);
+    linha_mais(c, 8, "Crítico", r->radar_critico, COL_RED, atual);
+    linha_mais(c, 54, "Atenção", r->radar_atencao, COL_ATENCAO, atual);
+    linha_mais(c, 100, "Observar", r->radar_observar, COL_OBSERVAR, atual);
+    texto(s_conteudo, &font_inter_24, COL_IVORY, 24, 266, "Saúde");
+    lv_obj_t *s = caixa(s_conteudo, 20, 300, 440, 100, 22);
+    linha_mais(s, 4, "Automações com falha", r->automacoes_falhas, COL_RED, atual);
+    linha_mais(s, 50, "Envios com falha", r->envios_falhas, COL_RED, atual);
+}
+
+static void pontos_atualizar(void)
+{
+    for (int i = 0; i < N_PAGINAS; i++) {
+        bool on = i == s_pagina;
+        lv_obj_set_size(s_pontos[i], on ? 22 : 8, 8);
+        lv_obj_set_style_bg_color(s_pontos[i], lv_color_hex(on ? COL_IVORY : 0x4A4B50), 0);
+    }
+    int x = 240 - (22 + 5 * 8 + 5 * 14) / 2;
+    for (int i = 0; i < N_PAGINAS; i++) {
+        lv_obj_set_pos(s_pontos[i], x, 450);
+        x += (i == s_pagina ? 22 : 8) + 14;
+    }
+}
+
+static void montar(void)
 {
     if (!s_painel) return;
+    lv_obj_clean(s_conteudo);
     orbit_resumo_t r = {0};
     time_t recebido = 0;
     orbit_estado_t e = orbit_obter(&r, &recebido);
-    bool atual = e == ORBIT_ATUAL;
-    char b[64], h[8];
-
     if (e == ORBIT_NUNCA) {
-        lv_label_set_text(s_estado, "Indisponível");
-        lv_obj_set_style_text_color(s_estado, lv_color_hex(COL_MUTED), 0);
-        memset(&r, 0, sizeof r);
         r.pend_hoje = r.atrasados = r.sem_resposta = r.rascunhos = ORBIT_AUSENTE;
         r.radar_critico = r.radar_atencao = r.radar_observar = ORBIT_AUSENTE;
         r.automacoes_falhas = r.envios_falhas = ORBIT_AUSENTE;
-    } else {
-        hhmm(recebido, h, sizeof h);
-        snprintf(b, sizeof b, atual ? "Orbit · atualizado %s" : "Desatualizado às %s", h);
-        lv_label_set_text(s_estado, b);
-        lv_obj_set_style_text_color(s_estado, lv_color_hex(atual ? COL_MUTED : COL_AMBER), 0);
     }
-
-    // Próximo retorno: horário se houver; atrasado em destaque; "Indisponível" só quando o Orbit não informou.
-    time_t agora = time(NULL);
-    if (r.atrasados != ORBIT_AUSENTE && r.atrasados > 0 && atual) {
-        lv_label_set_text(s_retorno_tit, "Retorno");
-        lv_label_set_text(s_retorno, "Há retorno atrasado");
-        lv_obj_set_style_text_color(s_retorno, lv_color_hex(COL_RED), 0);
-    } else if (!r.prox_retorno_ok) {
-        lv_label_set_text(s_retorno_tit, "Próximo retorno");
-        lv_label_set_text(s_retorno, "Indisponível");
-        lv_obj_set_style_text_color(s_retorno, lv_color_hex(COL_MUTED), 0);
-    } else if (r.prox_retorno == 0) {
-        lv_label_set_text(s_retorno_tit, "Próximo retorno");
-        lv_label_set_text(s_retorno, "Sem retorno com horário");
-        lv_obj_set_style_text_color(s_retorno, lv_color_hex(atual ? COL_IVORY : COL_MUTED), 0);
-    } else {
-        hhmm(r.prox_retorno, h, sizeof h);
-        snprintf(b, sizeof b, mesmo_dia(r.prox_retorno, agora) ? "Hoje às %s" : "Às %s", h);
-        lv_label_set_text(s_retorno_tit, "Próximo retorno");
-        lv_label_set_text(s_retorno, b);
-        lv_obj_set_style_text_color(s_retorno, lv_color_hex(atual ? COL_IVORY : COL_MUTED), 0);
+    bool atual = e == ORBIT_ATUAL;
+    switch (s_pagina) {
+    case 0: pagina_hoje(&r, e, recebido); break;
+    case 1: pagina_mensagens(&r, atual); break;
+    case 2: pagina_meu_dia(); break;
+    case 3: pagina_agenda(&r); break;
+    case 4: pagina_alarmes(); break;
+    default: pagina_mais(&r, atual); break;
     }
+    pontos_atualizar();
+}
 
-    definir_contagem(&s_c[0], r.pend_hoje, 0, atual);
-    definir_contagem(&s_c[1], r.atrasados, COL_RED, atual);
-    definir_contagem(&s_c[2], r.sem_resposta, COL_ATENCAO, atual);
-    definir_contagem(&s_c[3], r.rascunhos, 0, atual);
-
-    const int radar[3] = {r.radar_critico, r.radar_atencao, r.radar_observar};
-    static const char *const nome[3] = {"crítico", "atenção", "observar"};
-    static const uint32_t cor[3] = {COL_RED, COL_ATENCAO, COL_OBSERVAR};
-    for (int i = 0; i < 3; i++) {
-        if (radar[i] == ORBIT_AUSENTE) snprintf(b, sizeof b, "— %s", nome[i]);
-        else snprintf(b, sizeof b, "%d %s", radar[i], nome[i]);
-        lv_label_set_text(s_radar[i], b);
-        lv_obj_set_style_text_color(s_radar[i], lv_color_hex(radar[i] == ORBIT_AUSENTE || !atual ? COL_MUTED : COL_IVORY), 0);
-        lv_obj_set_style_bg_color(s_radar_dot[i], lv_color_hex(radar[i] == ORBIT_AUSENTE || !atual ? COL_DIVIDER : cor[i]), 0);
-    }
-
-    // Rodapé: falha de automação ou de envio tem prioridade sobre o compromisso.
-    int falhas_a = r.automacoes_falhas > 0 ? r.automacoes_falhas : 0;
-    int falhas_e = r.envios_falhas > 0 ? r.envios_falhas : 0;
-    if (atual && (falhas_a || falhas_e)) {
-        b[0] = 0;
-        if (falhas_a) snprintf(b, sizeof b, falhas_a == 1 ? "1 automação falhou" : "%d automações falharam", falhas_a);
-        if (falhas_e) {
-            size_t n = strlen(b);
-            snprintf(b + n, sizeof b - n, falhas_e == 1 ? "%s1 envio falhou" : "%s%d envios falharam",
-                     n ? " · " : "", falhas_e);
-        }
-        lv_label_set_text(s_rodape, b);
-        lv_obj_set_style_text_color(s_rodape, lv_color_hex(COL_RED), 0);
-    } else if (r.prox_compromisso_ok && r.prox_compromisso) {
-        hhmm(r.prox_compromisso, h, sizeof h);
-        snprintf(b, sizeof b, "Compromisso às %s", h);
-        lv_label_set_text(s_rodape, b);
-        lv_obj_set_style_text_color(s_rodape, lv_color_hex(COL_MUTED), 0);
-    } else {
-        lv_label_set_text(s_rodape, r.prox_compromisso_ok ? "Sem compromisso" : "Compromisso indisponível");
-        lv_obj_set_style_text_color(s_rodape, lv_color_hex(COL_MUTED), 0);
-    }
+static void gesto(lv_event_t *ev)
+{
+    (void)ev;
+    lv_dir_t dir = lv_indev_get_gesture_dir(lv_indev_active());
+    if (dir == LV_DIR_LEFT && s_pagina < N_PAGINAS - 1) s_pagina++;
+    else if (dir == LV_DIR_RIGHT && s_pagina > 0) s_pagina--;
+    else return;
+    montar();
 }
 
 static void tick(lv_timer_t *t)
 {
     (void)t;
-    atualizar();
+    montar();
+}
+
+void trabalho_ui_ir(int pagina)
+{
+    if (pagina < 0 || pagina >= N_PAGINAS) return;
+    s_pagina = pagina;
+    montar();
 }
 
 void trabalho_ui_open(void)
@@ -143,50 +336,18 @@ void trabalho_ui_open(void)
     s_painel = ui_panel_fullscreen(lv_layer_top());
     lv_obj_add_flag(s_painel, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(s_painel, LV_OBJ_FLAG_SCROLLABLE);
-
-    lv_obj_set_pos(ui_label(s_painel, &font_inter_36, COL_IVORY, "Trabalho"), 24, 31);
-    s_estado = ui_label(s_painel, &font_inter_20, COL_MUTED, "");
-    lv_obj_set_pos(s_estado, 24, 81);
-    ui_divider(s_painel, 24, 114, 432);
-
-    s_retorno_tit = ui_label(s_painel, &font_inter_20, COL_MUTED, "");
-    lv_obj_set_pos(s_retorno_tit, 24, 126);
-    s_retorno = ui_label(s_painel, &font_inter_36, COL_IVORY, "");
-    lv_obj_set_pos(s_retorno, 24, 152);
-
-    static const char *const legenda[4] = {"Hoje", "Atrasados", "Sem resposta", "Rascunhos"};
-    for (int i = 0; i < 4; i++) {
-        cartao_t *c = &s_c[i];
-        c->cartao = lv_obj_create(s_painel);
-        lv_obj_remove_style_all(c->cartao);
-        lv_obj_set_size(c->cartao, 208, 84);
-        lv_obj_set_pos(c->cartao, 24 + (i % 2) * 224, 212 + (i / 2) * 96);
-        lv_obj_set_style_bg_color(c->cartao, lv_color_hex(COL_SURFACE), 0);
-        lv_obj_set_style_bg_opa(c->cartao, LV_OPA_COVER, 0);
-        lv_obj_set_style_radius(c->cartao, 14, 0);
-        lv_obj_remove_flag(c->cartao, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-        c->valor = ui_label(c->cartao, &font_inter_36, COL_IVORY, "—");
-        lv_obj_set_pos(c->valor, 16, 8);
-        c->legenda = ui_label(c->cartao, &font_inter_20, COL_MUTED, legenda[i]);
-        lv_obj_set_pos(c->legenda, 16, 52);
+    lv_obj_add_event_cb(s_painel, gesto, LV_EVENT_GESTURE, NULL);
+    s_conteudo = caixa(s_painel, 0, 0, 480, 440, -1);
+    lv_obj_remove_flag(s_conteudo, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_flag(s_conteudo, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    for (int i = 0; i < N_PAGINAS; i++) {
+        lv_obj_t *p = caixa(s_painel, 0, 450, 8, 8, -1);
+        lv_obj_set_style_radius(p, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_opa(p, LV_OPA_COVER, 0);
+        s_pontos[i] = p;
     }
-
-    for (int i = 0; i < 3; i++) {
-        lv_obj_t *d = lv_obj_create(s_painel);
-        lv_obj_remove_style_all(d);
-        lv_obj_set_size(d, 12, 12);
-        lv_obj_set_pos(d, 24 + i * 146, 411);
-        lv_obj_set_style_radius(d, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_opa(d, LV_OPA_COVER, 0);
-        lv_obj_remove_flag(d, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-        s_radar_dot[i] = d;
-        s_radar[i] = ui_label(s_painel, &font_inter_20, COL_IVORY, "");
-        lv_obj_set_pos(s_radar[i], 42 + i * 146, 404);
-    }
-    s_rodape = ui_label(s_painel, &font_inter_20, COL_MUTED, "");
-    lv_obj_set_pos(s_rodape, 24, 438);
-
-    atualizar();
+    s_pagina = 0;
+    montar();
     s_timer = lv_timer_create(tick, 1000, NULL);
 }
 
@@ -196,6 +357,7 @@ void trabalho_ui_close(void)
     s_timer = NULL;
     if (s_painel) lv_obj_delete(s_painel);
     s_painel = NULL;
+    s_conteudo = NULL;
 }
 
 bool trabalho_ui_is_open(void) { return s_painel != NULL; }
