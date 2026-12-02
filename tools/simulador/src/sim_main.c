@@ -333,6 +333,14 @@ static int habitat_teste(void)
     bool certo = !strcmp(nome, "101");
     printf("%s cena %s (esperado 101)\n", certo ? "OK  " : "FALHA", nome);
     falhas += !certo;
+    // Deduplicação de 60 s do histórico vindo do Habitat por provedor
+    uint32_t ts0 = 1733160000u;
+    bool d1 = hist_ag_registrar_habitat(0, ts0);
+    bool d2 = !hist_ag_registrar_habitat(0, ts0 + 30);
+    bool d3 = hist_ag_registrar_habitat(0, ts0 + 65);
+    bool d4 = hist_ag_registrar_habitat(1, ts0 + 10);
+    printf("%s dedup_60s (%d,%d,%d,%d)\n", (d1 && d2 && d3 && d4) ? "OK  " : "FALHA", d1, d2, d3, d4);
+    falhas += !(d1 && d2 && d3 && d4);
     printf("%s\n", falhas ? "habitat_teste: FALHOU" : "habitat_teste: tudo certo");
     fflush(stdout);
     return falhas;

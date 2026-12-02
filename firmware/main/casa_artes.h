@@ -21,6 +21,7 @@ typedef struct {
     int16_t x_1x;       // pivô de pé no espaço 320x192
     int16_t y_1x;
     int16_t dy_pulo_1x; // pulo de celebração (negativo sobe)
+    uint16_t comemorando_ms;
     uint8_t ajudantes;  // 0..3
 } casa_artes_morador_t;
 

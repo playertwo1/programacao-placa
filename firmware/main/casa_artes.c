@@ -266,16 +266,10 @@ bool casa_artes_desenhar(const casa_artes_estado_t *est, int64_t agora_ms)
         blit_1x(s_fb, t->smoke_frames[sf], t->smoke_x, t->smoke_y, false);
     }
 
-    // Adereços das estações ativas e plaquinhas de conclusão (camada 4)
+    // Adereços das estações ativas (camada 4)
     for (int i = 0; i < 3; i++) {
         if (est->mor[i].estacao_ativa) {
             blit_1x(s_fb, t->stations[i].prop_spr, t->stations[i].px, t->stations[i].py, est->noite);
-        }
-        if (est->mor[i].comemorando) {
-            int sx = t->stations[i].ax - 18;
-            int sy = t->stations[i].ay - 38;
-            blit_1x(s_fb, k_casa_done_sign[3], sx, sy, false);
-            blit_1x(s_fb, k_casa_done_icons[i], sx + 12, sy + 7, false);
         }
     }
 
@@ -316,6 +310,25 @@ bool casa_artes_desenhar(const casa_artes_estado_t *est, int64_t agora_ms)
         }
         if (m->atencao) {
             desenhar_balao_atencao(s_fb, esc15(m->x_1x), esc15(m->y_1x - 42));
+        }
+    }
+
+    // Plaquinhas de conclusão ao lado das estações (habitat-done-signs.js)
+    for (int i = 0; i < 3; i++) {
+        if (!est->mor[i].comemorando) continue;
+        int ax = t->stations[i].ax;
+        int ay = t->stations[i].ay;
+        int dir = ax > 192 ? -1 : 1;
+        int sx = ax + dir * 28 - 20;
+        if (sx < 0) sx = 0;
+        if (sx > 320 - 64) sx = 320 - 64;
+        int sy = ay - 58;
+        if (sy < 0) sy = 0;
+        uint16_t ms = est->mor[i].comemorando_ms;
+        int fr = (ms < 120) ? 0 : (ms < 240) ? 1 : (((agora_ms / 450) % 2) ? 3 : 2);
+        blit_1x(s_fb, k_casa_done_sign[fr], sx, sy, false);
+        if (fr >= 2) {
+            blit_1x(s_fb, k_casa_done_icons[i], sx + 15, sy + 26, false);
         }
     }
 

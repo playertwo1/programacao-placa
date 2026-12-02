@@ -189,6 +189,7 @@ static void preencher_estado_artes(casa_artes_estado_t *est, int64_t agora, orbi
             am->visivel = true;
             am->estacao_ativa = true;
             am->comemorando = true;
+            am->comemorando_ms = (uint16_t)(t < 0 ? 0 : (t > 65000 ? 65000 : t));
             am->clip = CASA_CLIP_DONE;
             am->x_1x = st_x;
             am->y_1x = st_y;

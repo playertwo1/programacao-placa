@@ -9,7 +9,7 @@
 | Fase | Resultado | Checkpoint | Estado | Documento |
 |---|---|---|---|---|
 | H1 | Placa lê o Habitat direto por um acesso só leitura novo no Habitat (D5) | CPH1 | Em andamento (H1.2 no `agent-habitat` e H1.3 na placa/simulador prontos; falta CPH1 real na `COM7`) | [Programação / Habitat](dois-firmwares/H-HABITAT.md) |
-| H2 | Casa Viva: 8 cenas, artes atuais dos moradores, entrar, trabalhar, comemorar e voltar | CPH2 | Concluída no simulador e build ESP-IDF (4 temas e 221 sprites embutidos; `bento_programacao.bin` = `2.305.808` B / `26,70%` livre em `3 MiB`; medição FPS na `COM7` `NOT_RUN`) | [Programação / Habitat](dois-firmwares/H-HABITAT.md) |
+| H2 | Casa Viva: 8 cenas, artes atuais dos moradores, entrar, trabalhar, comemorar e voltar | CPH2 | Concluída no simulador e build ESP-IDF (4 temas e 221 sprites embutidos; `bento_programacao.bin` = `2.307.168` B / `26,66%` livre em `3 MiB`; suíte `testar_programacao.py`; medição FPS na `COM7` `NOT_RUN`) | [Programação / Habitat](dois-firmwares/H-HABITAT.md) |
 | H3 | Telas existentes ligadas à Casa Viva: Agentes, NEEDS YOU, Uso, histórico e avisos de conclusão | CPH3 | Concluída no simulador e build ESP-IDF (COM7 `NOT_RUN`) | [Programação / Habitat](dois-firmwares/H-HABITAT.md) |
 | H4 | Tela Saúde: ganchos, ligação com o PC e hora da última atualização | CPH4 | Concluída no simulador e build ESP-IDF (COM7 `NOT_RUN`) | [Programação / Habitat](dois-firmwares/H-HABITAT.md) |
 | H5 | Aceite real com Claude Code, Codex e Antigravity de verdade | CPH5 | Não iniciada | [Programação / Habitat](dois-firmwares/H-HABITAT.md) |
