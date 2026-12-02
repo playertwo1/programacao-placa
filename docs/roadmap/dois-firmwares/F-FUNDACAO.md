@@ -32,6 +32,8 @@ Volta ao [índice](../DOIS-FIRMWARES.md). Fonte: [Plano v0.1](PLANO-v0.1.md), se
 - F3.2 Escrever o procedimento de restauração e prová-lo na placa de uso (não há reserva, D8), só com autorização específica de Rafael registrada aqui antes de cada gravação.
 - **CPF3:** restauração feita e hash conferido; autorização registrada com data.
 
+> **Autorização (02/12/2026):** Rafael pediu na conversa: "salve o firmware atual da placa como backup e pode instalar o do orbit". Vale para UMA gravação: ler a flash inteira (backup) e gravar só o app `bento_trabalho.bin` em `0x10000`, sem mexer em bootloader, tabela de partições, NVS nem FAT. Script: `tools/gravar/backup-e-gravar-trabalho.ps1`. **Estado: NOT_RUN** (a placa não estava na USB; não havia `COM7`). Backup e hash serão registrados aqui quando rodar.
+
 ## F4 — Troca, autoteste e retorno
 - F4.1 Em Configurações dos dois firmwares: firmware em uso e botão "Trocar para Trabalho/Programação", com confirmação de reinício.
 - F4.2 Antes de reiniciar: o outro slot existe, tem imagem válida e identificador de produto esperado; sem alarme tocando, sem gravação, sem alarme nos próximos 2 minutos (D11). Pausar gravações, salvar estado, fechar arquivos. Nunca executar `.bin` do microSD.
