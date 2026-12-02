@@ -1,0 +1,193 @@
+// Simulador do firmware: roda as telas reais (main.c, hub.c, nav.c...) numa janela SDL 480x480.
+#define SDL_MAIN_HANDLED
+#include <SDL2/SDL.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <windows.h>
+#include "lvgl.h"
+#include "src/drivers/sdl/lv_sdl_mouse.h"
+#include "src/drivers/sdl/lv_sdl_window.h"
+#include "bsp/esp-bsp.h"
+#include "alarms.h"
+#include "harness.h"
+#include "historico_agentes.h"
+#include "hub.h"
+#include "nav.h"
+#include "notif_ui.h"
+#include "settings_ui.h"
+#include "ui_state.h"
+
+void firmware_app_main(void);  // app_main() do firmware, renomeado na compilação
+extern int sim_botao_lateral;
+
+static pthread_mutex_t s_lv_lock;
+static lv_display_t *s_disp;
+static lv_indev_t *s_mouse;
+
+// ---- "BSP" ----
+lv_display_t *bsp_display_start_with_config(const bsp_display_cfg_t *c)
+{
+    (void)c;
+    s_disp = lv_sdl_window_create(BSP_LCD_H_RES, BSP_LCD_V_RES);
+    lv_sdl_window_set_title(s_disp, "Bento — simulador do firmware");
+    s_mouse = lv_sdl_mouse_create();
+    return s_disp;
+}
+lv_indev_t *bsp_display_get_input_dev(void) { return s_mouse; }
+bool bsp_display_lock(int32_t t) { (void)t; pthread_mutex_lock(&s_lv_lock); return true; }
+void bsp_display_unlock(void) { pthread_mutex_unlock(&s_lv_lock); }
+esp_err_t esp_lv_adapter_lock(int32_t t) { return bsp_display_lock(t) ? ESP_OK : ESP_FAIL; }
+void esp_lv_adapter_unlock(void) { bsp_display_unlock(); }
+esp_err_t bsp_display_brightness_set(int p) { (void)p; return ESP_OK; }
+void bsp_display_rotation_set(bsp_display_rotation_t r) { (void)r; }
+i2c_master_bus_handle_t bsp_i2c_get_handle(void) { return NULL; }
+
+// ---- atalhos de teclado (substituem os comandos do harness USB) ----
+static unsigned s_agentes = 0;
+static unsigned s_needs = 0;
+
+static void ajuda(void)
+{
+    fprintf(stderr,
+        "\nSimulador do firmware — atalhos\n"
+        "  Páginas:  D descanso · U uso · G agentes · T tarefas · L alarmes · C agenda · S ajustes\n"
+        "  Rosto:    1 repouso · 2 ouvindo · 3 pensando · 4 falando · 5 tarefa anotada · 6 lembrete · 0 normal\n"
+        "  Agentes:  A alterna 0–3 agentes trabalhando · N pedido do agente (NEEDS YOU) · H histórico · R ritmo do uso\n"
+        "  Outros:   P notificação · B botão lateral (segura) · F1 ajuda · Esc sai\n"
+        "  Mouse:    clique e arraste = toque e deslize\n\n");
+}
+
+static int tecla_impl(SDL_Event *e);
+static int tecla(void *u, SDL_Event *e)
+{
+    (void)u;
+    pthread_mutex_lock(&s_lv_lock);
+    int r = tecla_impl(e);
+    pthread_mutex_unlock(&s_lv_lock);
+    return r;
+}
+
+static int tecla_impl(SDL_Event *e)
+{
+    if (e->type == SDL_KEYUP && e->key.keysym.sym == SDLK_b) { sim_botao_lateral = 1; return 0; }
+    if (e->type != SDL_KEYDOWN || e->key.repeat) return 0;
+    switch (e->key.keysym.sym) {
+    case SDLK_d: nav_goto(NAV_DESCANSO); break;
+    case SDLK_u: nav_goto(NAV_USO); break;
+    case SDLK_g: nav_goto(NAV_AGENTES); break;
+    case SDLK_t: nav_goto(NAV_TAREFAS); break;
+    case SDLK_l: nav_goto(NAV_ALARMES); break;
+    case SDLK_c: nav_goto(NAV_AGENDA); break;
+    case SDLK_s: settings_ui_open(); break;
+    case SDLK_1: ui_set_preview(UI_PREVIEW_IDLE); break;
+    case SDLK_2: ui_set_preview(UI_PREVIEW_LISTENING); break;
+    case SDLK_3: ui_set_preview(UI_PREVIEW_THINKING); break;
+    case SDLK_4: ui_set_preview(UI_PREVIEW_SPEAKING); break;
+    case SDLK_5: ui_set_preview(UI_PREVIEW_TASK_ADDED); break;
+    case SDLK_6: ui_set_preview(UI_PREVIEW_REMINDER); break;
+    case SDLK_0: ui_set_preview(UI_PREVIEW_NONE); break;
+    case SDLK_a: s_agentes = (s_agentes + 1) % 4; hub_preview_agentes(s_agentes); break;
+    case SDLK_n: s_needs = (s_needs + 1) % 4; hub_needs_you_preview(s_needs); break;
+    case SDLK_h: hist_ag_previa(); break;
+    case SDLK_r: hub_usage_ui_preview_ritmo(); break;
+    case SDLK_p: notif_ui_set_preview(); break;
+    case SDLK_b: sim_botao_lateral = 0; break;
+    case SDLK_F1: ajuda(); break;
+    case SDLK_ESCAPE: exit(0);
+    default: break;
+    }
+    return 0;
+}
+
+void harness_start(lv_display_t *disp)
+{
+    (void)disp;
+    SDL_AddEventWatch(tecla, NULL);
+    ajuda();
+}
+
+// Grava a tela atual (480x480) em BMP 24 bits. Chamar com a trava do LVGL.
+static bool salvar_bmp(const char *caminho)
+{
+    lv_draw_buf_t *buf = lv_display_get_buf_active(s_disp);
+    if (!buf) return false;
+    const int w = BSP_LCD_H_RES, h = BSP_LCD_V_RES;
+    const uint32_t stride = buf->header.stride;
+    FILE *f = fopen(caminho, "wb");
+    if (!f) return false;
+    uint32_t linha = (uint32_t)w * 3, pad = (4 - linha % 4) % 4, tam = 54 + (linha + pad) * (uint32_t)h;
+    uint8_t cab[54] = {'B', 'M'};
+    *(uint32_t *)(cab + 2) = tam; *(uint32_t *)(cab + 10) = 54; *(uint32_t *)(cab + 14) = 40;
+    *(int32_t *)(cab + 18) = w; *(int32_t *)(cab + 22) = h; *(uint16_t *)(cab + 26) = 1; *(uint16_t *)(cab + 28) = 24;
+    fwrite(cab, 1, 54, f);
+    uint8_t *linha_bmp = calloc(1, linha + pad);
+    for (int y = h - 1; y >= 0; y--) {
+        const uint16_t *src = (const uint16_t *)((const uint8_t *)buf->data + (uint32_t)y * stride);
+        for (int x = 0; x < w; x++) {
+            uint16_t c = src[x];
+            linha_bmp[x * 3 + 0] = (uint8_t)((c & 31) * 255 / 31);
+            linha_bmp[x * 3 + 1] = (uint8_t)(((c >> 5) & 63) * 255 / 63);
+            linha_bmp[x * 3 + 2] = (uint8_t)(((c >> 11) & 31) * 255 / 31);
+        }
+        fwrite(linha_bmp, 1, linha + pad, f);
+    }
+    free(linha_bmp);
+    fclose(f);
+    return true;
+}
+
+// Linhas na entrada padrão: "tecla X", "snap arquivo.bmp", "esperar ms", "sair".
+static void *console_thread(void *arg)
+{
+    (void)arg;
+    char l[300];
+    while (fgets(l, sizeof l, stdin)) {
+        for (size_t n = strlen(l); n && (l[n - 1] == 13 || l[n - 1] == 10); ) l[--n] = 0;
+        if (!strncmp(l, "tecla ", 6)) {
+            SDL_Keycode k = SDL_GetKeyFromName(l + 6);
+            SDL_Event e = {0};
+            e.type = SDL_KEYDOWN; e.key.keysym.sym = k; e.key.state = SDL_PRESSED;
+            SDL_PushEvent(&e);
+            e.type = SDL_KEYUP; e.key.state = SDL_RELEASED;
+            SDL_PushEvent(&e);
+        } else if (!strncmp(l, "snap ", 5)) {
+            pthread_mutex_lock(&s_lv_lock);
+            bool ok = salvar_bmp(l + 5);
+            pthread_mutex_unlock(&s_lv_lock);
+            printf("%s %s\n", ok ? "OK snap" : "ERR snap", l + 5);
+            fflush(stdout);
+        } else if (!strncmp(l, "esperar ", 8)) {
+            Sleep((DWORD)atoi(l + 8));
+        } else if (!strcmp(l, "sair")) {
+            exit(0);
+        }
+    }
+    return NULL;
+}
+
+static uint32_t tick_ms(void) { return SDL_GetTicks(); }
+
+int main(void)
+{
+    SetConsoleOutputCP(CP_UTF8);
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&s_lv_lock, &a);
+
+    lv_init();
+    lv_tick_set_cb(tick_ms);
+    firmware_app_main();
+    pthread_t th;
+    pthread_create(&th, NULL, console_thread, NULL);
+    pthread_detach(th);
+
+    for (;;) {
+        pthread_mutex_lock(&s_lv_lock);
+        uint32_t espera = lv_timer_handler();
+        pthread_mutex_unlock(&s_lv_lock);
+        Sleep(espera > 15 ? 15 : (espera ? espera : 1));
+    }
+}
