@@ -1,0 +1,2 @@
+# Produto Programação (Agent Habitat): o firmware atual. Sobrepor ao sdkconfig local.
+CONFIG_APP_PRODUTO="programacao"

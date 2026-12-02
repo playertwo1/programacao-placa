@@ -9,6 +9,17 @@ menu "Ferramentas de desenvolvimento"
 
 endmenu
 
+menu "Produto"
+
+    config APP_PRODUTO
+        string "Identificador do produto (programacao ou trabalho)"
+        default "programacao"
+        help
+            Dois firmwares na mesma placa (docs/roadmap/DOIS-FIRMWARES.md). O
+            identificador é conferido antes de uma troca de firmware (F4.2).
+
+endmenu
+
 menu "Rede Wi-Fi"
 
     config WIFI_SSID
