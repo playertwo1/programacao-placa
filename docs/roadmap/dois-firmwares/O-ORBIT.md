@@ -9,7 +9,7 @@ Volta ao [índice](../DOIS-FIRMWARES.md). Repositório do dado: `playertwo1/orbi
 - Etapa C2 "Meu Dia" (tarefas sem cliente, ordem, alarme, adiar), ainda não iniciada no Orbit.
 
 ## O1 — Contrato do resumo
-- O1.1 Payload `orbit.summary` v1, só contagens e horários:
+- O1.1 **Proposta escrita em 02/12/2026:** [contrato `orbit.summary` v1](contratos/ORBIT-SUMMARY-v1.md), com fixtures e validador em `tools/fixtures/` (12 casos passando). Aguardando aprovação (CPO1). Texto original: payload `orbit.summary` v1, só contagens e horários:
   `generated_at`, `source`, `follow_ups.vencidos`, `follow_ups.hoje`, `conversas_sem_resposta`, `rascunhos_aguardando`, `radar.critico/atencao/observar`, `proximo_compromisso.hora` + `rotulo` (genérico, sem título do evento), `saude.automacoes_falharam`, `saude.envios_falharam`.
 - O1.2 Campo ausente = "Indisponível" na placa; nunca zero.
 - O1.3 Fixture sintética no Bento (`tools/fixtures/orbit_summary.json`) e teste que recusa payload com campo fora da lista.
