@@ -23,6 +23,9 @@ static lv_obj_t *s_painel, *s_conteudo, *s_pontos[N_PAGINAS];
 static lv_timer_t *s_timer;
 static int s_pagina;
 static void montar(void);
+static lv_obj_t *s_overlay;  // detalhe / adiar da tarefa; enquanto aberto, gestos e botões não trocam de página
+static void fechar_overlay(void);
+static void abrir_detalhe(uint32_t id, const char *titulo, bool do_orbit);
 
 static void hhmm(time_t t, char *o, size_t n)
 {
@@ -185,6 +188,23 @@ static void marcar_feita(lv_event_t *ev)
     montar();
 }
 
+typedef struct { uint32_t id; char titulo[64]; bool do_orbit; } sel_t;
+static sel_t s_sel;
+
+static struct { uint32_t id; char titulo[64]; } s_linhas[ORBIT_TAREFAS_MAX];
+static bool s_linhas_orbit;
+
+static void abrir_linha_i_idx(int i)
+{
+    abrir_detalhe(s_linhas[i].id, s_linhas[i].titulo, s_linhas_orbit);
+}
+
+static void abrir_linha_i(lv_event_t *ev)
+{
+    int i = (int)(uintptr_t)lv_event_get_user_data(ev);
+    abrir_detalhe(s_linhas[i].id, s_linhas[i].titulo, s_linhas_orbit);
+}
+
 // Linha da lista: círculo de marcar (48 px de toque), título e horário.
 typedef struct {
     uint32_t id;
@@ -231,7 +251,10 @@ static void pagina_meu_dia(void)
             x->feita = false;
         }
     }
+    s_linhas_orbit = do_orbit;
     for (int i = 0; i < n; i++) {
+        s_linhas[i].id = l[i].id;
+        snprintf(s_linhas[i].titulo, sizeof s_linhas[i].titulo, "%s", l[i].titulo);
         total++;
         feitas += l[i].feita;
     }
@@ -269,6 +292,11 @@ static void pagina_meu_dia(void)
         lv_label_set_long_mode(tit, LV_LABEL_LONG_DOT);
         lv_obj_set_width(tit, x->hora[0] ? 250 : 360);
         if (x->feita) lv_obj_set_style_text_decor(tit, LV_TEXT_DECOR_STRIKETHROUGH, 0);
+        else {
+            lv_obj_t *area = caixa(c, 56, y, 376, h_linha, -1);
+            lv_obj_add_flag(area, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_add_event_cb(area, abrir_linha_i, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
+        }
         if (x->hora[0]) {
             char hb[12];
             snprintf(hb, sizeof hb, "%s%s", x->hora, x->alarme ? " *" : "");
@@ -374,9 +402,80 @@ static void montar(void)
     pontos_atualizar();
 }
 
+static void fechar_overlay(void)
+{
+    if (s_overlay) lv_obj_delete(s_overlay);
+    s_overlay = NULL;
+    montar();
+}
+
+static void adiar_agora(bool amanha, int minutos)
+{
+    char hh[8] = "";
+    if (!amanha) {
+        time_t t = time(NULL) + minutos * 60;
+        hhmm(t, hh, sizeof hh);
+    }
+    if (s_sel.do_orbit) orbit_tarefa_adiar(s_sel.id, amanha, amanha ? NULL : hh);
+    else tasks_snooze(s_sel.id, amanha ? 86400 : minutos * 60);
+    fechar_overlay();
+}
+
+static void cb_concluir(lv_event_t *ev)
+{
+    (void)ev;
+    if (s_sel.do_orbit) orbit_tarefa_concluir(s_sel.id);
+    else tasks_complete_id(s_sel.id);
+    fechar_overlay();
+}
+static void cb_fechar(lv_event_t *ev) { (void)ev; fechar_overlay(); }
+static void cb_10min(lv_event_t *ev) { (void)ev; adiar_agora(false, 10); }
+static void cb_1h(lv_event_t *ev) { (void)ev; adiar_agora(false, 60); }
+static void cb_amanha(lv_event_t *ev) { (void)ev; adiar_agora(true, 0); }
+
+static void novo_overlay(const char *titulo)
+{
+    if (s_overlay) lv_obj_delete(s_overlay);
+    s_overlay = caixa(s_painel, 0, 0, 480, 480, -1);
+    lv_obj_set_style_bg_color(s_overlay, lv_color_hex(COL_BG), 0);
+    lv_obj_set_style_bg_opa(s_overlay, LV_OPA_COVER, 0);
+    lv_obj_add_flag(s_overlay, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t *t = texto(s_overlay, &font_inter_36, COL_IVORY, 24, 36, titulo);
+    lv_label_set_long_mode(t, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(t, 432);
+}
+
+static void botao_largo(int y, const char *rotulo, uint32_t fundo, uint32_t cor, lv_event_cb_t cb)
+{
+    lv_obj_t *b = ui_button(s_overlay, 432, 64, 20, fundo, COL_BORDA, 1, &font_inter_24, cor, rotulo, cb, NULL);
+    lv_obj_set_pos(b, 24, y);
+}
+
+static void cb_adiar(lv_event_t *ev)
+{
+    (void)ev;
+    novo_overlay("Adiar para");
+    botao_largo(110, "Daqui a 10 minutos", COL_CARTAO, COL_IVORY, cb_10min);
+    botao_largo(184, "Daqui a 1 hora", COL_CARTAO, COL_IVORY, cb_1h);
+    botao_largo(258, "Amanhã", COL_CARTAO, COL_IVORY, cb_amanha);
+    botao_largo(350, "Voltar", COL_BG, COL_MUTED, cb_fechar);
+}
+
+static void abrir_detalhe(uint32_t id, const char *titulo, bool do_orbit)
+{
+    s_sel.id = id;
+    s_sel.do_orbit = do_orbit;
+    snprintf(s_sel.titulo, sizeof s_sel.titulo, "%s", titulo);
+    novo_overlay(titulo);
+    botao_largo(150, "Concluir", COL_LARANJA, COL_BG, cb_concluir);
+    botao_largo(226, "Adiar", COL_CARTAO, COL_IVORY, cb_adiar);
+    botao_largo(350, "Voltar", COL_BG, COL_MUTED, cb_fechar);
+}
+
 static void gesto(lv_event_t *ev)
 {
     (void)ev;
+    if (s_overlay) return;
     lv_dir_t dir = lv_indev_get_gesture_dir(lv_indev_active());
     if (dir == LV_DIR_LEFT && s_pagina < N_PAGINAS - 1) s_pagina++;
     else if (dir == LV_DIR_RIGHT && s_pagina > 0) s_pagina--;
@@ -396,6 +495,7 @@ static void botoes(lv_timer_t *t)
     if (lat == 1 && ant_lat == 0) dir = 1;
     ant_boot = boot;
     ant_lat = lat;
+    if (s_overlay) return;
     int p = s_pagina + dir;
     if (dir && p >= 0 && p < N_PAGINAS) trabalho_ui_ir(p);
 }
@@ -411,6 +511,14 @@ void trabalho_ui_ir(int pagina)
     if (pagina < 0 || pagina >= N_PAGINAS) return;
     s_pagina = pagina;
     montar();
+}
+
+// Depuração (simulador): abre o detalhe da 2ª tarefa (passo 0) ou o menu Adiar (passo 1).
+void trabalho_ui_teste(int passo)
+{
+    if (!s_painel || s_pagina != 2) return;
+    if (passo == 0) abrir_linha_i_idx(1);
+    else cb_adiar(NULL);
 }
 
 void trabalho_ui_open(void)
@@ -446,6 +554,7 @@ void trabalho_ui_close(void)
     s_timer_botoes = NULL;
     if (s_painel) lv_obj_delete(s_painel);
     s_painel = NULL;
+    s_overlay = NULL;
     s_conteudo = NULL;
 }
 

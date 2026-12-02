@@ -255,6 +255,18 @@ static void *console_thread(void *arg)
             fflush(stdout);
         } else if (!strncmp(l, "esperar ", 8)) {
             Sleep((DWORD)atoi(l + 8));
+        } else if (!strncmp(l, "ui_teste ", 9)) {
+            pthread_mutex_lock(&s_lv_lock);
+            trabalho_ui_teste(atoi(l + 9));
+            pthread_mutex_unlock(&s_lv_lock);
+        } else if (!strncmp(l, "toque ", 6)) {  // "toque X Y": clique do mouse na janela
+            int x = 0, y = 0;
+            sscanf(l + 6, "%d %d", &x, &y);
+            SDL_Event m = {0};
+            m.motion.windowID = 1; m.button.windowID = 1; m.type = SDL_MOUSEMOTION; m.motion.x = x; m.motion.y = y; SDL_PushEvent(&m);
+            m.type = SDL_MOUSEBUTTONDOWN; m.button.button = SDL_BUTTON_LEFT; m.button.state = SDL_PRESSED; m.button.x = x; m.button.y = y; SDL_PushEvent(&m);
+            Sleep(80);
+            m.type = SDL_MOUSEBUTTONUP; m.button.state = SDL_RELEASED; SDL_PushEvent(&m);
         } else if (!strncmp(l, "orbit_concluir ", 15)) {
             orbit_tarefa_concluir((uint32_t)atoi(l + 15));
         } else if (!strcmp(l, "orbit_teste")) {
