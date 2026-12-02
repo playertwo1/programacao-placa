@@ -180,46 +180,109 @@ static void pagina_mensagens(const orbit_resumo_t *r, bool atual)
 static void marcar_feita(lv_event_t *ev)
 {
     uint32_t id = (uint32_t)(uintptr_t)lv_event_get_user_data(ev);
-    tasks_complete_id(id);
+    if (orbit_tarefas_obter(NULL, NULL) != ORBIT_NUNCA) orbit_tarefa_concluir(id);
+    else tasks_complete_id(id);
     montar();
 }
 
+// Linha da lista: círculo de marcar (48 px de toque), título e horário.
+typedef struct {
+    uint32_t id;
+    char titulo[64];
+    char hora[6];
+    bool alarme, atrasada, feita;
+} linha_t;
+
 static void pagina_meu_dia(void)
 {
-    time_t agora = time(NULL);
-    struct tm d;
-    localtime_r(&agora, &d);
-    d.tm_hour = 0; d.tm_min = 0; d.tm_sec = 0;
-    int64_t ini = (int64_t)mktime(&d), fim = ini + 86399;
-    task_brief_t t[7];
-    int n = tasks_list_due(1, fim, t, 7);  // atrasadas e de hoje, por horário
+    linha_t l[ORBIT_TAREFAS_MAX];
+    int n = 0, total = 0, feitas = 0;
+    bool velho = false, do_orbit = false;
+    time_t recebido = 0;
+    static orbit_tarefas_t ot;
+    orbit_estado_t e = orbit_tarefas_obter(&ot, &recebido);
+    if (e != ORBIT_NUNCA) {
+        do_orbit = true;
+        velho = e == ORBIT_DESATUALIZADO;
+        for (int i = 0; i < ot.n && n < ORBIT_TAREFAS_MAX; i++) {
+            linha_t *x = &l[n++];
+            x->id = ot.t[i].id;
+            snprintf(x->titulo, sizeof x->titulo, "%s", ot.t[i].titulo);
+            snprintf(x->hora, sizeof x->hora, "%s", ot.t[i].hora);
+            x->alarme = ot.t[i].alarme[0] != 0;
+            x->atrasada = ot.t[i].atrasada;
+            x->feita = ot.t[i].feita;
+        }
+    } else {
+        time_t agora = time(NULL);
+        struct tm d;
+        localtime_r(&agora, &d);
+        d.tm_hour = 0; d.tm_min = 0; d.tm_sec = 0;
+        int64_t ini = (int64_t)mktime(&d), fim = ini + 86399;
+        task_brief_t t[7];
+        int k = tasks_list_due(1, fim, t, 7);  // atrasadas e de hoje, por horário
+        for (int i = 0; i < k; i++) {
+            linha_t *x = &l[n++];
+            x->id = t[i].id;
+            snprintf(x->titulo, sizeof x->titulo, "%s", t[i].title);
+            hhmm((time_t)t[i].due_ts, x->hora, sizeof x->hora);
+            x->alarme = t[i].reminder;
+            x->atrasada = t[i].due_ts < ini;
+            x->feita = false;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        total++;
+        feitas += l[i].feita;
+    }
     char b[40];
-    snprintf(b, sizeof b, n == 1 ? "1 PENDENTE" : "%d PENDENTES", n);
+    if (velho) {
+        char h[8];
+        hhmm(recebido, h, sizeof h);
+        snprintf(b, sizeof b, "DESATUALIZADO ÀS %s", h);
+    } else if (total) snprintf(b, sizeof b, "FEITAS %d DE %d", feitas, total);
+    else snprintf(b, sizeof b, "SEM PENDÊNCIAS");
     cabecalho(b, "Meu Dia");
     lv_obj_t *c = caixa(s_conteudo, 20, 100, 440, 336, 24);
     if (n == 0) {
-        lv_obj_t *l = texto(c, &font_inter_24, COL_MUTED, 0, 0, "Tudo feito por hoje");
-        lv_obj_center(l);
+        lv_obj_center(texto(c, &font_inter_24, COL_MUTED, 0, 0, do_orbit ? "Tudo feito por hoje" : "Sem tarefas hoje"));
         return;
     }
-    for (int i = 0; i < n; i++) {
-        bool atrasada = t[i].due_ts < ini;
-        int y = 6 + i * 46;
-        lv_obj_t *circ = caixa(c, 14, y + 4, 30, 30, -1);
+    int linhas = n > 6 ? 6 : n;
+    int h_linha = 336 / 7 > 48 ? 48 : 336 / 7;
+    for (int i = 0; i < linhas; i++) {
+        const linha_t *x = &l[i];
+        int y = 4 + i * (h_linha + 2);
+        lv_obj_t *circ = caixa(c, 12, y + 7, 34, 34, -1);
         lv_obj_set_style_radius(circ, LV_RADIUS_CIRCLE, 0);
         lv_obj_set_style_border_width(circ, 2, 0);
-        lv_obj_set_style_border_color(circ, lv_color_hex(atrasada ? COL_RED : COL_MUTED), 0);
-        lv_obj_add_flag(circ, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_set_ext_click_area(circ, 12);
-        lv_obj_add_event_cb(circ, marcar_feita, LV_EVENT_CLICKED, (void *)(uintptr_t)t[i].id);
-        lv_obj_t *tit = texto(c, &font_inter_24, COL_IVORY, 60, y + 4, t[i].title);
+        lv_obj_set_style_border_color(circ, lv_color_hex(x->feita ? COL_LARANJA : x->atrasada ? COL_RED : COL_MUTED), 0);
+        if (x->feita) {
+            lv_obj_set_style_bg_color(circ, lv_color_hex(COL_LARANJA), 0);
+            lv_obj_set_style_bg_opa(circ, LV_OPA_COVER, 0);
+        } else {
+            lv_obj_add_flag(circ, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_set_ext_click_area(circ, 8);
+            lv_obj_add_event_cb(circ, marcar_feita, LV_EVENT_CLICKED, (void *)(uintptr_t)x->id);
+        }
+        lv_obj_t *tit = texto(c, &font_inter_24, x->feita || velho ? COL_MUTED : COL_IVORY, 60, y + 9, x->titulo);
         lv_label_set_long_mode(tit, LV_LABEL_LONG_DOT);
-        lv_obj_set_width(tit, 270);
-        char h[8];
-        hhmm((time_t)t[i].due_ts, h, sizeof h);
-        lv_obj_t *hl = texto(c, &font_inter_20, atrasada ? COL_RED : COL_MUTED, 0, y + 6, h);
-        lv_obj_align(hl, LV_ALIGN_TOP_RIGHT, -16, y + 6);
-        if (i < n - 1) ui_divider(c, 60, y + 43, 360);
+        lv_obj_set_width(tit, x->hora[0] ? 250 : 360);
+        if (x->feita) lv_obj_set_style_text_decor(tit, LV_TEXT_DECOR_STRIKETHROUGH, 0);
+        if (x->hora[0]) {
+            char hb[12];
+            snprintf(hb, sizeof hb, "%s%s", x->hora, x->alarme ? " *" : "");
+            lv_obj_align(texto(c, &font_inter_20, x->atrasada && !x->feita ? COL_RED : COL_MUTED, 0, 0, hb), LV_ALIGN_TOP_RIGHT, -16, y + 12);
+        }
+        if (i < linhas - 1) ui_divider(c, 60, y + h_linha + 1, 360);
+    }
+    if (n > linhas) {
+        snprintf(b, sizeof b, "+ %d no Orbit", n - linhas);
+        lv_obj_align(texto(c, &font_inter_20, COL_MUTED, 0, 0, b), LV_ALIGN_BOTTOM_MID, 0, -6);
+    }
+    if (do_orbit && ot.com_cliente > 0) {
+        snprintf(b, sizeof b, ot.com_cliente == 1 ? "1 retorno no Orbit" : "%d retornos no Orbit", ot.com_cliente);
+        lv_obj_align(texto(s_conteudo, &font_inter_20, COL_MUTED, 0, 0, b), LV_ALIGN_TOP_RIGHT, -24, 20);
     }
 }
 

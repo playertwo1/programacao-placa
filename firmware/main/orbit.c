@@ -26,7 +26,12 @@ static orbit_resumo_t s_resumo;
 static bool s_tem;
 static time_t s_recebido_em;
 static int64_t s_recebido_us;
-static char s_url[160], s_chave[96];
+static char s_url[160], s_chave[96];  // s_url é a base: as rotas /api/device/* saem dela
+static orbit_tarefas_t s_tarefas;
+static bool s_tem_tarefas;
+static time_t s_tarefas_em;
+static int64_t s_tarefas_us;
+#define MAX_TAREFAS_BYTES 2560
 
 // ---------- leitura estrita do contrato ----------
 
@@ -184,6 +189,150 @@ void orbit_esquecer(void)
     xSemaphoreGive(s_lock);
 }
 
+// ---------- tarefas (orbit.tasks v1) ----------
+
+static void copiar_hora(char *dst, const cJSON *v)
+{
+    dst[0] = 0;
+    if (cJSON_IsString(v) && v->valuestring && strlen(v->valuestring) == 5 && v->valuestring[2] == ':') {
+        memcpy(dst, v->valuestring, 5);
+        dst[5] = 0;
+    }
+}
+
+bool orbit_tarefas_ler(const char *json, orbit_tarefas_t *saida)
+{
+    if (!json || strlen(json) > MAX_TAREFAS_BYTES) return false;
+    cJSON *raiz = cJSON_Parse(json);
+    if (!raiz) return false;
+    static const char *const raiz_ok[] = {"schema", "generatedAt", "timezone", "day", "clientTasksOpen", "items", "truncated", NULL};
+    static const char *const item_ok[] = {"id", "title", "dueTime", "alarmTime", "overdue", "done", NULL};
+    bool ok = cJSON_IsObject(raiz) && dentro(raiz, raiz_ok);
+    const cJSON *sch = ok ? cJSON_GetObjectItemCaseSensitive(raiz, "schema") : NULL;
+    ok = ok && cJSON_IsNumber(sch) && sch->valuedouble == 1;
+    const cJSON *itens = ok ? cJSON_GetObjectItemCaseSensitive(raiz, "items") : NULL;
+    ok = ok && cJSON_IsArray(itens) && cJSON_GetArraySize(itens) <= ORBIT_TAREFAS_MAX;
+    orbit_tarefas_t r = {0};
+    if (ok) ok = contagem(raiz, "clientTasksOpen", &r.com_cliente) && r.com_cliente != ORBIT_AUSENTE;
+    if (ok) {
+        const cJSON *it;
+        cJSON_ArrayForEach(it, itens) {
+            const cJSON *id = cJSON_GetObjectItemCaseSensitive(it, "id");
+            const cJSON *ti = cJSON_GetObjectItemCaseSensitive(it, "title");
+            const cJSON *od = cJSON_GetObjectItemCaseSensitive(it, "overdue");
+            const cJSON *dn = cJSON_GetObjectItemCaseSensitive(it, "done");
+            if (!cJSON_IsObject(it) || !dentro(it, item_ok) || !cJSON_IsNumber(id) || id->valuedouble < 1 ||
+                !cJSON_IsString(ti) || !cJSON_IsBool(od) || !cJSON_IsBool(dn)) { ok = false; break; }
+            orbit_tarefa_t *t = &r.t[r.n++];
+            t->id = (uint32_t)id->valuedouble;
+            snprintf(t->titulo, sizeof t->titulo, "%s", ti->valuestring);
+            copiar_hora(t->hora, cJSON_GetObjectItemCaseSensitive(it, "dueTime"));
+            copiar_hora(t->alarme, cJSON_GetObjectItemCaseSensitive(it, "alarmTime"));
+            t->atrasada = cJSON_IsTrue(od);
+            t->feita = cJSON_IsTrue(dn);
+        }
+    }
+    cJSON_Delete(raiz);
+    if (ok && saida) *saida = r;
+    return ok;
+}
+
+static void guardar_tarefas(const orbit_tarefas_t *r)
+{
+    garantir_lock();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_tarefas = *r;
+    s_tem_tarefas = true;
+    s_tarefas_em = time(NULL);
+    s_tarefas_us = esp_timer_get_time();
+    xSemaphoreGive(s_lock);
+}
+
+bool orbit_tarefas_injetar(const char *json)
+{
+    orbit_tarefas_t r;
+    if (!orbit_tarefas_ler(json, &r)) return false;
+    guardar_tarefas(&r);
+    return true;
+}
+
+orbit_estado_t orbit_tarefas_obter(orbit_tarefas_t *saida, time_t *recebido_em)
+{
+    garantir_lock();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool tem = s_tem_tarefas;
+    if (tem && saida) *saida = s_tarefas;
+    if (tem && recebido_em) *recebido_em = s_tarefas_em;
+    bool velho = tem && (esp_timer_get_time() - s_tarefas_us) > (int64_t)ORBIT_VALIDADE_S * 1000000;
+    xSemaphoreGive(s_lock);
+    return !tem ? ORBIT_NUNCA : velho ? ORBIT_DESATUALIZADO : ORBIT_ATUAL;
+}
+
+typedef struct { uint32_t id; char acao[8]; char corpo[48]; } pedido_t;
+
+static void enviar(void *arg)
+{
+    pedido_t *p = arg;
+    char url[220], chave[96], base[160];
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    snprintf(base, sizeof base, "%s", s_url);
+    snprintf(chave, sizeof chave, "%s", s_chave);
+    xSemaphoreGive(s_lock);
+    snprintf(url, sizeof url, "%s/api/device/tasks/%u/%s", base, (unsigned)p->id, p->acao);
+    char *resp = NULL;
+    int st = http_request_psram(url, HTTP_METHOD_POST, chave, "application/json", p->corpo, (int)strlen(p->corpo), 3000, &resp, 256);
+    if (st != 200) ESP_LOGW(TAG, "tarefa %u %s falhou (http %d)", (unsigned)p->id, p->acao, st);
+    free(resp);
+    free(p);
+    vTaskDelete(NULL);
+}
+
+static void despachar(uint32_t id, const char *acao, const char *corpo)
+{
+    if (!s_url[0]) return;
+    pedido_t *p = calloc(1, sizeof *p);
+    if (!p) return;
+    p->id = id;
+    snprintf(p->acao, sizeof p->acao, "%s", acao);
+    snprintf(p->corpo, sizeof p->corpo, "%s", corpo);
+    if (xTaskCreate(enviar, "orbit_tx", 5120, p, 3, NULL) != pdPASS) free(p);
+}
+
+void orbit_tarefa_concluir(uint32_t id)
+{
+    garantir_lock();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (int i = 0; i < s_tarefas.n; i++)
+        if (s_tarefas.t[i].id == id) s_tarefas.t[i].feita = true;
+    xSemaphoreGive(s_lock);
+    despachar(id, "done", "{}");
+}
+
+void orbit_tarefa_adiar(uint32_t id, bool amanha, const char *hhmm)
+{
+    char corpo[48];
+    if (amanha || !hhmm) snprintf(corpo, sizeof corpo, "{\"preset\":\"tomorrow\"}");
+    else snprintf(corpo, sizeof corpo, "{\"preset\":\"later_today\",\"time\":\"%.5s\"}", hhmm);
+    garantir_lock();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (int i = 0; i < s_tarefas.n; i++)
+        if (s_tarefas.t[i].id == id) {  // some da lista até o Orbit confirmar
+            memmove(&s_tarefas.t[i], &s_tarefas.t[i + 1], (size_t)(s_tarefas.n - i - 1) * sizeof(orbit_tarefa_t));
+            s_tarefas.n--;
+            break;
+        }
+    xSemaphoreGive(s_lock);
+    despachar(id, "snooze", corpo);
+}
+
+void orbit_obter_url(char *saida, size_t n)
+{
+    garantir_lock();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    snprintf(saida, n, "%s", s_url);
+    xSemaphoreGive(s_lock);
+}
+
 // ---------- consulta pela rede local ----------
 
 void orbit_definir_acesso(const char *url, const char *chave)
@@ -216,8 +365,10 @@ static void tarefa(void *arg)
             vTaskDelay(pdMS_TO_TICKS(5000));
             continue;
         }
+        char rota[200];
+        snprintf(rota, sizeof rota, "%s/api/device/summary", url);
         char *resp = NULL;
-        int st = http_request_psram(url, HTTP_METHOD_GET, chave, NULL, NULL, 0, 2500, &resp, MAX_BYTES + 1);
+        int st = http_request_psram(rota, HTTP_METHOD_GET, chave, NULL, NULL, 0, 2500, &resp, MAX_BYTES + 1);
         orbit_resumo_t r;
         if (st == 200 && resp && orbit_ler(resp, &r)) {
             guardar(&r, true, resp);
@@ -227,6 +378,12 @@ static void tarefa(void *arg)
             ESP_LOGW(TAG, "consulta falhou (http %d)", st);
             espera_s = espera_s < 120 ? espera_s * 2 : 120;
         }
+        free(resp);
+        resp = NULL;
+        snprintf(rota, sizeof rota, "%s/api/device/tasks", url);
+        st = http_request_psram(rota, HTTP_METHOD_GET, chave, NULL, NULL, 0, 2500, &resp, MAX_TAREFAS_BYTES + 1);
+        orbit_tarefas_t tr;
+        if (st == 200 && resp && orbit_tarefas_ler(resp, &tr)) guardar_tarefas(&tr);
         free(resp);
         vTaskDelay(pdMS_TO_TICKS(espera_s * 1000));
     }

@@ -72,6 +72,18 @@ static bool orbit_carregar(const char *nome)
     return ok;
 }
 
+static void orbit_tarefas_carregar(const char *nome)
+{
+    char caminho[200], json[3072];
+    snprintf(caminho, sizeof caminho, "../../tools/fixtures/orbit_tasks/%s.json", nome);
+    FILE *f = fopen(caminho, "rb");
+    if (!f) { fprintf(stderr, "fixture não encontrada: %s\n", caminho); return; }
+    size_t n = fread(json, 1, sizeof json - 1, f);
+    fclose(f);
+    json[n] = 0;
+    fprintf(stderr, "Orbit tarefas: %s %s\n", nome, orbit_tarefas_injetar(json) ? "aceita" : "RECUSADA");
+}
+
 static void ajuda(void)
 {
     fprintf(stderr,
@@ -266,8 +278,8 @@ int main(void)
     lv_init();
     lv_tick_set_cb(tick_ms);
     firmware_app_main();
-    orbit_iniciar();
     orbit_carregar(k_orbit_fixtures[s_orbit++]);
+    orbit_tarefas_carregar("completo");
     hub_set_urls("http://pc-sim:8737/api/tokens", "http://pc-sim:8787", "http://relay-sim", "chave-sim");
     pthread_t th;
     pthread_create(&th, NULL, console_thread, NULL);

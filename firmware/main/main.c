@@ -28,6 +28,7 @@
 #include "fonts.h"
 #include "harness.h"
 #include "hub.h"
+#include "orbit.h"
 #include "mqtt_link.h"
 #include "memory.h"
 #include "bento_ui.h"
@@ -1602,6 +1603,7 @@ void app_main(void)
     mqtt_link_start();
     extras_init();
     hub_init();
+    orbit_iniciar();
     s_has_ai = ai_start();
 
     bento_init();

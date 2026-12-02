@@ -17,6 +17,8 @@ Volta ao [índice](../DOIS-FIRMWARES.md). Repositório do dado: `playertwo1/orbi
 
 > **Andamento (02/12/2026):** `orbit.c` (leitura estrita do contrato, cache, consulta pela rede) e `trabalho_ui.c` (tela Início) rodam no simulador com as fixtures; o leitor em C e o validador Python concordam nos 12 casos. Falta ligar à navegação do build Trabalho (F0), a rota no Orbit (O2) e testar na placa. Telas candidatas do Orbit: [orbit-telas.md](orbit-telas.md); prompt das referências: [codex-referencias-orbit.md](../../prompts/codex-referencias-orbit.md).
 
+> **Andamento (02/12/2026, tarde):** O2/O3/O5 implementados em rascunho. Orbit (`orbit-pj`, **sem commit**, aguardando aprovação): `src/device.ts` + `src/device_test.ts` (rotas `/api/device/*`, credencial com hash em `~/.orbit/device-credentials.json`, CLI `device create|revoke|list`, serviço próprio ligado só com `ORBIT_DEVICE_HOST`/`ORBIT_DEVICE_PORT`, o painel continua só em 127.0.0.1). Placa: tarefas do Meu Dia vêm do Orbit e concluir/adiar voltam para ele ([contrato](contratos/ORBIT-TASKS-v1.md)); URL e chave do Orbit se digitam no portal de configuração. Falta: decisão registrada no Orbit (D69), spec em `docs/features/`, conversas/rascunhos/saúde no resumo, teste na placa real.
+
 ## O2 — Rota e credencial no Orbit
 - O2.1 Decisão registrada no Orbit (próximo D livre): credencial de leitura para a placa, só para a rota do resumo, guardada como hash, criada e revogada pela CLI, sem acesso a outras rotas.
 - O2.2 Spec em `docs/features/` do Orbit e rota `GET /api/device/summary`, montada a partir de `todayData`, dos avisos e do radar; sem nomes. Testes no Orbit (rota, credencial errada, credencial revogada, nenhum texto de cliente na resposta).
