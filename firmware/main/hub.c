@@ -1276,6 +1276,29 @@ static unsigned jobs_ativos(status_job_t *jobs)
     return total;
 }
 
+bool hub_contar_trabalhando(unsigned contagem[3])
+{
+    memset(contagem, 0, AGENTES * sizeof(*contagem));
+    if (!s_lock || !xSemaphoreTake(s_lock, pdMS_TO_TICKS(5))) return false;
+    const status_agentes_t *status = &s_status_agentes;
+    bool previa = false;
+#ifdef CONFIG_APP_DEV_TOOLS
+    previa = s_preview_status;
+    if (previa) status = &s_status_preview;
+#endif
+    bool disponivel = previa || (status->recebido_us && fonte_locked() != FONTE_NENHUMA);
+    if (disponivel) {
+        int64_t idade = previa ? 0 : (esp_timer_get_time() - status->recebido_us) / 1000;
+        for (unsigned i = 0; i < status->total; i++) {
+            const status_job_t *job = &status->jobs[i];
+            if (job->estado == 1 && job->provedor < AGENTES && idade + job->idade_ms <= STATUS_VALIDADE_MS)
+                contagem[job->provedor]++;
+        }
+    }
+    xSemaphoreGive(s_lock);
+    return disponivel;
+}
+
 // Claude em âmbar, Codex em lilás, Antigravity em cinza quente.
 static const uint32_t COR_AGENTE[AGENTES] = {COL_AMBER, COL_CODEX, COL_ANTIGRAVITY};
 static const char *const NOME_AGENTE[AGENTES] = {"Claude", "Codex", "Antigravity"};

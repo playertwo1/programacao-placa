@@ -7,6 +7,7 @@
 // Quem fecha detalhes: as funcoes close() das paginas apagam os proprios detalhes;
 // nav_goto() apenas esvazia a pilha de "voltar" sem chamar nada.
 #include "nav.h"
+#include "descanso_eco.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -154,7 +155,7 @@ typedef enum { G_LEFT, G_RIGHT, G_DOWN } gesto_t;
 // Retorna true se o gesto foi tratado (e o toque deve ser consumido).
 static bool dispatch(gesto_t g)
 {
-    if (s_block > 0) return false;
+    if (s_block > 0 || descanso_eco_ativo()) return false;
     bool idle = s_idle_fn ? s_idle_fn() : true;
     if (s_cur == NAV_DESCANSO && s_stack_n == 0 && !idle) return false;
 
