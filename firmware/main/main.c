@@ -968,7 +968,7 @@ static void refresh_ui(lv_timer_t *t)
     set_visible(s_rem_view, is_rem);
 #endif
     set_visible(s_err_view, is_err);
-#ifdef CONFIG_APP_PROGRAMACAO
+#if defined(CONFIG_APP_PROGRAMACAO) || defined(CONFIG_APP_TRABALHO)
     set_visible(s_face, false);
 #else
     set_visible(s_face, !economico && !is_err && !is_task && !is_rem);
@@ -983,7 +983,10 @@ static void refresh_ui(lv_timer_t *t)
 
     if (economico) return;
     if (is_idle) {
-#ifndef CONFIG_APP_PROGRAMACAO
+#ifdef CONFIG_APP_TRABALHO
+        if (trabalho_ui_is_open()) return;
+#endif
+#if !defined(CONFIG_APP_PROGRAMACAO) && !defined(CONFIG_APP_TRABALHO)
         bento_face_set_compact(false);
         lv_obj_set_pos(s_face, 0, 180);
 #endif
@@ -994,7 +997,7 @@ static void refresh_ui(lv_timer_t *t)
             s_hint_amber = amber;
             lv_obj_set_style_bg_color(s_hint_l, lv_color_hex(amber ? COL_AMBER : COL_MUTED), 0);
         }
-#ifndef CONFIG_APP_PROGRAMACAO
+#if !defined(CONFIG_APP_PROGRAMACAO) && !defined(CONFIG_APP_TRABALHO)
         bool holding_face = (s_face_hold_active && (now_us - s_face_hold_start_us) >= 300000LL);
         bento_face_set_state(holding_face ? BENTO_FACE_LISTENING : BENTO_FACE_CALM, holding_face ? 40 : 0);
 #endif
@@ -1009,6 +1012,7 @@ static void refresh_ui(lv_timer_t *t)
 
 #ifndef CONFIG_APP_PROGRAMACAO
     if (is_act) {
+        if (!s_active_view || !s_face) return;
         bool allow_expand = (mode == VIEW_SPEAKING || mode == VIEW_THINKING);
         if (allow_expand && s_faixa_conversa) {
             int fx = (mode == VIEW_THINKING) ? 148 : 110;
@@ -1095,6 +1099,7 @@ static void refresh_ui(lv_timer_t *t)
     }
 
     if (is_task) {
+        if (!s_task_view) return;
         if (MODO_PREVIA(UI_PREVIEW_TASK_ADDED)) {
             set_text_if_changed(s_task_added_title, "Comprar leite");
             set_text_if_changed(s_task_added_sub, "Adicionada à lista de tarefas");
@@ -1611,7 +1616,7 @@ static void build_ui(void)
 #endif
 
     build_idle_view(scr);
-#ifndef CONFIG_APP_PROGRAMACAO
+#if !defined(CONFIG_APP_PROGRAMACAO) && !defined(CONFIG_APP_TRABALHO)
     build_active_view(scr);
 
     s_face = bento_face_create(scr, 480);
@@ -1633,9 +1638,11 @@ static void build_ui(void)
     s_dots = nav_dots_create(scr, NAV_DESCANSO, true);
 #endif
 
-#ifndef CONFIG_APP_PROGRAMACAO
+#if !defined(CONFIG_APP_PROGRAMACAO) && !defined(CONFIG_APP_TRABALHO)
     build_active_overlay_buttons(scr);
     build_task_view(scr);
+#endif
+#ifndef CONFIG_APP_PROGRAMACAO
     build_rem_view(scr);
 #endif
     build_err_view(scr);
@@ -1794,14 +1801,16 @@ void app_main(void)
     s_has_ai = ai_start();  // Trabalho e Programação não têm voz (D7)
 #endif
 
-#ifndef CONFIG_APP_PROGRAMACAO
+#if !defined(CONFIG_APP_PROGRAMACAO) && !defined(CONFIG_APP_TRABALHO)
     bento_init();
 #endif
     tasks_init();
 #if !defined(CONFIG_APP_TRABALHO) && !defined(CONFIG_APP_PROGRAMACAO)
     agenda_ui_init();
 #endif
+#if !defined(CONFIG_APP_PROGRAMACAO) && !defined(CONFIG_APP_TRABALHO)
     memory_init();
+#endif
     alarms_init();
     weather_start();
 

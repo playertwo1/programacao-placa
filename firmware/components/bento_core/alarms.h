@@ -51,6 +51,16 @@ void alarms_set_snooze_duration_sec(int sec);
 // válida), com o id do alarme, o rótulo e o horário (s Unix) da ocorrência perdida.
 bool alarms_take_missed(uint32_t *out_id, char *out_label, size_t len, int64_t *out_when_ts);
 
+// Sincroniza alarmes vindos do Orbit (Meu Dia / Agenda), sem apagar alarmes locais do usuário.
+typedef struct {
+    uint32_t orbit_id;
+    int hour;
+    int min;
+    char label[64];
+} alarm_orbit_entry_t;
+void alarms_sync_orbit(const alarm_orbit_entry_t *entries, int count, time_t now);
+uint32_t alarms_versao(void);
+
 // F1.3 / F4.2 / F4.3: prontidão do agendador, bloqueio antes de reiniciar e flush síncrono.
 bool alarms_pronto(void);
 bool alarms_tem_em_breve(time_t now, int margem_seg);

@@ -22,7 +22,7 @@ trab_ctx_t g_trab;
 
 static lv_obj_t *s_conteudo, *s_pontos[N_PAGINAS], *s_lista;
 static lv_timer_t *s_timer, *s_timer_botoes;
-static int s_pagina, s_lista_y, s_lista_h, s_ag_qtd;
+static int s_pagina, s_lista_y, s_lista_h, s_ag_qtd, s_msg_idx;
 static bool s_reset_rolagem, s_oculto, s_linhas_orbit;
 static uint32_t s_assin;
 
@@ -283,50 +283,35 @@ static void pagina_hoje(const orbit_resumo_t *r, orbit_estado_t e, time_t recebi
     lv_obj_t *ag = trab_caixa(s_conteudo, 20, 380, 440, 54, 16);
     lv_obj_add_flag(ag, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(ag, cb_ir_pag, LV_EVENT_CLICKED, (void *)(intptr_t)3);
-    orbit_agenda_t *oa = orbit_agenda_novo();
-    orbit_estado_t ea = oa ? orbit_agenda_obter(oa, NULL) : ORBIT_NUNCA;
+    orbit_agenda_item_t ag1 = {0};
+    bool ag_cal_ok = false;
+    int ag_tot = 0;
+    bool ag_tem = orbit_agenda_primeiro(&ag1, &ag_cal_ok, &ag_tot, agora);
     if (r->prox_compromisso_ok && r->prox_compromisso) {
         trab_hhmm(r->prox_compromisso, h, sizeof h);
-        const char *rot = "Próximo compromisso";
-        if (ea != ORBIT_NUNCA) {
-            for (int i = 0; i < oa->n; i++) {
-                if (oa->itens[i].tipo == ORBIT_AGENDA_CALENDAR && strcmp(oa->itens[i].hora, h) == 0) {
-                    rot = oa->itens[i].titulo;
-                    break;
-                }
-            }
-        }
+        const char *rot = (ag_tem && ag1.tipo == ORBIT_AGENDA_CALENDAR && strcmp(ag1.hora, h) == 0)
+                              ? ag1.titulo : "Próximo compromisso";
         lv_obj_align(trab_texto(ag, &font_inter_24, COL_IVORY, 0, 0, h), LV_ALIGN_LEFT_MID, 16, 0);
         lv_obj_t *lb = trab_texto(ag, &font_inter_24, COL_MUTED, 0, 0, rot);
         lv_label_set_long_mode(lb, LV_LABEL_LONG_DOT);
         lv_obj_set_size(lb, 304, 30);
         lv_obj_align(lb, LV_ALIGN_LEFT_MID, 112, 0);
-    } else if (ea != ORBIT_NUNCA && oa->n > 0) {
-        char now_hhmm[6];
-        trab_hhmm(agora, now_hhmm, sizeof now_hhmm);
-        const orbit_agenda_item_t *it = &oa->itens[0];
-        for (int i = 0; i < oa->n; i++) {
-            if (oa->itens[i].hora[0] && strcmp(oa->itens[i].hora, now_hhmm) >= 0) {
-                it = &oa->itens[i];
-                break;
-            }
-        }
-        const char *tag_ag = it->hora[0] ? it->hora : (it->dia_todo ? "Dia todo" : "Hoje");
-        lv_obj_align(trab_texto(ag, &font_inter_24, it->hora[0] ? COL_IVORY : COL_LARANJA, 0, 0, tag_ag), LV_ALIGN_LEFT_MID, 16, 0);
-        int x_tit = it->dia_todo && !it->hora[0] ? 128 : 112;
-        lv_obj_t *lb = trab_texto(ag, &font_inter_24, COL_MUTED, 0, 0, it->titulo);
+    } else if (ag_tem) {
+        const char *tag_ag = ag1.hora[0] ? ag1.hora : (ag1.dia_todo ? "Dia todo" : "Hoje");
+        lv_obj_align(trab_texto(ag, &font_inter_24, ag1.hora[0] ? COL_IVORY : COL_LARANJA, 0, 0, tag_ag), LV_ALIGN_LEFT_MID, 16, 0);
+        int x_tit = ag1.dia_todo && !ag1.hora[0] ? 128 : 112;
+        lv_obj_t *lb = trab_texto(ag, &font_inter_24, COL_MUTED, 0, 0, ag1.titulo);
         lv_label_set_long_mode(lb, LV_LABEL_LONG_DOT);
-        lv_obj_set_size(lb, oa->total > 1 ? 440 - x_tit - 68 : 440 - x_tit - 16, 30);
+        lv_obj_set_size(lb, ag_tot > 1 ? 440 - x_tit - 68 : 440 - x_tit - 16, 30);
         lv_obj_align(lb, LV_ALIGN_LEFT_MID, x_tit, 0);
-        if (oa->total > 1) {
-            snprintf(b, sizeof b, "+%d", oa->total - 1);
+        if (ag_tot > 1) {
+            snprintf(b, sizeof b, "+%d", ag_tot - 1);
             lv_obj_align(trab_texto(ag, &font_inter_20, COL_MUTED, 0, 0, b), LV_ALIGN_RIGHT_MID, -16, 0);
         }
     } else {
-        bool indisp = !r->prox_compromisso_ok && (ea == ORBIT_NUNCA || !oa->calendario_ok);
+        bool indisp = !r->prox_compromisso_ok && !ag_cal_ok;
         lv_obj_center(trab_texto(ag, &font_inter_24, COL_MUTED, 0, 0, indisp ? "Indisponível" : "Sem compromisso"));
     }
-    free(oa);
 }
 
 static void linha_info(int y, const char *rotulo, const char *valor, uint32_t cor_valor)
@@ -344,6 +329,17 @@ static void faixa_espera(int x, const char *rotulo, int n, bool atual, uint32_t 
     uint32_t cor = n == ORBIT_AUSENTE || !atual ? COL_MUTED : (n > 0 && cor_alerta ? cor_alerta : COL_IVORY);
     lv_obj_align(trab_texto(c, &font_inter_20, COL_MUTED, 0, 0, rotulo), LV_ALIGN_LEFT_MID, 12, 0);
     lv_obj_align(trab_texto(c, &font_inter_24, cor, 0, 0, b), LV_ALIGN_RIGHT_MID, -12, 0);
+}
+
+static void cb_msg_nav(lv_event_t *ev)
+{
+    if (nav_gesture_consumed()) return;
+    int d = (int)(intptr_t)lv_event_get_user_data(ev);
+    int q = orbit_mensagens_qtd();
+    if (q <= 1) return;
+    s_msg_idx = (s_msg_idx + d + q) % q;
+    g_trab.forcar = true;
+    montar();
 }
 
 static void pagina_mensagens(const orbit_resumo_t *r, bool atual)
@@ -365,28 +361,46 @@ static void pagina_mensagens(const orbit_resumo_t *r, bool atual)
     faixa_espera(170, "1–4 h", r->espera_1a4h, atual, 0);
     faixa_espera(320, "> 4 h", r->espera_mais4h, atual, COL_LARANJA);
 
-    static orbit_mensagem_t m;
+    int q = orbit_mensagens_qtd();
+    if (q <= 0 || s_msg_idx >= q) s_msg_idx = 0;
+    orbit_mensagem_t *m = heap_caps_calloc(1, sizeof *m, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!m) m = calloc(1, sizeof *m);
     time_t em = 0;
-    orbit_estado_t e = orbit_mensagem_obter(&m, &em);
+    orbit_estado_t e = m ? orbit_mensagem_obter_idx(s_msg_idx, m, &em) : ORBIT_NUNCA;
     lv_obj_t *c = trab_caixa(s_conteudo, 20, 278, 440, 156, 20);
-    if (e == ORBIT_NUNCA || !m.tem) {
+    if (!m || e == ORBIT_NUNCA || !m->tem) {
         lv_obj_center(trab_texto(c, &font_inter_24, COL_MUTED, 0, 0,
                                  e == ORBIT_NUNCA ? "Mensagens indisponíveis" : "Nenhuma esperando resposta"));
+        free(m);
         return;
     }
     bool velha = e == ORBIT_DESATUALIZADO;
-    int min = trab_espera_agora(&m, em);
+    int min = trab_espera_agora(m, em);
     trab_espera_txt(min, b, sizeof b);
-    trab_texto(c, &font_inter_20, COL_MUTED, 16, 12, "MAIS ANTIGA SEM RESPOSTA");
-    lv_obj_align(trab_texto(c, &font_inter_20, velha ? COL_MUTED : (min >= 240 ? COL_LARANJA : COL_IVORY), 0, 0, b), LV_ALIGN_TOP_RIGHT, -16, 12);
-    lv_obj_t *nome = trab_texto(c, &font_inter_24, velha ? COL_MUTED : COL_IVORY, 16, 40, trab_nome_ou_padrao(m.nome));
+    if (q > 1) {
+        char nav_txt[48];
+        snprintf(nav_txt, sizeof nav_txt, "%d/%d · FILA", s_msg_idx + 1, q);
+        trab_texto(c, &font_inter_20, COL_MUTED, 16, 12, nav_txt);
+    } else {
+        trab_texto(c, &font_inter_20, COL_MUTED, 16, 12, "MAIS ANTIGA SEM RESPOSTA");
+    }
+    lv_obj_align(trab_texto(c, &font_inter_20, velha ? COL_MUTED : (min >= 240 ? COL_LARANJA : COL_IVORY), 0, 0, b),
+                 LV_ALIGN_TOP_RIGHT, q > 1 ? -96 : -16, 12);
+    lv_obj_t *nome = trab_texto(c, &font_inter_24, velha ? COL_MUTED : COL_IVORY, 16, 40, trab_nome_ou_padrao(m->nome));
     lv_label_set_long_mode(nome, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(nome, 408);
-    lv_obj_t *tx = trab_texto(c, &font_inter_20, COL_MUTED, 16, 72, m.texto[0] ? m.texto : "(sem texto)");
+    lv_obj_set_width(nome, q > 1 ? 328 : 408);
+    lv_obj_t *tx = trab_texto(c, &font_inter_20, COL_MUTED, 16, 72, m->texto[0] ? m->texto : "(sem texto)");
     lv_label_set_long_mode(tx, LV_LABEL_LONG_DOT);
     lv_obj_set_size(tx, 408, 72);
+    free(m);
     lv_obj_add_flag(c, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(c, trab_abrir_msg, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(c, trab_abrir_msg, LV_EVENT_CLICKED, (void *)(intptr_t)s_msg_idx);
+    if (q > 1) {
+        lv_obj_t *ba = ui_button(c, 36, 32, 10, COL_BG, COL_BORDA, 1, &font_inter_20, COL_IVORY, "<", cb_msg_nav, (void *)(intptr_t)-1);
+        lv_obj_set_pos(ba, 352, 8);
+        lv_obj_t *bp = ui_button(c, 36, 32, 10, COL_BG, COL_BORDA, 1, &font_inter_20, COL_IVORY, ">", cb_msg_nav, (void *)(intptr_t)1);
+        lv_obj_set_pos(bp, 392, 8);
+    }
 }
 
 static void marcar_feita(lv_event_t *ev)
@@ -737,7 +751,12 @@ static void pontos_atualizar(void)
     }
 }
 
-static uint32_t assinatura(void) { return orbit_versao() * 2654435761u + (uint32_t)(time(NULL) / 60); }
+static uint32_t assinatura(void)
+{
+    char err[48];
+    uint32_t has_err = orbit_acao_erro(err, sizeof err) ? 1u : 0u;
+    return orbit_versao() * 2654435761u + alarms_versao() * 2246822519u + has_err * 374761393u + (uint32_t)(time(NULL) / 60);
+}
 
 static void montar(void)
 {
@@ -766,6 +785,13 @@ static void montar(void)
     if (s_lista && s_lista_y > 0) {
         int max = s_lista_h > 336 ? s_lista_h - 336 : 0;
         lv_obj_scroll_to_y(s_lista, s_lista_y > max ? max : s_lista_y, LV_ANIM_OFF);
+    }
+    char err_msg[48];
+    if (orbit_acao_erro(err_msg, sizeof err_msg)) {
+        lv_obj_t *av = trab_caixa(s_conteudo, 40, 400, 400, 36, 12);
+        lv_obj_set_style_bg_color(av, lv_color_hex(0x3A1E10), 0);
+        lv_obj_set_style_border_color(av, lv_color_hex(COL_LARANJA), 0);
+        lv_obj_center(trab_texto(av, &font_inter_20, COL_LARANJA, 0, 0, err_msg));
     }
     g_trab.forcar = false;
     s_assin = assinatura();
@@ -817,7 +843,7 @@ static void tick(lv_timer_t *t)
         trab_msg_overlay_tick();
         return;
     }
-    if ((s_pagina == 0 || s_pagina == 1 || s_pagina == 2 || s_pagina == 3) && !g_trab.forcar && assinatura() == s_assin) return;
+    if ((s_pagina >= 0 && s_pagina < N_PAGINAS) && !g_trab.forcar && assinatura() == s_assin) return;
     montar();
 }
 

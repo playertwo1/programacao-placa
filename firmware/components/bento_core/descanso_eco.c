@@ -33,6 +33,7 @@ static lv_obj_t *ajustes, *estilos, *resumo, *sub_tempo, *sub_estilos;
 static lv_obj_t *botoes_tempo[N_TEMPOS], *botoes_estilo[ESTILOS];
 static int hora = -1, minuto = -1;
 static int64_t atualizacao_us;
+static void (*ao_acordar_cb)(void);
 
 void descanso_eco_init(void)
 {
@@ -267,8 +268,11 @@ bool descanso_eco_acordar(void)
     tela = NULL;
     lv_display_trigger_activity(NULL);
     bsp_display_brightness_set(settings_get_brightness());
+    if (ao_acordar_cb) ao_acordar_cb();
     return true;
 }
+
+void descanso_eco_registrar_ao_acordar(void (*cb)(void)) { ao_acordar_cb = cb; }
 
 static void acordar_toque(lv_event_t *e)
 {

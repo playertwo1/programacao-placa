@@ -306,6 +306,23 @@ bool orbit_agenda_ler(const char *json, orbit_agenda_t *saida)
     return ok;
 }
 
+static bool ler_msg_obj(const cJSON *l, orbit_mensagem_t *m)
+{
+    static const char *const ult[] = {"ref", "name", "text", "waitingMin", NULL};
+    if (!cJSON_IsObject(l) || !orbit_json_dentro(l, ult)) return false;
+    char ref[24];
+    if (!orbit_json_texto_obrigatorio(l, "ref", 16, ref, sizeof ref) || strlen(ref) != 16) return false;
+    for (int i = 0; i < 16; i++)
+        if (!((ref[i] >= '0' && ref[i] <= '9') || (ref[i] >= 'a' && ref[i] <= 'f'))) return false;
+    memcpy(m->ref, ref, 17);
+    if (!orbit_json_texto_obrigatorio(l, "name", 100, m->nome, sizeof m->nome) ||
+        !orbit_json_texto_obrigatorio(l, "text", 580, m->texto, sizeof m->texto) ||
+        !orbit_json_contagem_ate(l, "waitingMin", &m->espera_min, ORBIT_MAX_ESPERA_MIN) ||
+        m->espera_min == ORBIT_AUSENTE) return false;
+    m->tem = true;
+    return true;
+}
+
 bool orbit_mensagem_ler(const char *json, orbit_mensagem_t *saida)
 {
     if (!json || strlen(json) > ORBIT_MAX_MENSAGEM_BYTES) return false;
@@ -314,7 +331,6 @@ bool orbit_mensagem_ler(const char *json, orbit_mensagem_t *saida)
     orbit_mensagem_t m = {0};
     if (!cJSON_IsObject(j)) goto fim;
     static const char *const raiz[] = {"schema", "generatedAt", "awaitingReply", "last", NULL};
-    static const char *const ult[] = {"ref", "name", "text", "waitingMin", NULL};
     if (!orbit_json_dentro(j, raiz)) goto fim;
     const cJSON *sch = cJSON_GetObjectItemCaseSensitive(j, "schema");
     const cJSON *g = cJSON_GetObjectItemCaseSensitive(j, "generatedAt");
@@ -322,22 +338,47 @@ bool orbit_mensagem_ler(const char *json, orbit_mensagem_t *saida)
     if (!orbit_json_contagem(j, "awaitingReply", &m.sem_resposta) || m.sem_resposta == ORBIT_AUSENTE) goto fim;
     const cJSON *l = cJSON_GetObjectItemCaseSensitive(j, "last");
     if (!l) goto fim;
-    if (!cJSON_IsNull(l)) {
-        if (!cJSON_IsObject(l) || !orbit_json_dentro(l, ult)) goto fim;
-        char ref[24];
-        if (!orbit_json_texto_obrigatorio(l, "ref", 16, ref, sizeof ref) || strlen(ref) != 16) goto fim;
-        for (int i = 0; i < 16; i++)
-            if (!((ref[i] >= '0' && ref[i] <= '9') || (ref[i] >= 'a' && ref[i] <= 'f'))) goto fim;
-        memcpy(m.ref, ref, 17);
-        if (!orbit_json_texto_obrigatorio(l, "name", 100, m.nome, sizeof m.nome) ||
-            !orbit_json_texto_obrigatorio(l, "text", 580, m.texto, sizeof m.texto) ||
-            !orbit_json_contagem_ate(l, "waitingMin", &m.espera_min, ORBIT_MAX_ESPERA_MIN) ||
-            m.espera_min == ORBIT_AUSENTE) goto fim;
-        m.tem = true;
-    }
+    if (!cJSON_IsNull(l) && !ler_msg_obj(l, &m)) goto fim;
     ok = true;
 fim:
     cJSON_Delete(j);
     if (ok && saida) *saida = m;
+    return ok;
+}
+
+bool orbit_mensagens_fila_ler(const char *json, orbit_mensagem_t *out, int max, int *out_n, int *out_sem_resposta, time_t *out_gerado)
+{
+    if (!json || !out || max <= 0 || strlen(json) > ORBIT_MAX_FILA_MSG_BYTES) return false;
+    cJSON *j = cJSON_Parse(json);
+    bool ok = false;
+    int n = 0, sem_resp = 0;
+    time_t gerado = 0;
+    if (!cJSON_IsObject(j)) goto fim;
+    static const char *const raiz[] = {"schema", "generatedAt", "awaitingReply", "items", NULL};
+    if (!orbit_json_dentro(j, raiz)) goto fim;
+    const cJSON *sch = cJSON_GetObjectItemCaseSensitive(j, "schema");
+    const cJSON *g = cJSON_GetObjectItemCaseSensitive(j, "generatedAt");
+    const cJSON *items = cJSON_GetObjectItemCaseSensitive(j, "items");
+    if (!cJSON_IsNumber(sch) || sch->valuedouble != 1 ||
+        !cJSON_IsString(g) || !util_parse_iso_utc(g->valuestring, &gerado) ||
+        !orbit_json_contagem(j, "awaitingReply", &sem_resp) || sem_resp == ORBIT_AUSENTE ||
+        !cJSON_IsArray(items)) goto fim;
+    const cJSON *it;
+    cJSON_ArrayForEach(it, items) {
+        if (n >= max) break;
+        orbit_mensagem_t m = {0};
+        m.sem_resposta = sem_resp;
+        m.gerado = gerado;
+        if (!ler_msg_obj(it, &m)) goto fim;
+        out[n++] = m;
+    }
+    ok = true;
+fim:
+    cJSON_Delete(j);
+    if (ok) {
+        if (out_n) *out_n = n;
+        if (out_sem_resposta) *out_sem_resposta = sem_resp;
+        if (out_gerado) *out_gerado = gerado;
+    }
     return ok;
 }

@@ -195,6 +195,18 @@ int http_request_psram(const char *url, esp_http_client_method_t m, const char *
     return 200;
 }
 
+http_sess_t *http_sess_open(void) { return NULL; }
+void http_sess_close(http_sess_t *sess) { (void)sess; }
+int http_request_psram_ex(const char *url, esp_http_client_method_t m, const char *bearer, const char *ctype,
+                          const char *body, int body_len, int timeout_ms, char **out, size_t max,
+                          const char *if_none_match, char *out_etag, size_t out_etag_n,
+                          http_sess_t *sess)
+{
+    (void)if_none_match; (void)sess;
+    if (out_etag && out_etag_n) out_etag[0] = '\0';
+    return http_request_psram(url, m, bearer, ctype, body, body_len, timeout_ms, out, max);
+}
+
 // Calendário da tela Agenda: compromissos de hoje e dos próximos dias, relativos à hora atual.
 void sim_fixtures_gravar_agenda(void)
 {

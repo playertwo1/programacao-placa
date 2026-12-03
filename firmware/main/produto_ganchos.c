@@ -13,6 +13,7 @@
 #include "weather.h"
 #include "wifi_ui.h"
 #ifdef CONFIG_APP_TRABALHO
+#include "orbit.h"
 #include "trabalho_ui.h"
 #else
 #include "casa_ui.h"
@@ -212,6 +213,78 @@ static int tema_casa(int novo_tema)
 static void abrir_galeria_casa(void) { casa_ui_galeria_abrir(); }
 #endif
 
+#ifdef CONFIG_APP_TRABALHO
+static void fmt_hhmm_trab(time_t ts, char out[8])
+{
+    struct tm tm_;
+    localtime_r(&ts, &tm_);
+    snprintf(out, 8, "%02d:%02d", tm_.tm_hour, tm_.tm_min);
+}
+
+static void trabalho_saude_linhas(char *sub, size_t ns, char t[3][48], char d[3][96], uint32_t cor_t[3])
+{
+    orbit_saude_t s = {0};
+    orbit_saude_obter(&s);
+    orbit_resumo_t r = {0};
+    time_t rec = 0;
+    orbit_estado_t est = orbit_obter(&r, &rec);
+
+    if (!s.conectado_wifi) snprintf(sub, ns, "Sem Wi-Fi · Dados locais");
+    else if (est == ORBIT_ATUAL) snprintf(sub, ns, "Orbit conectado · Sincronizado");
+    else if (!s.configurado) snprintf(sub, ns, "Orbit não configurado");
+    else snprintf(sub, ns, "Sem resposta atual do Orbit");
+
+    if (s.conectado_wifi) {
+        char ip[24] = "";
+        net_ip(ip, sizeof ip);
+        snprintf(t[0], 48, "Wi-Fi · %.34s", s.ssid[0] ? s.ssid : "Conectado");
+        cor_t[0] = COL_IVORY;
+        snprintf(d[0], 96, ip[0] ? "IP %.24s" : "Conectado", ip);
+    } else {
+        snprintf(t[0], 48, "Wi-Fi · Desconectado");
+        cor_t[0] = COL_AMBER;
+        snprintf(d[0], 96, "Abra Redes Wi-Fi para conectar");
+    }
+
+    char hm[8] = "--:--";
+    if (rec > 0) fmt_hhmm_trab(rec, hm);
+    if (est == ORBIT_ATUAL) {
+        snprintf(t[1], 48, "Orbit · Atualizado %s", hm);
+        cor_t[1] = COL_IVORY;
+    } else if (est == ORBIT_DESATUALIZADO) {
+        snprintf(t[1], 48, "Orbit · Desatualizado às %s", hm);
+        cor_t[1] = COL_AMBER;
+    } else {
+        snprintf(t[1], 48, "Orbit · Indisponível");
+        cor_t[1] = COL_MUTED;
+    }
+    snprintf(d[1], 96, "%.95s", s.configurado ? s.url : "URL não configurada");
+
+    if (!s.configurado) {
+        snprintf(t[2], 48, "Serviço · N/C");
+        cor_t[2] = COL_MUTED;
+        snprintf(d[2], 96, "Configure via portal ou !orbit");
+    } else if (s.ultimo_http == 200 || s.ultimo_http == 304) {
+        snprintf(t[2], 48, "Serviço · HTTP %d", s.ultimo_http);
+        cor_t[2] = COL_IVORY;
+        int msgs = orbit_mensagens_qtd();
+        snprintf(d[2], 96, "Retornos: %d · Fila: %d", r.pend_hoje >= 0 ? r.pend_hoje : 0, msgs);
+    } else if (s.ultimo_http == 401 || s.ultimo_http == 403) {
+        snprintf(t[2], 48, "Chave recusada (HTTP %d)", s.ultimo_http);
+        cor_t[2] = COL_RED;
+        snprintf(d[2], 96, "Confira device.secret / NVS key");
+    } else if (s.ultimo_http > 0) {
+        snprintf(t[2], 48, "Serviço · HTTP %d", s.ultimo_http);
+        cor_t[2] = COL_AMBER;
+        snprintf(d[2], 96, "Aguardando resposta válida");
+    } else {
+        snprintf(t[2], 48, "Serviço · Offline");
+        cor_t[2] = COL_AMBER;
+        snprintf(d[2], 96, "Verifique OrbitCompanion (:8090)");
+    }
+}
+#endif
+
 extern bool main_alarme_ativo(void);
 
 static const produto_ganchos_t k_ganchos = {
@@ -227,6 +300,8 @@ static const produto_ganchos_t k_ganchos = {
     .saude = saude_linhas,
     .tema_casa = tema_casa,
     .abrir_galeria_casa = abrir_galeria_casa,
+#elif defined(CONFIG_APP_TRABALHO)
+    .saude = trabalho_saude_linhas,
 #endif
     .cidade = cidade,
     .alarme_tocando = main_alarme_ativo,

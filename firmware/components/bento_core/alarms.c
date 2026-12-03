@@ -31,6 +31,7 @@ typedef struct {
     int64_t last_key;
     int snooze_count;     // adiamentos nesta ocorrência (máx 5)
     int64_t snooze_until; // timestamp até o qual está adiado
+    uint32_t orbit_id;    // >0 = sincronizado do Orbit
     char label[64];
 } alarm_item_t;
 
@@ -39,6 +40,7 @@ static const char *TAG = "alarms";
 static EXT_RAM_BSS_ATTR alarm_item_t s_alarms[MAX_ALARMS];
 static int s_count = 0;
 static uint32_t s_next_id = 1;
+static uint32_t s_versao = 0;
 static SemaphoreHandle_t s_lock;
 static persist_debounce_t s_save_db;
 static const persist_legacy_t k_legacy = { .ns = "alarms", .key = "list", .is_blob = false };
@@ -191,6 +193,7 @@ static void on_save_timer(void)
         cJSON_AddNumberToObject(it, "k", (double)s_alarms[i].last_key);
         cJSON_AddNumberToObject(it, "snzc", s_alarms[i].snooze_count);
         if (s_alarms[i].snooze_until > 0) cJSON_AddNumberToObject(it, "snzu", (double)s_alarms[i].snooze_until);
+        if (s_alarms[i].orbit_id > 0) cJSON_AddNumberToObject(it, "orb", (double)s_alarms[i].orbit_id);
         cJSON_AddStringToObject(it, "l", s_alarms[i].label);
         cJSON_AddItemToArray(arr, it);
     }
@@ -207,6 +210,7 @@ static void on_save_timer(void)
 
 static void schedule_save(void)
 {
+    s_versao++;
     persist_debounce_kick(&s_save_db);
 }
 
@@ -264,6 +268,7 @@ void alarms_init(void)
                     cJSON *lk = cJSON_GetObjectItem(it, "k");
                     cJSON *snzc = cJSON_GetObjectItem(it, "snzc");
                     cJSON *snzu = cJSON_GetObjectItem(it, "snzu");
+                    cJSON *orb = cJSON_GetObjectItem(it, "orb");
                     const char *lbl = cJSON_GetStringValue(cJSON_GetObjectItem(it, "l"));
 
                     uint32_t aid = (cJSON_IsNumber(id) && id->valuedouble >= 1)
@@ -294,6 +299,8 @@ void alarms_init(void)
                     a->snooze_count = cJSON_IsNumber(snzc) ? snzc->valueint : 0;
                     a->snooze_until = (cJSON_IsNumber(snzu) && snzu->valuedouble > 0)
                                           ? (int64_t)snzu->valuedouble : 0;
+                    a->orbit_id = (cJSON_IsNumber(orb) && orb->valuedouble >= 1)
+                                      ? (uint32_t)orb->valuedouble : 0;
                     strlcpy(a->label, (lbl && lbl[0]) ? lbl : "Alarme", sizeof(a->label));
                     s_count++;
                 }
@@ -338,6 +345,7 @@ bool alarms_add_full(int hour, int min, alarm_repeat_mode_t mode, uint8_t days_m
         return false;
     }
     alarm_item_t *a = &s_alarms[s_count];
+    memset(a, 0, sizeof *a);
     a->id = s_next_id++;
     a->hour = hour;
     a->min = min;
@@ -1419,4 +1427,96 @@ void alarms_preparar_reinicio(void)
     persist_debounce_cancelar(&s_save_db);
     if (!s_lock || s_formato_novo) return;
     on_save_timer();
+}
+
+uint32_t alarms_versao(void)
+{
+    if (!s_lock) return s_versao;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    uint32_t v = s_versao;
+    xSemaphoreGive(s_lock);
+    return v;
+}
+
+void alarms_sync_orbit(const alarm_orbit_entry_t *entries, int count, time_t now)
+{
+    if (!s_lock || now <= 1700000000) return;
+    if (count < 0) count = 0;
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
+    int now_min = tm_now.tm_hour * 60 + tm_now.tm_min;
+    int64_t cur_key = occurrence_key(&tm_now);
+    bool changed = false;
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (int i = 0; i < s_count; ) {
+        if (s_alarms[i].orbit_id == 0) { i++; continue; }
+        bool keep = false;
+        for (int j = 0; j < count; j++) {
+            if (entries && entries[j].orbit_id == s_alarms[i].orbit_id) { keep = true; break; }
+        }
+        if (!keep) {
+            if (i < s_count - 1) {
+                memmove(&s_alarms[i], &s_alarms[i + 1], (size_t)(s_count - 1 - i) * sizeof(alarm_item_t));
+            }
+            s_count--;
+            changed = true;
+            continue;
+        }
+        i++;
+    }
+
+    for (int j = 0; entries && j < count; j++) {
+        const alarm_orbit_entry_t *e = &entries[j];
+        if (e->orbit_id == 0 || e->hour < 0 || e->hour > 23 || e->min < 0 || e->min > 59) continue;
+        const char *lbl = e->label[0] ? e->label : "Alarme Orbit";
+        int idx = -1;
+        for (int i = 0; i < s_count; i++) {
+            if (s_alarms[i].orbit_id == e->orbit_id) { idx = i; break; }
+        }
+        bool future = (e->hour * 60 + e->min) > now_min;
+        if (idx >= 0) {
+            alarm_item_t *a = &s_alarms[idx];
+            if (strcmp(a->label, lbl) != 0) {
+                strlcpy(a->label, lbl, sizeof a->label);
+                changed = true;
+            }
+            if (a->hour != e->hour || a->min != e->min) {
+                a->hour = e->hour;
+                a->min = e->min;
+                a->snooze_count = 0;
+                a->snooze_until = 0;
+                a->enabled = future;
+                a->last_key = future ? -1 : cur_key;
+                changed = true;
+            }
+        } else {
+            bool dup_local = false;
+            for (int i = 0; i < s_count; i++) {
+                if (s_alarms[i].orbit_id == 0 && s_alarms[i].hour == e->hour &&
+                    s_alarms[i].min == e->min && strcmp(s_alarms[i].label, lbl) == 0) {
+                    dup_local = true;
+                    break;
+                }
+            }
+            if (!dup_local && s_count < MAX_ALARMS) {
+                alarm_item_t *a = &s_alarms[s_count++];
+                memset(a, 0, sizeof *a);
+                a->id = s_next_id++;
+                a->orbit_id = e->orbit_id;
+                a->hour = e->hour;
+                a->min = e->min;
+                a->rep_mode = ALARM_REP_ONCE;
+                a->month_day = 1;
+                a->pos_week = 1;
+                a->pos_wday = 1;
+                a->enabled = future;
+                a->last_key = future ? -1 : cur_key;
+                strlcpy(a->label, lbl, sizeof a->label);
+                changed = true;
+            }
+        }
+    }
+    xSemaphoreGive(s_lock);
+    if (changed) schedule_save();
 }

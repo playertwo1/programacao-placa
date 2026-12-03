@@ -14,7 +14,9 @@
 #define ORBIT_MAX_TAREFAS_BYTES 6144
 #define ORBIT_MAX_AGENDA_BYTES 4096
 #define ORBIT_MAX_MENSAGEM_BYTES 1536
+#define ORBIT_MAX_FILA_MSG_BYTES 4096
 #define ORBIT_CACHE_KEY "cache-orbit"
+#define ORBIT_CACHE_TAREFAS_KEY "cache-orbit-tarefas"
 
 void orbit_garantir_lock(void);
 void orbit_lock(void);
@@ -35,3 +37,4 @@ void orbit_json_copiar_hora(char *dst, const cJSON *v);
 bool orbit_json_hora_valida_ou_nula(const cJSON *v, char dst[6]);
 bool orbit_json_dia_valido(const cJSON *v, char dst[11]);
 bool orbit_json_texto_obrigatorio(const cJSON *obj, const char *campo, size_t max_bytes, char *dst, size_t n);
+bool orbit_mensagens_fila_ler(const char *json, orbit_mensagem_t *out, int max, int *out_n, int *out_sem_resposta, time_t *out_gerado);

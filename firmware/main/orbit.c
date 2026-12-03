@@ -3,8 +3,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <lwip/sockets.h>
+#include <sys/socket.h>
+#endif
 
+#include "alarms.h"
 #include "audio.h"
+#include "descanso_eco.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -24,6 +31,10 @@ static bool s_tem;
 static time_t s_recebido_em;
 static int64_t s_recebido_us;
 static char s_url[160], s_chave[96];
+static char s_mdns_ip[16];
+static int s_ultimo_http;
+static char s_erro_acao[48];
+static int64_t s_erro_acao_us;
 
 typedef struct {
     char ssid[33];
@@ -39,7 +50,8 @@ static orbit_agenda_t *s_agenda;
 static bool s_tem_agenda;
 static time_t s_agenda_em;
 static int64_t s_agenda_us;
-static orbit_mensagem_t s_msg;
+static orbit_mensagem_t *s_msg_fila;
+static int s_msg_fila_n;
 static bool s_tem_msg;
 static time_t s_msg_em;
 static int64_t s_msg_us;
@@ -84,11 +96,62 @@ const char *orbit_url_da_rede_locked(void)
     return "";
 }
 
+static void aplicar_fallback_ip(const char *orig, const char *ip, char *out, size_t n)
+{
+    if (!ip || !ip[0] || strncmp(orig, "http://", 7) != 0) {
+        snprintf(out, n, "%s", orig);
+        return;
+    }
+    const char *p = strchr(orig + 7, ':');
+    if (p) snprintf(out, n, "http://%s%s", ip, p);
+    else snprintf(out, n, "http://%s", ip);
+}
+
 void orbit_acesso(char *base, size_t nb, char *chave, size_t nc)
 {
     orbit_lock();
-    snprintf(base, nb, "%s", orbit_url_da_rede_locked());
+    const char *orig = orbit_url_da_rede_locked();
+    if (orig[0] && s_mdns_ip[0]) aplicar_fallback_ip(orig, s_mdns_ip, base, nb);
+    else snprintf(base, nb, "%s", orig);
     snprintf(chave, nc, "%s", s_chave);
+    orbit_unlock();
+}
+
+static void registrar_erro_acao(const char *msg)
+{
+    orbit_garantir_lock();
+    orbit_lock();
+    snprintf(s_erro_acao, sizeof s_erro_acao, "%s", msg ? msg : "");
+    s_erro_acao_us = esp_timer_get_time();
+    s_versao++;
+    orbit_unlock();
+}
+
+bool orbit_acao_erro(char *dst, size_t n)
+{
+    orbit_garantir_lock();
+    orbit_lock();
+    bool ativo = s_erro_acao[0] && (esp_timer_get_time() - s_erro_acao_us) < 5000000LL;
+    if (!ativo) s_erro_acao[0] = 0;
+    if (dst && n) snprintf(dst, n, "%s", ativo ? s_erro_acao : "");
+    orbit_unlock();
+    return ativo;
+}
+
+void orbit_saude_obter(orbit_saude_t *saida)
+{
+    if (!saida) return;
+    memset(saida, 0, sizeof *saida);
+    orbit_garantir_lock();
+    saida->conectado_wifi = net_connected();
+    if (saida->conectado_wifi) net_ssid(saida->ssid, sizeof saida->ssid);
+    orbit_lock();
+    const char *orig = orbit_url_da_rede_locked();
+    saida->configurado = (orig[0] != '\0');
+    if (orig[0] && s_mdns_ip[0]) aplicar_fallback_ip(orig, s_mdns_ip, saida->url, sizeof saida->url);
+    else snprintf(saida->url, sizeof saida->url, "%s", orig);
+    saida->ultimo_http = s_ultimo_http;
+    saida->atualizado_em = s_tem ? s_recebido_em : 0;
     orbit_unlock();
 }
 
@@ -149,7 +212,104 @@ void orbit_esquecer(void)
 
 orbit_tarefas_t *orbit_tarefas_novo(void) { return orbit_aloc(sizeof(orbit_tarefas_t)); }
 
-static void guardar_tarefas(const orbit_tarefas_t *r)
+static bool parse_hhmm(const char *hm, int *out_h, int *out_m)
+{
+    int h = 0, m = 0;
+    if (!hm || strlen(hm) != 5 || sscanf(hm, "%d:%d", &h, &m) != 2 || h < 0 || h > 23 || m < 0 || m > 59)
+        return false;
+    *out_h = h;
+    *out_m = m;
+    return true;
+}
+
+static uint32_t fnv1a_31(const char *s)
+{
+    uint32_t h = 2166136261u;
+    for (; s && *s; s++) { h ^= (unsigned char)*s; h *= 16777619u; }
+    return (h & 0x7FFFFFFFu) | 1u;
+}
+
+// Sincroniza alarmTime do Orbit (Meu Dia e Agenda) com o despertador local sem duplicar.
+static void sincronizar_alarmes_orbit(void)
+{
+    alarm_orbit_entry_t *entries = orbit_aloc(16 * sizeof *entries);
+    if (!entries) return;
+    int count = 0;
+    orbit_lock();
+    if (s_tem_tarefas && s_tarefas) {
+        for (int i = 0; i < s_tarefas->n && count < 16; i++) {
+            const orbit_tarefa_t *t = &s_tarefas->t[i];
+            int h = 0, m = 0;
+            if (t->feita || !t->id || !t->alarme[0] || !parse_hhmm(t->alarme, &h, &m)) continue;
+            alarm_orbit_entry_t *e = &entries[count++];
+            e->orbit_id = t->id;
+            e->hour = h;
+            e->min = m;
+            orbit_copiar_utf8(e->label, sizeof e->label, t->titulo);
+        }
+    }
+    if (s_tem_agenda && s_agenda) {
+        for (int i = 0; i < s_agenda->n && count < 16; i++) {
+            const orbit_agenda_item_t *a = &s_agenda->itens[i];
+            int h = 0, m = 0;
+            if (!a->alarme[0] || !parse_hhmm(a->alarme, &h, &m)) continue;
+            uint32_t oid = (a->tipo == ORBIT_AGENDA_FOLLOWUP && a->id_tarefa > 0)
+                               ? a->id_tarefa
+                               : (0x80000000u | fnv1a_31(a->id_cal[0] ? a->id_cal : a->titulo));
+            bool dup = false;
+            for (int k = 0; k < count; k++) if (entries[k].orbit_id == oid) { dup = true; break; }
+            if (dup) continue;
+            alarm_orbit_entry_t *e = &entries[count++];
+            e->orbit_id = oid;
+            e->hour = h;
+            e->min = m;
+            orbit_copiar_utf8(e->label, sizeof e->label, a->titulo);
+        }
+    }
+    orbit_unlock();
+    alarms_sync_orbit(entries, count, time(NULL));
+    free(entries);
+}
+
+// Cache em flash somente com tarefas próprias (cliente vazio): regra D73 proíbe texto/nome de cliente no disco.
+static void salvar_cache_tarefas_proprias(const orbit_tarefas_t *r)
+{
+    if (!r) return;
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return;
+    cJSON_AddNumberToObject(root, "schema", 2);
+    cJSON_AddStringToObject(root, "generatedAt", "2026-01-01T00:00:00Z");
+    cJSON_AddStringToObject(root, "timezone", "America/Sao_Paulo");
+    cJSON_AddStringToObject(root, "day", "2026-01-01");
+    cJSON_AddNumberToObject(root, "offset", 0);
+    cJSON_AddBoolToObject(root, "hasMore", false);
+    cJSON *arr = cJSON_AddArrayToObject(root, "items");
+    int cnt = 0;
+    for (int i = 0; i < r->n && cnt < 20; i++) {
+        const orbit_tarefa_t *t = &r->t[i];
+        if (t->cliente[0] || !t->id || t->feita) continue;
+        cJSON *it = cJSON_CreateObject();
+        cJSON_AddNumberToObject(it, "id", (double)t->id);
+        cJSON_AddStringToObject(it, "title", t->titulo);
+        if (t->hora[0]) cJSON_AddStringToObject(it, "dueTime", t->hora);
+        else cJSON_AddNullToObject(it, "dueTime");
+        if (t->alarme[0]) cJSON_AddStringToObject(it, "alarmTime", t->alarme);
+        else cJSON_AddNullToObject(it, "alarmTime");
+        cJSON_AddBoolToObject(it, "overdue", t->atrasada);
+        cJSON_AddBoolToObject(it, "done", false);
+        cJSON_AddItemToArray(arr, it);
+        cnt++;
+    }
+    cJSON_AddNumberToObject(root, "total", cnt);
+    char *json = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (json) {
+        if (strlen(json) <= ORBIT_MAX_TAREFAS_BYTES) persist_save(ORBIT_CACHE_TAREFAS_KEY, json);
+        cJSON_free(json);
+    }
+}
+
+static void guardar_tarefas(const orbit_tarefas_t *r, bool persistir)
 {
     orbit_garantir_lock();
     orbit_lock();
@@ -162,6 +322,8 @@ static void guardar_tarefas(const orbit_tarefas_t *r)
         s_versao++;
     }
     orbit_unlock();
+    sincronizar_alarmes_orbit();
+    if (persistir) salvar_cache_tarefas_proprias(r);
 }
 
 bool orbit_tarefas_injetar(const char *json)
@@ -169,7 +331,7 @@ bool orbit_tarefas_injetar(const char *json)
     orbit_tarefas_t *r = orbit_tarefas_novo();
     if (!r) return false;
     bool ok = orbit_tarefas_ler(json, r);
-    if (ok) guardar_tarefas(r);
+    if (ok) guardar_tarefas(r, false);
     free(r);
     return ok;
 }
@@ -201,6 +363,7 @@ static void guardar_agenda(const orbit_agenda_t *ag)
         s_versao++;
     }
     orbit_unlock();
+    sincronizar_alarmes_orbit();
 }
 
 bool orbit_agenda_injetar(const char *json)
@@ -225,28 +388,95 @@ orbit_estado_t orbit_agenda_obter(orbit_agenda_t *saida, time_t *recebido_em)
     return !tem ? ORBIT_NUNCA : velho ? ORBIT_DESATUALIZADO : ORBIT_ATUAL;
 }
 
-static void guardar_mensagem(const orbit_mensagem_t *m)
+bool orbit_agenda_primeiro(orbit_agenda_item_t *saida, bool *cal_ok, int *total, time_t now)
+{
+    orbit_garantir_lock();
+    char now_hhmm[6];
+    struct tm tm_;
+    localtime_r(&now, &tm_);
+    snprintf(now_hhmm, sizeof now_hhmm, "%02d:%02d", tm_.tm_hour, tm_.tm_min);
+    orbit_lock();
+    bool tem = s_tem_agenda && s_agenda;
+    if (cal_ok) *cal_ok = tem && s_agenda->calendario_ok;
+    if (total) *total = tem ? s_agenda->total : 0;
+    bool ok = tem && s_agenda->n > 0;
+    if (ok && saida) {
+        const orbit_agenda_item_t *it = &s_agenda->itens[0];
+        for (int i = 0; i < s_agenda->n; i++) {
+            if (s_agenda->itens[i].hora[0] && strcmp(s_agenda->itens[i].hora, now_hhmm) >= 0) {
+                it = &s_agenda->itens[i];
+                break;
+            }
+        }
+        *saida = *it;
+    }
+    orbit_unlock();
+    return ok;
+}
+
+static orbit_mensagem_t *msg_fila_get(void)  // com lock
+{
+    if (!s_msg_fila) s_msg_fila = orbit_aloc(ORBIT_MSG_FILA_MAX * sizeof *s_msg_fila);
+    return s_msg_fila;
+}
+
+static void guardar_mensagens(const orbit_mensagem_t *items, int n, int sem_resposta, time_t gerado)
 {
     orbit_garantir_lock();
     orbit_lock();
-    s_msg = *m;
-    s_tem_msg = true;
-    s_msg_em = time(NULL);
-    s_msg_us = esp_timer_get_time();
-    s_versao++;
+    orbit_mensagem_t *f = msg_fila_get();
+    if (f) {
+        memset(f, 0, ORBIT_MSG_FILA_MAX * sizeof *f);
+        if (n > 0 && items) {
+            int k = n > ORBIT_MSG_FILA_MAX ? ORBIT_MSG_FILA_MAX : n;
+            memcpy(f, items, (size_t)k * sizeof *f);
+            s_msg_fila_n = k;
+        } else {
+            f[0].tem = false;
+            f[0].sem_resposta = sem_resposta;
+            f[0].gerado = gerado;
+            s_msg_fila_n = 0;
+        }
+        s_tem_msg = true;
+        s_msg_em = time(NULL);
+        s_msg_us = esp_timer_get_time();
+        s_versao++;
+    }
     orbit_unlock();
 }
 
-orbit_estado_t orbit_mensagem_obter(orbit_mensagem_t *saida, time_t *recebido_em)
+static void guardar_mensagem(const orbit_mensagem_t *m)
+{
+    guardar_mensagens(m, (m && m->tem) ? 1 : 0, m ? m->sem_resposta : 0, m ? m->gerado : 0);
+}
+
+int orbit_mensagens_qtd(void)
 {
     orbit_garantir_lock();
     orbit_lock();
-    bool tem = s_tem_msg;
-    if (tem && saida) *saida = s_msg;
+    int n = (s_tem_msg && s_msg_fila) ? s_msg_fila_n : 0;
+    orbit_unlock();
+    return n;
+}
+
+orbit_estado_t orbit_mensagem_obter_idx(int idx, orbit_mensagem_t *saida, time_t *recebido_em)
+{
+    orbit_garantir_lock();
+    orbit_lock();
+    bool tem = s_tem_msg && s_msg_fila;
+    if (tem && saida) {
+        if (idx >= 0 && idx < s_msg_fila_n) *saida = s_msg_fila[idx];
+        else *saida = s_msg_fila[0];
+    }
     if (tem && recebido_em) *recebido_em = s_msg_em;
     bool velho = tem && (esp_timer_get_time() - s_msg_us) > (int64_t)ORBIT_VALIDADE_S * 1000000;
     orbit_unlock();
     return !tem ? ORBIT_NUNCA : velho ? ORBIT_DESATUALIZADO : ORBIT_ATUAL;
+}
+
+orbit_estado_t orbit_mensagem_obter(orbit_mensagem_t *saida, time_t *recebido_em)
+{
+    return orbit_mensagem_obter_idx(0, saida, recebido_em);
 }
 
 bool orbit_mensagem_injetar(const char *json)
@@ -255,6 +485,18 @@ bool orbit_mensagem_injetar(const char *json)
     if (!orbit_mensagem_ler(json, &m)) return false;
     guardar_mensagem(&m);
     return true;
+}
+
+bool orbit_mensagens_injetar(const char *json)
+{
+    orbit_mensagem_t *buf = orbit_aloc(ORBIT_MSG_FILA_MAX * sizeof *buf);
+    if (!buf) return false;
+    int n = 0, sem_resp = 0;
+    time_t ger = 0;
+    bool ok = orbit_mensagens_fila_ler(json, buf, ORBIT_MSG_FILA_MAX, &n, &sem_resp, &ger);
+    if (ok) guardar_mensagens(buf, n, sem_resp, ger);
+    free(buf);
+    return ok;
 }
 
 uint32_t orbit_versao(void)
@@ -281,8 +523,17 @@ static void enviar(void *arg)
     snprintf(url, sizeof url, "%s%s", base, p->caminho);
     char *resp = NULL;
     int st = http_request_psram(url, HTTP_METHOD_POST, chave, "application/json", p->corpo, (int)strlen(p->corpo), 5000, &resp, 256);
-    if (st != 200) ESP_LOGW(TAG, "post %s falhou (http %d)", p->caminho, st);
-    else if (!strcmp(p->caminho, "/api/device/tasks")) s_sinc_agora = true;
+    if (st == 200 || st == 201) {
+        s_sinc_agora = true;
+    } else {
+        ESP_LOGW(TAG, "post %s falhou (http %d)", p->caminho, st);
+        if (st == 409) {
+            s_sinc_agora = true;
+            registrar_erro_acao("Item já mudou no Orbit");
+        } else {
+            registrar_erro_acao("Falha ao salvar no Orbit");
+        }
+    }
     free(resp);
     free(p);
     vTaskDelete(NULL);
@@ -373,6 +624,7 @@ void orbit_agenda_concluir_item(const orbit_agenda_item_t *item)
     }
     s_versao++;
     orbit_unlock();
+    sincronizar_alarmes_orbit();
     char rota[360];
     if (agenda_rota_item(item, "done", rota, sizeof rota)) despachar_rota(rota, "{}");
 }
@@ -409,6 +661,7 @@ void orbit_agenda_adiar_item(const orbit_agenda_item_t *item, bool amanha, const
     }
     s_versao++;
     orbit_unlock();
+    sincronizar_alarmes_orbit();
     char rota[360];
     if (agenda_rota_item(item, "snooze", rota, sizeof rota)) despachar_rota(rota, corpo);
 }
@@ -459,6 +712,7 @@ void orbit_agenda_editar_item(const orbit_agenda_item_t *item, const char *titul
     }
     s_versao++;
     orbit_unlock();
+    sincronizar_alarmes_orbit();
 
     char rota[360];
     if (!agenda_rota_item(item, "edit", rota, sizeof rota)) return;
@@ -489,6 +743,7 @@ void orbit_tarefa_concluir(uint32_t id)
             if (s_tarefas->t[i].id == id) s_tarefas->t[i].feita = true;
     s_versao++;
     orbit_unlock();
+    sincronizar_alarmes_orbit();
     despachar(id, "done", "{}");
 }
 
@@ -509,6 +764,7 @@ void orbit_tarefa_adiar(uint32_t id, bool amanha, const char *hhmm)
             }
     s_versao++;
     orbit_unlock();
+    sincronizar_alarmes_orbit();
     despachar(id, "snooze", corpo);
 }
 
@@ -563,6 +819,7 @@ void orbit_definir_acesso(const char *url, const char *chave)
     orbit_lock();
     if (url) snprintf(s_url, sizeof s_url, "%s", url);
     if (chave) snprintf(s_chave, sizeof s_chave, "%s", chave);
+    s_mdns_ip[0] = 0;
     orbit_unlock();
     nvs_handle_t h;
     if (nvs_open("orbit", NVS_READWRITE, &h) == ESP_OK) {
@@ -599,7 +856,10 @@ bool orbit_definir_perfil_rede(unsigned slot, const char *ssid, const char *url)
                 nvs_commit(h) == ESP_OK;
         nvs_close(h);
     }
-    if (salvo) memcpy(s_perfis, perfis, sizeof s_perfis);
+    if (salvo) {
+        memcpy(s_perfis, perfis, sizeof s_perfis);
+        s_mdns_ip[0] = 0;
+    }
     orbit_unlock();
     return salvo;
 }
@@ -613,53 +873,243 @@ void orbit_obter_perfil_rede(unsigned slot, char *ssid, size_t ns, char *url, si
     orbit_unlock();
 }
 
-static void consultar_tarefas(const char *url, const char *chave)
+#ifndef _WIN32
+static int mdns_pular_nome(const uint8_t *pkt, int len, int off)
 {
+    int jumps = 0;
+    while (off < len) {
+        uint8_t k = pkt[off];
+        if (k == 0) return off + 1;
+        if ((k & 0xC0) == 0xC0) return (off + 2 <= len) ? off + 2 : -1;
+        if (++jumps > 16) return -1;
+        off += 1 + k;
+    }
+    return -1;
+}
+
+static bool mdns_descobrir_orbit(char *ip_out, size_t ip_n)
+{
+    if (!ip_out || ip_n < 16) return false;
+    int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd < 0) return false;
+    struct timeval tv = {.tv_sec = 0, .tv_usec = 450000};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    uint8_t ttl = 255;
+    setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof ttl);
+
+    static const uint8_t query[] = {
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        8, 'o', 'r', 'b', 'i', 't', '-', 'p', 'c', 5, 'l', 'o', 'c', 'a', 'l', 0,
+        0x00, 0x01, 0x80, 0x01
+    };
+    struct sockaddr_in dst = {0};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(5353);
+    dst.sin_addr.s_addr = inet_addr("224.0.0.251");
+    sendto(fd, query, sizeof query, 0, (struct sockaddr *)&dst, sizeof dst);
+
+    uint8_t buf[512];
+    bool achou = false;
+    int64_t limite = esp_timer_get_time() + 500000LL;
+    while (esp_timer_get_time() < limite && !achou) {
+        int r = recvfrom(fd, buf, sizeof buf, 0, NULL, NULL);
+        if (r < 12) break;
+        if ((buf[2] & 0x80) == 0) continue;
+        int qd = (buf[4] << 8) | buf[5];
+        int an = (buf[6] << 8) | buf[7];
+        int off = 12;
+        for (int i = 0; i < qd && off > 0; i++) {
+            off = mdns_pular_nome(buf, r, off);
+            if (off > 0) off += 4;
+        }
+        for (int i = 0; i < an && off > 0 && off + 10 <= r; i++) {
+            off = mdns_pular_nome(buf, r, off);
+            if (off < 0 || off + 10 > r) break;
+            uint16_t rtype = (uint16_t)((buf[off] << 8) | buf[off + 1]);
+            uint16_t rdlen = (uint16_t)((buf[off + 8] << 8) | buf[off + 9]);
+            off += 10;
+            if (off + rdlen > r) break;
+            if (rtype == 1 && rdlen == 4 && buf[off] != 127) {
+                snprintf(ip_out, ip_n, "%u.%u.%u.%u", buf[off], buf[off + 1], buf[off + 2], buf[off + 3]);
+                achou = true;
+                break;
+            }
+            off += rdlen;
+        }
+    }
+    close(fd);
+    return achou;
+}
+#else
+static bool mdns_descobrir_orbit(char *ip_out, size_t ip_n)
+{
+    (void)ip_out; (void)ip_n;
+    return false;
+}
+#endif
+
+static void consultar_tarefas(const char *url, const char *chave, http_sess_t *sess, char *etag, size_t etag_n, bool *paginado)
+{
+    char rota[220];
+    if (etag[0] && !*paginado) {
+        snprintf(rota, sizeof rota, "%s/api/device/tasks?v=2&offset=0&limit=20", url);
+        char *resp = NULL;
+        char novo_etag[40] = "";
+        int st = http_request_psram_ex(rota, HTTP_METHOD_GET, chave, NULL, NULL, 0, 8000,
+                                       &resp, ORBIT_MAX_TAREFAS_BYTES + 1, etag, novo_etag, sizeof novo_etag, sess);
+        if (st == 304) {
+            orbit_lock();
+            if (s_tem_tarefas) {
+                s_tarefas_em = time(NULL);
+                s_tarefas_us = esp_timer_get_time();
+            }
+            orbit_unlock();
+            free(resp);
+            return;
+        }
+        orbit_tarefas_t *acc = orbit_tarefas_novo();
+        bool mais = false;
+        bool ok = acc && st == 200 && resp && orbit_tarefas_ler_pagina(resp, acc, &mais);
+        free(resp);
+        if (!ok) {
+            etag[0] = 0;
+            free(acc);
+            return;
+        }
+        if (!mais) {
+            if (novo_etag[0]) snprintf(etag, etag_n, "%s", novo_etag);
+            *paginado = false;
+            guardar_tarefas(acc, true);
+            free(acc);
+            return;
+        }
+        *paginado = true;
+        etag[0] = 0;
+        for (int pagina = 1; pagina < ORBIT_TAREFAS_MAX / 20 && mais; pagina++) {
+            snprintf(rota, sizeof rota, "%s/api/device/tasks?v=2&offset=%d&limit=20", url, acc->n);
+            resp = NULL;
+            st = http_request_psram_ex(rota, HTTP_METHOD_GET, chave, NULL, NULL, 0, 8000,
+                                       &resp, ORBIT_MAX_TAREFAS_BYTES + 1, NULL, NULL, 0, sess);
+            ok = st == 200 && resp && orbit_tarefas_ler_pagina(resp, acc, &mais);
+            free(resp);
+            if (!ok) break;
+        }
+        if (ok) guardar_tarefas(acc, true);
+        free(acc);
+        return;
+    }
+
     orbit_tarefas_t *acc = orbit_tarefas_novo();
     if (!acc) return;
-    char rota[220];
     bool ok = false;
+    bool tem_segunda = false;
+    char etag_p0[40] = "";
     for (int pagina = 0; pagina < ORBIT_TAREFAS_MAX / 20; pagina++) {
         snprintf(rota, sizeof rota, "%s/api/device/tasks?v=2&offset=%d&limit=20", url, acc->n);
         char *resp = NULL;
-        int st = http_request_psram(rota, HTTP_METHOD_GET, chave, NULL, NULL, 0, 8000, &resp, ORBIT_MAX_TAREFAS_BYTES + 1);
+        char et[40] = "";
+        int st = http_request_psram_ex(rota, HTTP_METHOD_GET, chave, NULL, NULL, 0, 8000,
+                                       &resp, ORBIT_MAX_TAREFAS_BYTES + 1, NULL, et, sizeof et, sess);
         bool mais = false;
         ok = st == 200 && resp && orbit_tarefas_ler_pagina(resp, acc, &mais);
         free(resp);
+        if (pagina == 0 && ok) {
+            tem_segunda = mais;
+            if (!mais && et[0]) snprintf(etag_p0, sizeof etag_p0, "%s", et);
+        }
         if (!ok || !mais) break;
     }
-    if (ok) guardar_tarefas(acc);
+    if (ok) {
+        *paginado = tem_segunda;
+        if (!tem_segunda && etag_p0[0]) snprintf(etag, etag_n, "%s", etag_p0);
+        else etag[0] = 0;
+        guardar_tarefas(acc, true);
+    }
     free(acc);
 }
 
-static void consultar_agenda(const char *url, const char *chave)
+static void consultar_agenda(const char *url, const char *chave, http_sess_t *sess, char *etag, size_t etag_n)
 {
-    orbit_agenda_t *ag = orbit_agenda_novo();
-    if (!ag) return;
-    char rota[200];
+    char rota[200], novo_etag[40] = "";
     snprintf(rota, sizeof rota, "%s/api/device/agenda", url);
     char *resp = NULL;
-    int st = http_request_psram(rota, HTTP_METHOD_GET, chave, NULL, NULL, 0, 8000, &resp, ORBIT_MAX_AGENDA_BYTES + 1);
-    if (st == 200 && resp && orbit_agenda_ler(resp, ag)) guardar_agenda(ag);
+    int st = http_request_psram_ex(rota, HTTP_METHOD_GET, chave, NULL, NULL, 0, 8000,
+                                   &resp, ORBIT_MAX_AGENDA_BYTES + 1, etag, novo_etag, sizeof novo_etag, sess);
+    if (st == 304) {
+        orbit_lock();
+        if (s_tem_agenda) {
+            s_agenda_em = time(NULL);
+            s_agenda_us = esp_timer_get_time();
+        }
+        orbit_unlock();
+        free(resp);
+        return;
+    }
+    orbit_agenda_t *ag = orbit_agenda_novo();
+    if (ag && st == 200 && resp && orbit_agenda_ler(resp, ag)) {
+        if (novo_etag[0]) snprintf(etag, etag_n, "%s", novo_etag);
+        guardar_agenda(ag);
+    } else if (st != 200) {
+        etag[0] = 0;
+    }
     free(resp);
     free(ag);
 }
 
-static void consultar_mensagem(const char *url, const char *chave)
+static void consultar_mensagens(const char *url, const char *chave, http_sess_t *sess, char *etag, size_t etag_n)
 {
-    char rota[200];
-    snprintf(rota, sizeof rota, "%s/api/device/messages/last", url);
+    char rota[220], novo_etag[40] = "";
+    snprintf(rota, sizeof rota, "%s/api/device/messages/queue?limit=%d", url, ORBIT_MSG_FILA_MAX);
     char *resp = NULL;
-    int st = http_request_psram(rota, HTTP_METHOD_GET, chave, NULL, NULL, 0, 8000, &resp, ORBIT_MAX_MENSAGEM_BYTES + 1);
-    orbit_mensagem_t m;
-    if (st == 200 && resp && orbit_mensagem_ler(resp, &m)) guardar_mensagem(&m);
+    int st = http_request_psram_ex(rota, HTTP_METHOD_GET, chave, NULL, NULL, 0, 8000,
+                                   &resp, ORBIT_MAX_FILA_MSG_BYTES + 1, etag, novo_etag, sizeof novo_etag, sess);
+    if (st == 304) {
+        orbit_lock();
+        if (s_tem_msg) {
+            s_msg_em = time(NULL);
+            s_msg_us = esp_timer_get_time();
+        }
+        orbit_unlock();
+        free(resp);
+        return;
+    }
+    if (st == 200 && resp) {
+        orbit_mensagem_t *buf = orbit_aloc(ORBIT_MSG_FILA_MAX * sizeof *buf);
+        int n = 0, sem_resp = 0;
+        time_t ger = 0;
+        if (buf && orbit_mensagens_fila_ler(resp, buf, ORBIT_MSG_FILA_MAX, &n, &sem_resp, &ger)) {
+            if (novo_etag[0]) snprintf(etag, etag_n, "%s", novo_etag);
+            guardar_mensagens(buf, n, sem_resp, ger);
+            free(buf);
+            free(resp);
+            return;
+        }
+        free(buf);
+    }
     free(resp);
+    etag[0] = 0;
+
+    if (st == 404) {
+        snprintf(rota, sizeof rota, "%s/api/device/messages/last", url);
+        resp = NULL;
+        st = http_request_psram_ex(rota, HTTP_METHOD_GET, chave, NULL, NULL, 0, 8000,
+                                   &resp, ORBIT_MAX_MENSAGEM_BYTES + 1, NULL, NULL, 0, sess);
+        orbit_mensagem_t m;
+        if (st == 200 && resp && orbit_mensagem_ler(resp, &m)) guardar_mensagem(&m);
+        free(resp);
+    }
 }
 
 static void tarefa(void *arg)
 {
     (void)arg;
+    http_sess_t *sess = http_sess_open();
+    char etag_sum[40] = "", etag_tasks[40] = "", etag_ag[40] = "", etag_msg[40] = "";
+    char prev_url[160] = "";
+    bool tasks_paginado = false;
+    int falhas_rede = 0;
     int espera_s = 8;
+
     for (;;) {
         char url[160], chave[96];
         orbit_acesso(url, sizeof url, chave, sizeof chave);
@@ -668,27 +1118,67 @@ static void tarefa(void *arg)
             continue;
         }
         if (!net_connected()) {
-            espera_s = 8;
+            espera_s = descanso_eco_ativo() ? 30 : 8;
             vTaskDelay(pdMS_TO_TICKS(2000));
             continue;
         }
-        char rota[200];
+        if (strcmp(prev_url, url) != 0) {
+            snprintf(prev_url, sizeof prev_url, "%s", url);
+            etag_sum[0] = etag_tasks[0] = etag_ag[0] = etag_msg[0] = 0;
+            tasks_paginado = false;
+        }
+        char rota[200], novo_etag[40] = "";
         snprintf(rota, sizeof rota, "%s/api/device/summary?v=1.1", url);
         char *resp = NULL;
-        int st = http_request_psram(rota, HTTP_METHOD_GET, chave, NULL, NULL, 0, 8000, &resp, ORBIT_MAX_BYTES + 1);
-        orbit_resumo_t r;
-        if (st == 200 && resp && orbit_ler(resp, &r)) {
-            guardar_resumo(&r, true, resp);
-            espera_s = 8;
+        int st = http_request_psram_ex(rota, HTTP_METHOD_GET, chave, NULL, NULL, 0, 8000,
+                                       &resp, ORBIT_MAX_BYTES + 1, etag_sum, novo_etag, sizeof novo_etag, sess);
+        s_ultimo_http = st;
+        if (st == 304) {
+            orbit_lock();
+            if (s_tem) {
+                s_recebido_em = time(NULL);
+                s_recebido_us = esp_timer_get_time();
+            }
+            orbit_unlock();
+            falhas_rede = 0;
+            espera_s = descanso_eco_ativo() ? 45 : 8;
+        } else if (st == 200 && resp) {
+            orbit_resumo_t r;
+            if (orbit_ler(resp, &r)) {
+                if (novo_etag[0]) snprintf(etag_sum, sizeof etag_sum, "%s", novo_etag);
+                guardar_resumo(&r, true, resp);
+                falhas_rede = 0;
+                espera_s = descanso_eco_ativo() ? 45 : 8;
+            } else {
+                etag_sum[0] = 0;
+                ESP_LOGW(TAG, "consulta falhou (json inválido)");
+                espera_s = descanso_eco_ativo() ? 60 : 12;
+            }
         } else {
+            etag_sum[0] = 0;
             ESP_LOGW(TAG, "consulta falhou (http %d)", st);
-            espera_s = 12;
+            espera_s = descanso_eco_ativo() ? 60 : 12;
+            if (st <= 0) {
+                if (++falhas_rede >= 3 && (falhas_rede % 3) == 0) {
+                    char descoberto[16] = "";
+                    if (mdns_descobrir_orbit(descoberto, sizeof descoberto)) {
+                        orbit_lock();
+                        snprintf(s_mdns_ip, sizeof s_mdns_ip, "%s", descoberto);
+                        orbit_unlock();
+                        ESP_LOGI(TAG, "mDNS orbit-pc.local -> %s", descoberto);
+                    } else {
+                        orbit_lock();
+                        s_mdns_ip[0] = 0;
+                        orbit_unlock();
+                    }
+                }
+            }
         }
         free(resp);
         if (st > 0) {
-            consultar_tarefas(url, chave);
-            consultar_agenda(url, chave);
-            consultar_mensagem(url, chave);
+            consultar_tarefas(url, chave, sess, etag_tasks, sizeof etag_tasks, &tasks_paginado);
+            consultar_agenda(url, chave, sess, etag_ag, sizeof etag_ag);
+            consultar_mensagens(url, chave, sess, etag_msg, sizeof etag_msg);
         }
         for (int s = 0; s < espera_s; s++) {
             if (s_sinc_agora) {
@@ -698,6 +1188,7 @@ static void tarefa(void *arg)
             vTaskDelay(pdMS_TO_TICKS(1000));
         }
     }
+    http_sess_close(sess);
 }
 
 void orbit_sincronizar_agora(void) { s_sinc_agora = true; }
@@ -705,6 +1196,7 @@ void orbit_sincronizar_agora(void) { s_sinc_agora = true; }
 void orbit_iniciar(void)
 {
     orbit_garantir_lock();
+    descanso_eco_registrar_ao_acordar(orbit_sincronizar_agora);
     char *cache = persist_load(ORBIT_CACHE_KEY, ORBIT_MAX_BYTES + 1, NULL);
     orbit_resumo_t r;
     if (cache && orbit_ler(cache, &r)) {
@@ -716,6 +1208,23 @@ void orbit_iniciar(void)
         orbit_unlock();
     }
     free(cache);
+
+    char *ct = persist_load(ORBIT_CACHE_TAREFAS_KEY, ORBIT_MAX_TAREFAS_BYTES + 1, NULL);
+    if (ct) {
+        orbit_tarefas_t *tr = orbit_tarefas_novo();
+        if (tr && orbit_tarefas_ler(ct, tr)) {
+            orbit_lock();
+            s_tarefas = tr;
+            s_tem_tarefas = true;
+            s_tarefas_em = time(NULL);
+            s_tarefas_us = esp_timer_get_time() - (int64_t)(ORBIT_VALIDADE_S + 1) * 1000000;
+            orbit_unlock();
+        } else {
+            free(tr);
+        }
+        free(ct);
+    }
+
     nvs_handle_t h;
     if (nvs_open("orbit", NVS_READONLY, &h) == ESP_OK) {
         size_t n = sizeof s_url;

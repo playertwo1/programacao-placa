@@ -107,6 +107,7 @@ orbit_agenda_t *orbit_agenda_novo(void);  // zerada, em PSRAM; libere com free()
 bool orbit_agenda_ler(const char *json, orbit_agenda_t *saida);
 orbit_estado_t orbit_agenda_obter(orbit_agenda_t *saida, time_t *recebido_em);
 bool orbit_agenda_injetar(const char *json);
+bool orbit_agenda_primeiro(orbit_agenda_item_t *saida, bool *cal_ok, int *total, time_t now);
 // Ações sobre um item da agenda (follow-up ou evento do Google Agenda): atualiza local e envia ao Orbit.
 void orbit_agenda_concluir_item(const orbit_agenda_item_t *item);
 void orbit_agenda_adiar_item(const orbit_agenda_item_t *item, bool amanha, const char *hhmm);
@@ -130,6 +131,10 @@ typedef struct {
 bool orbit_mensagem_ler(const char *json, orbit_mensagem_t *saida);
 orbit_estado_t orbit_mensagem_obter(orbit_mensagem_t *saida, time_t *recebido_em);
 bool orbit_mensagem_injetar(const char *json);
+#define ORBIT_MSG_FILA_MAX 8
+int orbit_mensagens_qtd(void);
+orbit_estado_t orbit_mensagem_obter_idx(int idx, orbit_mensagem_t *saida, time_t *recebido_em);
+bool orbit_mensagens_injetar(const char *json);
 
 // ---- Responder pela placa (D73, envio D74) ----
 // Gera o rascunho com a IA do Orbit e, só depois de um segundo toque explícito ("Enviar a <cliente>?"),
@@ -180,6 +185,18 @@ void orbit_definir_acesso(const char *url, const char *chave);
 #define ORBIT_PERFIS_REDE 2
 bool orbit_definir_perfil_rede(unsigned slot, const char *ssid, const char *url);
 void orbit_obter_perfil_rede(unsigned slot, char *ssid, size_t ns, char *url, size_t nu);
+
+// Diagnóstico da conexão com o Orbit para Configurações -> Conexões e toast de ações.
+typedef struct {
+    bool configurado;
+    bool conectado_wifi;
+    int ultimo_http;
+    time_t atualizado_em;
+    char ssid[33];
+    char url[160];
+} orbit_saude_t;
+void orbit_saude_obter(orbit_saude_t *saida);
+bool orbit_acao_erro(char *dst, size_t n);
 
 #ifdef __cplusplus
 }

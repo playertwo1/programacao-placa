@@ -100,6 +100,10 @@ static void desenhar_msg(void)
             char *hb = heap_caps_calloc(1, ORBIT_HIST_TEXTO_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
             if (hb) orbit_msg_hist_texto(hb, ORBIT_HIST_TEXTO_MAX);
             trab_texto_rolavel(120, 186, (hb && hb[0]) ? hb : "(sem mensagens anteriores)");
+            if (hs == ORBIT_HIST_PRONTA && g_trab.ov_caixa) {
+                lv_obj_update_layout(g_trab.ov_caixa);
+                lv_obj_scroll_to_y(g_trab.ov_caixa, LV_COORD_MAX, LV_ANIM_OFF);
+            }
             free(hb);
         }
         trab_botao_xy(24, 318, 192, 64, "Última msg", COL_CARTAO, COL_LARANJA, COL_LARANJA, &font_inter_20, cb_alternar_hist, NULL);
@@ -118,11 +122,11 @@ static void desenhar_msg(void)
 
 void trab_abrir_msg(lv_event_t *ev)
 {
-    (void)ev;
     if (g_trab.overlay || !g_trab.painel) return;
+    int idx = ev ? (int)(intptr_t)lv_event_get_user_data(ev) : 0;
     orbit_mensagem_t m;
     time_t em = 0;
-    if (orbit_mensagem_obter(&m, &em) == ORBIT_NUNCA || !m.tem) return;
+    if (orbit_mensagem_obter_idx(idx, &m, &em) == ORBIT_NUNCA || !m.tem) return;
     snprintf(s_msg_ref, sizeof s_msg_ref, "%s", m.ref);
     snprintf(s_msg_nome, sizeof s_msg_nome, "%s", m.nome);
     snprintf(s_msg_texto, sizeof s_msg_texto, "%s", m.texto);

@@ -426,9 +426,11 @@ static bool hist_ler_json(const char *json, char *dst, size_t cap, int *qtd)
         char hdr[40];
         if (hora[0]) snprintf(hdr, sizeof hdr, "%s · %s:", hora, quem);
         else snprintf(hdr, sizeof hdr, "%s:", quem);
-        char corpo[260];
-        orbit_copiar_utf8(corpo, sizeof corpo, tx->valuestring);
+        char *corpo = orbit_aloc(260);
+        if (!corpo) { cJSON_Delete(j); return false; }
+        orbit_copiar_utf8(corpo, 260, tx->valuestring);
         int w = snprintf(dst + off, cap - off, "%s%s\n%s", n > 0 ? "\n\n" : "", hdr, corpo);
+        free(corpo);
         if (w < 0 || (size_t)w >= cap - off) {
             dst[off] = 0;
             break;
@@ -499,7 +501,7 @@ bool orbit_msg_hist_carregar(const char *ref)
         orbit_unlock();
         return false;
     }
-    if (xTaskCreate(hist_tarefa, "orbit_hs", 4096, (void *)(uintptr_t)geracao, 2, NULL) != pdPASS) {
+    if (xTaskCreate(hist_tarefa, "orbit_hs", 6144, (void *)(uintptr_t)geracao, 2, NULL) != pdPASS) {
         orbit_lock();
         if (s_hist && s_hist->geracao == geracao) { s_hist->estado = ORBIT_HIST_FALHOU; orbit_bump_versao(); }
         orbit_unlock();
