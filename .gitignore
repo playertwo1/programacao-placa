@@ -20,3 +20,6 @@ __pycache__/
 # Testes de voz (áudio gerado)
 tools/tts_test/*.wav
 tools/tts_test/*.mp3
+
+# Dados de runtime do simulador local
+sim-data/

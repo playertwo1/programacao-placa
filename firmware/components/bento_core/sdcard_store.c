@@ -328,6 +328,20 @@ bool sdcard_format_fat32(void)
 
 bool sdcard_is_present(void) { return s_present; }
 bool sdcard_is_mounted(void) { return s_mounted && (bsp_sdcard != NULL); }
+bool sdcard_ocupado(void) { return s_fmt_running || s_raw_host_open; }
+
+void sdcard_fechar_para_reinicio(void)
+{
+    sdcard_raw_close();
+    ensure_lock();
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_mounted && bsp_sdcard != NULL) {
+        esp_vfs_fat_sdcard_unmount(BSP_SD_MOUNT_POINT, bsp_sdcard);
+        bsp_sdcard = NULL;
+        s_mounted = false;
+    }
+    if (s_lock) xSemaphoreGive(s_lock);
+}
 
 const char *sdcard_status_short(void)
 {

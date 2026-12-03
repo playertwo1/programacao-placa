@@ -261,10 +261,89 @@ def build():
             out.append(pool.add_image(f"atom:{name}:{fi}", cell))
         return out
 
+    def load_atom_variant_frames(vid, clip_key, maxf):
+        cat_path = os.path.join(REPO_RAIZ, "..", "agent-habitat", "src", "habitat", "atom-resident-catalog.json")
+        cat = json.load(open(cat_path, encoding="utf-8"))
+        c = cat[vid]["clips"][clip_key]
+        vdir = os.path.join(ASSETS, "habitat", "actors", "atom-variantes", vid)
+        sheet = Image.open(os.path.join(vdir, c["sheet"])).convert("RGBA")
+        fw, fh = c["frameInfo"]["w"], c["frameInfo"]["h"]
+        cols = c["frameInfo"]["cols"]
+        f0, f1 = c["frameInfo"]["loop"]
+        span = max(1, f1 - f0 + 1)
+        step = max(1, span // maxf)
+        out = []
+        for fi in range(f0, f1 + 1, step):
+            if len(out) >= maxf:
+                break
+            r, col = fi // cols, fi % cols
+            cell = sheet.crop((col * fw, r * fh, (col + 1) * fw, (r + 1) * fh)).resize((96, 78), Image.Resampling.NEAREST)
+            out.append(pool.add_image(f"avar:{vid}:{clip_key}:{fi}", cell))
+        return out
+
+    def load_orbita_svg(svg_name):
+        import re
+        from PIL import ImageDraw
+        path = os.path.join(ASSETS, "habitat", "actors", "orbita", svg_name)
+        txt = open(path, encoding="utf-8").read()
+        im = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(im)
+        # Suporta <path fill='...' d='...'/> e <g fill='...'><path d="..."/></g>
+        blocks = []
+        for m in re.finditer(r"<g[^>]*fill=['\"](#[0-9a-fA-F]{6})['\"][^>]*>(.*?)</g>", txt):
+            col = m.group(1)
+            for pm in re.finditer(r"d=['\"]([^'\"]+)['\"]", m.group(2)):
+                blocks.append((col, pm.group(1)))
+        txt_nog = re.sub(r"<g[^>]*>.*?</g>", "", txt)
+        for pm in re.finditer(r"<path[^>]*fill=['\"](#[0-9a-fA-F]{6})['\"][^>]*d=['\"]([^'\"]+)['\"]", txt_nog):
+            blocks.append((pm.group(1), pm.group(2)))
+        for col_hex, d_str in blocks:
+            rgb = (int(col_hex[1:3], 16), int(col_hex[3:5], 16), int(col_hex[5:7], 16), 255)
+            for sub in d_str.split("M"):
+                sub = sub.strip()
+                if not sub:
+                    continue
+                tokens = re.findall(r"[hvHV]|-?\d+", sub)
+                if len(tokens) < 2:
+                    continue
+                x, y = int(tokens[0]), int(tokens[1])
+                pts = [(x, y)]
+                ti = 2
+                while ti + 1 < len(tokens):
+                    op = tokens[ti]
+                    val = int(tokens[ti + 1])
+                    ti += 2
+                    if op == "h": x += val
+                    elif op == "H": x = val
+                    elif op == "v": y += val
+                    elif op == "V": y = val
+                    pts.append((x, y))
+                if len(pts) >= 3:
+                    # Converte contorno SVG de grade de pixels [x0, x1) x [y0, y1) para inclusivo Pillow
+                    xs = [p[0] for p in pts]
+                    ys = [p[1] for p in pts]
+                    if len(pts) == 4:
+                        draw.rectangle([min(xs), min(ys), max(xs) - 1, max(ys) - 1], fill=rgb)
+                    else:
+                        # Scanline exata por paridade para polígono ortogonal 32x32
+                        edges = []
+                        for k in range(len(pts)):
+                            x1, y1 = pts[k]
+                            x2, y2 = pts[(k + 1) % len(pts)]
+                            if x1 == x2 and y1 != y2:
+                                edges.append((x1, min(y1, y2), max(y1, y2)))
+                        for py in range(32):
+                            cx = sorted(ex for ex, ey0, ey1 in edges if ey0 <= py < ey1)
+                            for k in range(0, len(cx) - 1, 2):
+                                for px in range(cx[k], cx[k + 1]):
+                                    im.putpixel((px, py), rgb)
+        scaled = im.resize((96, 96), Image.Resampling.NEAREST)
+        return [pool.add_image(f"orbita:{svg_name}", scaled)]
+
     # Clips por morador: [0]=WALK, [1]=WORK, [2]=WORK2, [3]=DONE, [4]=ATTN, [5]=IDLE
     actors = [
         {
-            "ox": -72, "oy": -130,
+            "id": "clawd", "nome": "Clawd", "ox": -72, "oy": -130,
             "clips": [
                 load_gif_frames("clawd-carrying.gif", (144, 144), 6),
                 load_gif_frames("clawd-typing.gif", (144, 144), 6),
@@ -275,7 +354,7 @@ def build():
             ],
         },
         {
-            "ox": -96, "oy": -100,
+            "id": "cloudling", "nome": "Cloudling", "ox": -96, "oy": -100,
             "clips": [
                 load_gif_frames("cloudling-carrying.gif", (192, 156), 6),
                 load_gif_frames("cloudling-typing.gif", (192, 156), 6),
@@ -286,7 +365,7 @@ def build():
             ],
         },
         {
-            "ox": -48, "oy": -69,
+            "id": "atom", "nome": "Atom clássico", "ox": -48, "oy": -69,
             "clips": [
                 load_atom_frames("exploring", 6),
                 load_atom_frames("working", 6),
@@ -296,7 +375,38 @@ def build():
                 load_atom_frames("watching", 4),
             ],
         },
+        {
+            "id": "orbita", "nome": "Órbita", "ox": -48, "oy": -88,
+            "clips": [
+                load_orbita_svg("trabalho.svg"),
+                load_orbita_svg("trabalho.svg"),
+                load_orbita_svg("trabalho.svg"),
+                load_orbita_svg("concluido.svg"),
+                load_orbita_svg("atencao.svg"),
+                load_orbita_svg("trabalho.svg"),
+            ],
+        },
     ]
+
+    for vid, vlabel in (
+        ("atom-v2", "Atom V2"),
+        ("atom-hydrogen", "Atom Hydrogen"),
+        ("atom-carbon", "Atom Carbon"),
+        ("atom-neon", "Atom Neon"),
+    ):
+        w_fr = load_atom_variant_frames(vid, "busy", 4)
+        a_fr = load_atom_variant_frames(vid, "needs_approval", 4)
+        actors.append({
+            "id": vid, "nome": vlabel, "ox": -48, "oy": -69,
+            "clips": [
+                load_atom_variant_frames(vid, "exiting", 4),
+                w_fr,
+                w_fr,
+                load_atom_variant_frames(vid, "done", 4),
+                a_fr,
+                a_fr,
+            ],
+        })
 
     # Escreve .h e .c
     h_lines = [
@@ -305,6 +415,7 @@ def build():
         "#include <stdint.h>",
         "",
         "#define CASA_TEMAS_N 4",
+        f"#define CASA_ATORES_N {len(actors)}",
         "#define CASA_CLIP_WALK 0",
         "#define CASA_CLIP_WORK 1",
         "#define CASA_CLIP_WORK2 2",
@@ -351,6 +462,8 @@ def build():
         "} casa_tema_t;",
         "",
         "typedef struct {",
+        "    const char *id;",
+        "    const char *nome;",
         "    int16_t ox, oy;",
         "    uint8_t n_frames[CASA_CLIPS_N];",
         "    uint16_t frames[CASA_CLIPS_N][CASA_CLIP_MAX_FRAMES];",
@@ -359,7 +472,7 @@ def build():
         f"extern const casa_sprite_t k_casa_sprites[{len(pool.sprites)}];",
         f"extern const uint8_t k_casa_blobs[{len(pool.blobs)}];",
         "extern const casa_tema_t k_casa_temas[CASA_TEMAS_N];",
-        "extern const casa_ator_art_t k_casa_atores[3];",
+        f"extern const casa_ator_art_t k_casa_atores[{len(actors)}];",
         "extern const uint16_t k_casa_done_sign[4];",
         "extern const uint16_t k_casa_done_icons[3];",
         "extern const uint16_t k_casa_lampiao;",
@@ -403,14 +516,14 @@ def build():
         )
     c_lines.append("};")
     c_lines.append("")
-    c_lines.append("const casa_ator_art_t k_casa_atores[3] = {")
+    c_lines.append(f"const casa_ator_art_t k_casa_atores[{len(actors)}] = {{")
     for a in actors:
         nf = ", ".join(str(len(c)) for c in a["clips"])
         fr_rows = []
         for c in a["clips"]:
             padded = c + [0] * (6 - len(c))
             fr_rows.append("{" + ", ".join(str(x) for x in padded) + "}")
-        c_lines.append(f"    {{{a['ox']}, {a['oy']}, {{{nf}}}, {{{', '.join(fr_rows)}}}}},")
+        c_lines.append(f'    {{"{a["id"]}", "{a["nome"]}", {a["ox"]}, {a["oy"]}, {{{nf}}}, {{{", ".join(fr_rows)}}}}},')
     c_lines.append("};")
     c_lines.append("")
     c_lines.append(f"const uint16_t k_casa_done_sign[4] = {{{', '.join(str(x) for x in done_sign)}}};")

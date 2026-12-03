@@ -21,8 +21,11 @@ typedef struct {
     void (*saude)(char *sub, size_t ns, char t[3][48], char d[3][96], uint32_t cor_t[3]);
     // Tema da Casa Viva (programação): novo_tema < 0 apenas consulta 0..3; >= 0 salva e aplica.
     int (*tema_casa)(int novo_tema);
+    // Seletor visual de Habitat e Habitantes (programação).
+    void (*abrir_galeria_casa)(void);
     void (*cidade)(char *saida, size_t n);
     bool (*contar_trabalhando)(unsigned contagem[3]);
+    bool (*alarme_tocando)(void);  // F4.2: true enquanto um alarme ou lembrete está tocando
 } produto_ganchos_t;
 
 void produto_registrar(const produto_ganchos_t *g);

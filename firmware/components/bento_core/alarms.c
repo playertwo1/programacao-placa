@@ -632,15 +632,14 @@ bool alarms_poll_due(time_t now, uint32_t *out_id, char *out_label, size_t len,
     if (now <= 1700000000 || !s_lock) return false;
 
     static time_t s_last_poll;
+    bool fired = false;
+    bool fired_dirty = false; // mudou estado persistido sem disparar (ex.: snooze limpo)
+    xSemaphoreTake(s_lock, portMAX_DELAY);
     int span = 0;
     if (s_last_poll > 0 && now > s_last_poll) {
         span = (int)((now / 60) - (s_last_poll / 60));
         if (span > 10) span = 10;
     }
-
-    bool fired = false;
-    bool fired_dirty = false; // mudou estado persistido sem disparar (ex.: snooze limpo)
-    xSemaphoreTake(s_lock, portMAX_DELAY);
     for (int k = span; k >= 0 && !fired; k--) {
         time_t t = now - (time_t)k * 60;
         struct tm tm;
@@ -1254,7 +1253,9 @@ static void render_list(void)
     }
 
     make_btn(128, 354, 224, "Novo alarme", COL_IVORY, on_new_btn, NULL);
+#ifndef CONFIG_APP_PROGRAMACAO
     nav_dots_create(s_panel, NAV_ALARMES, false);
+#endif
 }
 
 static void render_detail(const alarm_item_t *a, bool confirm)
@@ -1373,4 +1374,49 @@ void alarms_ui_close(void)
 bool alarms_ui_is_open(void)
 {
     return s_panel != NULL;
+}
+
+bool alarms_pronto(void)
+{
+    return s_lock != NULL;
+}
+
+bool alarms_tem_em_breve(time_t now, int margem_seg)
+{
+    if (!s_lock || now <= 1700000000 || margem_seg <= 0) return false;
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
+    int64_t cur_key = occurrence_key(&tm_now);
+    bool breve = false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (int i = 0; i < s_count; i++) {
+        const alarm_item_t *a = &s_alarms[i];
+        if (!a->enabled) continue;
+        if (a->snooze_until > 0) {
+            if (a->snooze_until <= (int64_t)now + margem_seg) {
+                breve = true;
+                break;
+            }
+            continue;
+        }
+        if (a->hour == tm_now.tm_hour && a->min == tm_now.tm_min &&
+            check_repeat_match(a, &tm_now) && a->last_key != cur_key) {
+            breve = true;
+            break;
+        }
+        time_t prox = proxima_ocorrencia(a, now);
+        if (prox > 0 && prox <= now + margem_seg) {
+            breve = true;
+            break;
+        }
+    }
+    xSemaphoreGive(s_lock);
+    return breve;
+}
+
+void alarms_preparar_reinicio(void)
+{
+    persist_debounce_cancelar(&s_save_db);
+    if (!s_lock || s_formato_novo) return;
+    on_save_timer();
 }

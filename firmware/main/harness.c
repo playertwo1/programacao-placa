@@ -10,15 +10,20 @@
 #include <string.h>
 #include <time.h>
 
+#if !defined(CONFIG_APP_TRABALHO) && !defined(CONFIG_APP_PROGRAMACAO)
 #include "ai.h"
+#include "agenda_ui.h"
+#endif
 #include "alarms.h"
 #include "audio.h"
-#include "casa_ui.h"
 #include "notif_ui.h"
 #include "bsp/esp-bsp.h"
 #include "driver/gpio.h"
 #include "driver/usb_serial_jtag.h"
 #include "driver/usb_serial_jtag_vfs.h"
+#include "esp_private/periph_ctrl.h"
+#include "hal/usb_serial_jtag_ll.h"
+#include "soc/rtc_cntl_struct.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
@@ -29,17 +34,21 @@
 #include <sys/stat.h>
 #include "extras.h"
 #include "fonts.h"
+#ifndef CONFIG_APP_TRABALHO
+#include "casa_ui.h"
 #include "habitat.h"
 #include "hub.h"
 #include "historico_agentes.h"
+#include "mqtt_link.h"
+#endif
 #include "nav.h"
-#include "agenda_ui.h"
 #include "crypto_box.h"
 #include "memory.h"
-#include "mqtt_link.h"
 #include "bento_ui.h"
 #include "net.h"
+#ifndef CONFIG_APP_PROGRAMACAO
 #include "orbit.h"
+#endif
 #include "portal.h"
 #include "sdcard_store.h"
 #include "settings_ui.h"
@@ -281,7 +290,9 @@ static void cmd_snap(void)
 static void fechar_telas_de_previa(void)
 {
     ui_close_all_overlays();
+#ifndef CONFIG_APP_TRABALHO
     hub_preview_agentes(0);
+#endif
     settings_ui_close();
 }
 
@@ -423,11 +434,17 @@ static void handle_line(const char *line)
                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                    (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
     } else if (strcmp(line, "state") == 0) {
+#if !defined(CONFIG_APP_TRABALHO) && !defined(CONFIG_APP_PROGRAMACAO)
+        int ai_st = (int)ai_state();
+        int mem_busy = ai_memory_busy() ? 1 : 0;
+#else
+        int ai_st = 0, mem_busy = 0;
+#endif
         usj_printf("OK state audio=%d ai=%d rec_ms=%d gpio18=%d tasks_pend=%d tasks_tot=%d mem_cnt=%d mem_busy=%d alert=%d free_int=%u min_int=%u\n",
-                   (int)audio_state(), (int)ai_state(), audio_record_ms(),
+                   (int)audio_state(), ai_st, audio_record_ms(),
                    gpio_get_level(GPIO_NUM_18),
                    tasks_pending_count(), tasks_total_count(),
-                   memory_count(), ai_memory_busy() ? 1 : 0,
+                   memory_count(), mem_busy,
                    ui_alert_active() ? 1 : 0,
                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                    (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
@@ -532,6 +549,7 @@ static void handle_line(const char *line)
     } else if (strcmp(line, "portal off") == 0) {
         portal_stop();
         usj_printf("OK portal off\n");
+#ifndef CONFIG_APP_TRABALHO
     } else if (strcmp(line, "mqtt") == 0) {
         mqtt_link_status_t st;
         mqtt_link_status(&st);
@@ -652,6 +670,8 @@ static void handle_line(const char *line)
             hub_set_urls(NULL, NULL, r_url, sp + 1);
             usj_printf("OK hub relay r_url=%s\n", r_url);
         }
+#endif
+#ifndef CONFIG_APP_PROGRAMACAO
     } else if (strncmp(line, "orbit set ", 10) == 0) {
         // "orbit set URL CHAVE": fixa o endereço e a chave do Orbit. A chave não é impressa.
         const char *args = line + 10;
@@ -668,10 +688,35 @@ static void handle_line(const char *line)
             orbit_definir_acesso(url, chave[0] ? chave : NULL);
             usj_printf("OK orbit set url=%s (chave omitida)\n", url);
         }
+    } else if (strncmp(line, "orbit rede ", 11) == 0) {
+        // "orbit rede SLOT SSID<TAB>URL": configura o endereço sem pedir a chave do Orbit.
+        const char *args = line + 11;
+        const char *sep = strchr(args, '\t');
+        char ssid[33];
+        if ((args[0] != '1' && args[0] != '2') || args[1] != ' ' || !sep ||
+            sep <= args + 2 || (size_t)(sep - (args + 2)) >= sizeof ssid) {
+            usj_printf("ERR orbit_rede_args\n");
+        } else {
+            size_t n = (size_t)(sep - (args + 2));
+            memcpy(ssid, args + 2, n);
+            ssid[n] = '\0';
+            if (orbit_definir_perfil_rede((unsigned)(args[0] - '1'), ssid, sep + 1))
+                usj_printf("OK orbit rede %c\n", args[0]);
+            else
+                usj_printf("ERR orbit_rede_save\n");
+        }
+    } else if (strcmp(line, "orbit redes") == 0) {
+        for (unsigned i = 0; i < ORBIT_PERFIS_REDE; i++) {
+            char ssid[33], url[160];
+            orbit_obter_perfil_rede(i, ssid, sizeof ssid, url, sizeof url);
+            usj_printf("OK orbit rede %u\t%s\t%s\n", i + 1, ssid, url);
+        }
     } else if (strcmp(line, "orbit url") == 0) {
         char url[160];
         orbit_obter_url(url, sizeof(url));
         usj_printf("OK orbit url=%s\n", url);
+#endif
+#ifndef CONFIG_APP_TRABALHO
     } else if (strncmp(line, "habitat set ", 12) == 0) {
         // "habitat set URL CHAVE": fixa o endereço e a chave do Agent Habitat. A chave não é impressa.
         const char *args = line + 12;
@@ -692,6 +737,48 @@ static void handle_line(const char *line)
         char url[160];
         habitat_obter_url(url, sizeof(url));
         usj_printf("OK habitat url=%s\n", url);
+    } else if (strncmp(line, "habitat cena ", 13) == 0) {
+        const char *c = line + 13;
+        if ((c[0] != '0' && c[0] != '1') || (c[1] != '0' && c[1] != '1') ||
+            (c[2] != '0' && c[2] != '1') || c[3] != '\0') {
+            usj_printf("ERR habitat_cena_args\n");
+        } else {
+            time_t agora = time(NULL);
+            if (agora < 1700000000) agora = 1796233320;
+            struct tm g;
+            gmtime_r(&agora, &g);
+            char iso[24], json[384];
+            strftime(iso, sizeof iso, "%Y-%m-%dT%H:%M:%SZ", &g);
+            snprintf(json, sizeof json,
+                     "{\"schema\":1,\"generatedAt\":\"%s\",\"agents\":{"
+                     "\"claude\":{\"working\":%s,\"attention\":false,\"lastDoneAt\":null,\"hooks\":true},"
+                     "\"codex\":{\"working\":%s,\"attention\":false,\"lastDoneAt\":null,\"hooks\":true},"
+                     "\"antigravity\":{\"working\":%s,\"attention\":false,\"lastDoneAt\":null,\"hooks\":true}}}",
+                     iso, c[0] == '1' ? "true" : "false", c[1] == '1' ? "true" : "false",
+                     c[2] == '1' ? "true" : "false");
+            bool ok = habitat_injetar(json);
+            bsp_display_lock(-1);
+            casa_ui_tick();
+            int cena_atual = casa_ui_cena();
+            bsp_display_unlock();
+            char out_s[4];
+            casa_cena_nome(cena_atual, out_s);
+            usj_printf("%s habitat cena=%s casa=%s (%d)\n", ok ? "OK" : "ERR", c, out_s, cena_atual);
+        }
+    } else if (strncmp(line, "casa morador ", 13) == 0) {
+        int ag = -1;
+        char id[24] = "";
+        if (sscanf(line + 13, "%d %23s", &ag, id) == 2 && ag >= 0 && ag < HAB_N) {
+            habitat_definir_morador(ag, id);
+            char gravado[24] = "";
+            habitat_obter_morador(ag, gravado, sizeof gravado);
+            bsp_display_lock(-1);
+            casa_ui_tick();
+            bsp_display_unlock();
+            usj_printf("OK casa morador=%d id=%s\n", ag, gravado);
+        } else {
+            usj_printf("ERR casa_morador_args\n");
+        }
     } else if (strncmp(line, "casa tema ", 10) == 0) {
         int tm = atoi(line + 10);
         habitat_definir_tema(tm);
@@ -707,6 +794,7 @@ static void handle_line(const char *line)
         usj_printf("OK casa bench fps=%u.%u diram_livre=%u psram_livre=%u\n",
                    (unsigned)(fps10 / 10), (unsigned)(fps10 % 10),
                    (unsigned)diram, (unsigned)psram);
+#endif
     } else if (strncmp(line, "wifi set ", 9) == 0) {
         // "wifi set SSID<TAB>SENHA": cadastra e conecta. A senha nunca é impressa nem registrada no log.
         const char *args = line + 9;
@@ -723,11 +811,13 @@ static void handle_line(const char *line)
             net_connect_new(ssid, senha);
             usj_printf("OK wifi set ssid=%s (senha omitida)\n", ssid);
         }
+#ifndef CONFIG_APP_TRABALHO
     } else if (strcmp(line, "hub test") == 0) {
         char rep[256] = "";
         bool ok = hub_run_self_test(rep, sizeof(rep));
         usj_printf("%s hub test %s min_int=%u\n", ok ? "OK" : "ERR", rep,
                    (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+#endif
     } else if (strcmp(line, "extras test") == 0) {
         char *w = heap_caps_calloc(1, 512, MALLOC_CAP_SPIRAM);
         char hrep[160] = "";
@@ -785,6 +875,7 @@ static void handle_line(const char *line)
         if (buf && buf[0]) usj_write_all(buf, strlen(buf));
         free(buf);
         usj_printf("OK memories count=%d\n", cnt);
+#if !defined(CONFIG_APP_TRABALHO) && !defined(CONFIG_APP_PROGRAMACAO)
     } else if (strcmp(line, "timings") == 0) {
         ai_timing_t arr[16];
         int count = ai_timings_get(arr, 16);
@@ -794,6 +885,7 @@ static void handle_line(const char *line)
                        arr[i].first_ms, arr[i].total_ms);
         }
         usj_printf("OK timings count=%d\n", count);
+#endif
     } else if (strcmp(line, "rec test") == 0) {
         // Grava 1 s sem enviar à IA e confere o pré-roll (~500 ms antes do início).
         s_rec_test_samples = -1;
@@ -880,9 +972,11 @@ static void handle_line(const char *line)
     } else if (strncmp(line, "vol", 3) == 0 && (line[3] == '\0' || line[3] == ' ')) {
         if (line[3] == ' ') audio_set_volume(atoi(line + 4));
         usj_printf("OK vol=%d\n", audio_get_volume());
+#if !defined(CONFIG_APP_TRABALHO) && !defined(CONFIG_APP_PROGRAMACAO)
     } else if (strncmp(line, "ask ", 4) == 0) {
         if (ai_ask_text(line + 4)) usj_printf("OK ask\n");
         else usj_printf("ERR busy_or_off\n");
+#endif
     } else if (sscanf(line, "play_pcm %d %d", &x1, &y1) == 2 && x1 > 0 && x1 <= 1200000 && y1 >= 8000 && y1 <= 48000) {
         uint8_t *buf = heap_caps_malloc((size_t)x1, MALLOC_CAP_SPIRAM);
         if (!buf) {
@@ -901,6 +995,41 @@ static void handle_line(const char *line)
         free(buf);
         if (ok) usj_printf("OK play_pcm %d %d\n", got, y1);
         else usj_printf("ERR play_pcm got=%d\n", got);
+    } else if (strncmp(line, "sd put ", 7) == 0) {
+        char rel[96] = "";
+        int sz = 0;
+        if (sscanf(line + 7, "%95s %d", rel, &sz) != 2 || sz <= 0 || sz > 2097152 || strstr(rel, "..")) {
+            usj_printf("ERR sd_put_args\n");
+            return;
+        }
+        uint8_t *buf = heap_caps_malloc((size_t)sz, MALLOC_CAP_SPIRAM);
+        if (!buf) { usj_printf("ERR oom\n"); return; }
+        usj_printf("READY\n");
+        int got = 0;
+        int64_t deadline = esp_timer_get_time() + 45000000LL;
+        while (got < sz && esp_timer_get_time() < deadline) {
+            int rem = sz - got;
+            int n = usb_serial_jtag_read_bytes(buf + got, rem > 4096 ? 4096 : rem, pdMS_TO_TICKS(50));
+            if (n > 0) got += n;
+        }
+        bool ok = false;
+        char dst[128];
+        snprintf(dst, sizeof dst, "%s/%s", BSP_SD_MOUNT_POINT, rel[0] == '/' ? rel + 1 : rel);
+        if (got == sz) {
+            char dir[128];
+            strlcpy(dir, dst, sizeof dir);
+            for (char *p = dir + strlen(BSP_SD_MOUNT_POINT) + 1; *p; p++) {
+                if (*p == '/') { *p = '\0'; mkdir(dir, 0775); *p = '/'; }
+            }
+            FILE *f = fopen(dst, "wb");
+            if (f) {
+                ok = (fwrite(buf, 1, (size_t)sz, f) == (size_t)sz);
+                if (fclose(f) != 0) ok = false;
+            }
+        }
+        free(buf);
+        if (ok) usj_printf("OK sd put %s %d\n", dst, got);
+        else usj_printf("ERR sd put got=%d sz=%d\n", got, sz);
     } else if (strcmp(line, "bento off") == 0) {
         bsp_display_lock(-1);
         bento_showcase_close();
@@ -918,10 +1047,13 @@ static void handle_line(const char *line)
         bento_showcase_set(x1, (bento_face_state_t)y1);
         bsp_display_unlock();
         usj_printf("OK bento %d %d %s\n", x1, y1, bento_character_name(x1));
+#ifndef CONFIG_APP_TRABALHO
     } else if (!strcmp(line, "agent_history selftest")) {
         usj_printf(hist_ag_teste() ? "OK agent_history selftest\n" : "FAIL agent_history selftest\n");
+#endif
     } else if (strncmp(line, "ui ", 3) == 0) {
         const char *m = line + 3;
+#ifndef CONFIG_APP_TRABALHO
         if (!strcmp(m, "agent_history_preview")) {
             bsp_display_lock(-1);
             fechar_telas_de_previa();
@@ -948,6 +1080,7 @@ static void handle_line(const char *line)
             usj_printf("OK ui agent\n");
             return;
         }
+#endif
         if (strncmp(m, "page ", 5) == 0) {
             // ui page <0-5>: Uso, Agentes, Descanso, Tarefas, Alarmes, Agenda (navegacao v2)
             int pg = atoi(m + 5);
@@ -961,21 +1094,30 @@ static void handle_line(const char *line)
             return;
         }
         if (strcmp(m, "tasks") == 0) {
+#ifdef CONFIG_APP_PROGRAMACAO
+            usj_printf("ERR unavailable\n");
+#else
             bsp_display_lock(-1);
             fechar_telas_de_previa();
             tasks_ui_open();
             bsp_display_unlock();
             usj_printf("OK ui tasks\n");
+#endif
             return;
         }
         if (strcmp(m, "alarms") == 0) {
+#ifdef CONFIG_APP_PROGRAMACAO
+            usj_printf("ERR unavailable\n");
+#else
             bsp_display_lock(-1);
             fechar_telas_de_previa();
             alarms_ui_open();
             bsp_display_unlock();
             usj_printf("OK ui alarms\n");
+#endif
             return;
         }
+#ifndef CONFIG_APP_TRABALHO
         if (!strcmp(m, "agents_preview") || !strcmp(m, "agents_multi_preview") ||
             !strcmp(m, "agents_chat_preview") || !strcmp(m, "agents_usage_preview")) {
             bsp_display_lock(-1);
@@ -995,15 +1137,17 @@ static void handle_line(const char *line)
             usj_printf(ok ? "OK ui usage_forecast_preview\n" : "ERR ui usage_forecast_preview\n");
             return;
         }
+#endif
         if (strcmp(m, "sd_info") == 0 || strcmp(m, "usage") == 0 || strcmp(m, "history") == 0 ||
             strcmp(m, "needs_you_question") == 0 || strcmp(m, "needs_you_permission") == 0 ||
             strcmp(m, "needs_you_private") == 0 || strcmp(m, "needs_you_pc_only") == 0 ||
             strcmp(m, "agentes") == 0 || strcmp(m, "agenda") == 0 || strcmp(m, "agent_turn") == 0 || strcmp(m, "agent_approve") == 0 ||
             strcmp(m, "pair") == 0 || strcmp(m, "notif") == 0 ||
-            strcmp(m, "settings") == 0 || strcmp(m, "saude") == 0) {
+            strcmp(m, "settings") == 0 || strcmp(m, "saude") == 0 || strcmp(m, "galeria") == 0) {
             bsp_display_lock(-1);
             fechar_telas_de_previa();
             if (strcmp(m, "sd_info") == 0) sdcard_ui_open();
+#ifndef CONFIG_APP_TRABALHO
             else if (strcmp(m, "usage") == 0) hub_usage_ui_open();
             else if (strcmp(m, "history") == 0) {
                 if (!hub_history_preview()) { usj_printf("ERR history\n"); bsp_display_unlock(); return; }
@@ -1013,13 +1157,19 @@ static void handle_line(const char *line)
             else if (strcmp(m, "needs_you_pc_only") == 0) hub_needs_you_preview(2);
             else if (strcmp(m, "needs_you_private") == 0) hub_needs_you_preview(3);
             else if (strcmp(m, "agentes") == 0) hub_agentes_ui_open();
-            else if (strcmp(m, "agenda") == 0) agenda_ui_open();
             else if (strcmp(m, "agent_turn") == 0) hub_agent_ui_preview(false, false);
             else if (strcmp(m, "agent_approve") == 0) hub_agent_ui_preview(true, true);
             else if (strcmp(m, "pair") == 0) hub_pair_ui_open();
+#endif
+#ifdef CONFIG_APP_PROGRAMACAO
+            else if (strcmp(m, "galeria") == 0) casa_ui_galeria_abrir();
+#elif !defined(CONFIG_APP_TRABALHO)
+            else if (strcmp(m, "agenda") == 0) agenda_ui_open();
+#endif
             else if (strcmp(m, "notif") == 0) notif_ui_set_preview();
             else if (strcmp(m, "settings") == 0) settings_ui_open();
             else if (strcmp(m, "saude") == 0) settings_conexoes_open();
+            else { bsp_display_unlock(); usj_printf("ERR unavailable\n"); return; }
             bsp_display_unlock();
             usj_printf("OK ui %s\n", m);
             return;
@@ -1086,7 +1236,7 @@ static void handle_line(const char *line)
 static void harness_task(void *arg)
 {
     (void)arg;
-    char line[192];
+    char line[224];
     size_t pos = 0;
     uint8_t rx[64];
     for (;;) {
@@ -1111,9 +1261,35 @@ void harness_start(lv_display_t *disp)
     if (!disp) return;
     s_disp = disp;
 
+    // Limpa interrupções residuais (ex.: BUS_RESET 0x200 / SOF) mantidas após RTC_SW_CPU_RST.
+    // Só reseta o bloco USJ se veio de USB-OTG (ex.: TamaPoke), desligando o pad por 50 ms para reenumerar.
+    uint32_t stale_ena = 0;
+    bool otg_phy = (RTCCNTL.usb_conf.sw_hw_usb_phy_sel != 0 && RTCCNTL.usb_conf.sw_usb_phy_sel != 0);
+    if (otg_phy) {
+        usb_serial_jtag_ll_phy_enable_pad(false);
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    PERIPH_RCC_ATOMIC() {
+        usb_serial_jtag_ll_enable_bus_clock(true);
+        stale_ena = usb_serial_jtag_ll_get_intr_ena_status();
+        if (otg_phy) {
+            usb_serial_jtag_ll_reset_register();
+        }
+    }
+    usb_serial_jtag_ll_disable_intr_mask(USB_SERIAL_JTAG_LL_INTR_MASK);
+    usb_serial_jtag_ll_clr_intsts_mask(USB_SERIAL_JTAG_LL_INTR_MASK);
+    while (usb_serial_jtag_ll_rxfifo_data_available()) {
+        uint8_t descartar[64];
+        if (!usb_serial_jtag_ll_read_rxfifo(descartar, sizeof(descartar))) break;
+    }
+    if (otg_phy || stale_ena != 0) {
+        ESP_LOGW(TAG, "USB-Serial-JTAG limpo antes de instalar (int_ena=0x%lx otg_phy=%d)",
+                 (unsigned long)stale_ena, (int)otg_phy);
+    }
+
     usb_serial_jtag_driver_config_t cfg = {
         .tx_buffer_size = 8192,
-        .rx_buffer_size = 128,
+        .rx_buffer_size = 4096,
     };
     esp_err_t err = usb_serial_jtag_driver_install(&cfg);
     if (err == ESP_OK) {

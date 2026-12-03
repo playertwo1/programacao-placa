@@ -19,9 +19,94 @@
 static const char *TAG = "persist";
 static bool s_mounted = false;
 static wl_handle_t s_wl = WL_INVALID_HANDLE;
+static volatile int s_gravando = 0;
+static volatile bool s_pausado = false;
+static bool s_ui_nvs_somente_leitura = false;
+
+void persist_ui_nvs_init(void)
+{
+    s_ui_nvs_somente_leitura = false;
+    nvs_handle_t h;
+    if (nvs_open("ui", NVS_READWRITE, &h) != ESP_OK) return;
+    int32_t v = 0;
+    esp_err_t err = nvs_get_i32(h, "cfg_v", &v);
+    if (err == ESP_OK && v > PERSIST_FORMATO) {
+        s_ui_nvs_somente_leitura = true;
+        ESP_LOGW(TAG, "NVS ui é do formato %ld (este firmware entende %d): leitura só", (long)v, PERSIST_FORMATO);
+    } else if (err == ESP_ERR_NVS_NOT_FOUND || (err == ESP_OK && v < PERSIST_FORMATO)) {
+        if (nvs_set_i32(h, "cfg_v", PERSIST_FORMATO) == ESP_OK) nvs_commit(h);
+    }
+    nvs_close(h);
+}
+
+bool persist_ui_pode_gravar(void)
+{
+    return !s_ui_nvs_somente_leitura && !__atomic_load_n(&s_pausado, __ATOMIC_RELAXED);
+}
+
+bool persist_esta_montada(void) { return s_mounted; }
+
+bool persist_gravacao_ativa(void)
+{
+    return __atomic_load_n(&s_gravando, __ATOMIC_RELAXED) > 0;
+}
+
+void persist_pausar(bool pausar)
+{
+    __atomic_store_n(&s_pausado, pausar, __ATOMIC_RELEASE);
+}
+
+void persist_fechar_para_reinicio(void)
+{
+    persist_pausar(true);
+    if (s_mounted) {
+        esp_vfs_fat_spiflash_unmount_rw_wl(MOUNT_PATH, s_wl);
+        s_mounted = false;
+        s_wl = WL_INVALID_HANDLE;
+    }
+}
+
+static char *load_file(const char *name, size_t max_len);
+
+static void recuperar_fat_sem_espaco(const char *label)
+{
+    static const char *const nomes[] = {
+        "tasks", "alarms", "memory", "cache-orbit", "cache-habitat", "max-tracker",
+    };
+    enum { N_ARQS = sizeof(nomes) / sizeof(nomes[0]) };
+    char *copias[N_ARQS] = {0};
+    for (int i = 0; i < N_ARQS; i++) copias[i] = load_file(nomes[i], 32768);
+
+    ESP_LOGW(TAG, "FAT %s com 0 livre (FAT1 corrompida?); reformatando preservando dados", MOUNT_PATH);
+    esp_err_t ferr = esp_vfs_fat_spiflash_format_rw_wl(MOUNT_PATH, label);
+    if (ferr != ESP_OK) {
+        ESP_LOGE(TAG, "falha ao reformatar %s: %s", MOUNT_PATH, esp_err_to_name(ferr));
+    } else {
+        for (int i = 0; i < N_ARQS; i++) {
+            if (!copias[i]) continue;
+            char dst[48];
+            snprintf(dst, sizeof(dst), MOUNT_PATH "/%s.json", nomes[i]);
+            FILE *f = fopen(dst, "wb");
+            if (f) {
+                size_t len = strlen(copias[i]);
+                fwrite(copias[i], 1, len, f);
+                fflush(f);
+                fsync(fileno(f));
+                fclose(f);
+            }
+        }
+        uint64_t total = 0, free_b = 0;
+        if (esp_vfs_fat_info(MOUNT_PATH, &total, &free_b) == ESP_OK) {
+            ESP_LOGI(TAG, "FAT %s recuperada: livre %llu KB / total %llu KB", MOUNT_PATH,
+                     (unsigned long long)(free_b / 1024), (unsigned long long)(total / 1024));
+        }
+    }
+    for (int i = 0; i < N_ARQS; i++) free(copias[i]);
+}
 
 bool persist_init(void)
 {
+    persist_ui_nvs_init();
     if (s_mounted) return true;
     const esp_vfs_fat_mount_config_t cfg = {
         .format_if_mount_failed = true,
@@ -42,6 +127,9 @@ bool persist_init(void)
     if (esp_vfs_fat_info(MOUNT_PATH, &total, &free_b) == ESP_OK) {
         ESP_LOGI(TAG, "FAT %s montada: livre %llu KB / total %llu KB", MOUNT_PATH,
                  (unsigned long long)(free_b / 1024), (unsigned long long)(total / 1024));
+        if (total >= 1024ULL * 1024ULL && free_b < 4096ULL) {
+            recuperar_fat_sem_espaco(label);
+        }
     }
     return true;
 }
@@ -123,10 +211,12 @@ char *persist_load(const char *name, size_t max_len, const persist_legacy_t *leg
 
 bool persist_save(const char *name, const char *json)
 {
-    if (!name || !json) return false;
+    if (!name || !json || __atomic_load_n(&s_pausado, __ATOMIC_ACQUIRE)) return false;
+    __atomic_add_fetch(&s_gravando, 1, __ATOMIC_RELAXED);
     if (!s_mounted) {
         ESP_LOGW(TAG, "FAT nao montada; %s so no SD", name);
         sdcard_store_save_json(name, json);
+        __atomic_sub_fetch(&s_gravando, 1, __ATOMIC_RELEASE);
         return false;
     }
     char tmp[48], dst[48];
@@ -156,6 +246,7 @@ bool persist_save(const char *name, const char *json)
         }
     }
     sdcard_store_save_json(name, json);  // backup no SD (resultado ignorado)
+    __atomic_sub_fetch(&s_gravando, 1, __ATOMIC_RELEASE);
     return ok;
 }
 
@@ -195,8 +286,13 @@ void persist_debounce_init(persist_debounce_t *d, const char *name, void (*cb)(v
 
 void persist_debounce_kick(persist_debounce_t *d)
 {
-    if (d && d->t) {
+    if (d && d->t && !__atomic_load_n(&s_pausado, __ATOMIC_RELAXED)) {
         (void)esp_timer_stop(d->t);
         esp_timer_start_once(d->t, 80000);
     }
+}
+
+void persist_debounce_cancelar(persist_debounce_t *d)
+{
+    if (d && d->t) (void)esp_timer_stop(d->t);
 }

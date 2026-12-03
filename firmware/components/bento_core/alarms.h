@@ -51,6 +51,11 @@ void alarms_set_snooze_duration_sec(int sec);
 // válida), com o id do alarme, o rótulo e o horário (s Unix) da ocorrência perdida.
 bool alarms_take_missed(uint32_t *out_id, char *out_label, size_t len, int64_t *out_when_ts);
 
+// F1.3 / F4.2 / F4.3: prontidão do agendador, bloqueio antes de reiniciar e flush síncrono.
+bool alarms_pronto(void);
+bool alarms_tem_em_breve(time_t now, int margem_seg);
+void alarms_preparar_reinicio(void);
+
 void alarms_ui_open(void);
 void alarms_ui_close(void);
 bool alarms_ui_is_open(void);

@@ -71,11 +71,47 @@ bool orbit_tarefas_ler_pagina(const char *json, orbit_tarefas_t *acc, bool *tem_
 bool orbit_tarefas_ler(const char *json, orbit_tarefas_t *saida);
 orbit_estado_t orbit_tarefas_obter(orbit_tarefas_t *saida, time_t *recebido_em);
 bool orbit_tarefas_injetar(const char *json);
-// Conclui/adia no Orbit (rede em tarefa própria). A lista local muda já, o Orbit confirma na próxima consulta.
+// Conclui/adia/cria no Orbit (rede em tarefa própria). A lista local muda já, o Orbit confirma na próxima consulta.
 void orbit_tarefa_concluir(uint32_t id);
 void orbit_tarefa_adiar(uint32_t id, bool amanha, const char *hhmm);
+void orbit_tarefa_criar(const char *titulo, const char *hora_hhmm, bool amanha, const char *alarme_hhmm);
 // Endereço base do Orbit na rede local (ex.: http://192.168.1.10:8790).
 void orbit_obter_url(char *saida, size_t n);
+
+// ---- Agenda do dia (orbit.agenda v1, docs/roadmap/dois-firmwares/contratos/ORBIT-AGENDA-v1.md) ----
+#define ORBIT_AGENDA_MAX 20
+typedef enum {
+    ORBIT_AGENDA_CALENDAR = 0,
+    ORBIT_AGENDA_FOLLOWUP = 1,
+} orbit_agenda_tipo_t;
+typedef struct {
+    orbit_agenda_tipo_t tipo;
+    uint32_t id_tarefa; // >0 quando followup no Orbit
+    char id_cal[98];    // Google Calendar eventId quando calendar
+    char titulo[72];
+    char cliente[32];   // vazio quando não é follow-up de cliente
+    char hora[6];       // "HH:MM" ou vazio
+    char alarme[6];     // "HH:MM" ou vazio
+    bool dia_todo;
+} orbit_agenda_item_t;
+typedef struct {
+    int n;
+    int total;
+    bool calendario_ok;
+    bool truncada;
+    char dia[11];     // "AAAA-MM-DD"
+    orbit_agenda_item_t itens[ORBIT_AGENDA_MAX];
+} orbit_agenda_t;
+
+orbit_agenda_t *orbit_agenda_novo(void);  // zerada, em PSRAM; libere com free()
+bool orbit_agenda_ler(const char *json, orbit_agenda_t *saida);
+orbit_estado_t orbit_agenda_obter(orbit_agenda_t *saida, time_t *recebido_em);
+bool orbit_agenda_injetar(const char *json);
+// Ações sobre um item da agenda (follow-up ou evento do Google Agenda): atualiza local e envia ao Orbit.
+void orbit_agenda_concluir_item(const orbit_agenda_item_t *item);
+void orbit_agenda_adiar_item(const orbit_agenda_item_t *item, bool amanha, const char *hhmm);
+void orbit_agenda_editar_item(const orbit_agenda_item_t *item, const char *titulo, const char *hora_hhmm,
+                              bool alterar_hora, bool mover_amanha, const char *alarme_hhmm, bool alterar_alarme);
 
 // Muda a cada leitura nova ou mudança de estado (a tela só se reconstrói quando isto muda).
 uint32_t orbit_versao(void);
@@ -110,17 +146,40 @@ typedef enum {
     ORBIT_RESP_INCERTO,       // pode ter saído: nunca reenvia; ver no notebook
 } orbit_resp_estado_t;
 #define ORBIT_RESP_TEXTO_MAX 1536
+#define ORBIT_RESP_OPCOES_MAX 3
+#define ORBIT_RESP_TITULO_MAX 36
 bool orbit_resp_gerar(const char *ref);   // false se já há geração ou envio em andamento
 bool orbit_resp_enviar(void);             // só vale em PRONTA ou NAO_ENVIADO; um toque repetido não faz nada
 void orbit_resp_sha(const char *texto, char *sha17);  // 16 hex do SHA-256 (sha17 tem 17 bytes); testes e envio
 void orbit_resp_cancelar(void);           // descarta o rascunho local (não cancela envio em andamento)
 orbit_resp_estado_t orbit_resp_estado(char *erro, size_t erro_n);
-size_t orbit_resp_texto(char *dst, size_t n);   // cópia do rascunho (vazia fora de PRONTA/ENVIANDO/...)
+size_t orbit_resp_texto(char *dst, size_t n);   // cópia do rascunho selecionado (vazia fora de PRONTA/ENVIANDO/...)
+int orbit_resp_opcoes_qtd(void);
+int orbit_resp_selecionada(void);
+size_t orbit_resp_opcao(int idx, char *titulo, size_t nt, char *texto, size_t nx);
+bool orbit_resp_selecionar(int idx);
+
+// ---- Histórico da conversa aberta (sob demanda ao tocar "Ver anteriores") ----
+typedef enum {
+    ORBIT_HIST_NENHUMA,
+    ORBIT_HIST_CARREGANDO,
+    ORBIT_HIST_PRONTA,
+    ORBIT_HIST_FALHOU,
+} orbit_hist_estado_t;
+#define ORBIT_HIST_TEXTO_MAX 4096
+bool orbit_msg_hist_carregar(const char *ref);
+void orbit_msg_hist_limpar(void);
+orbit_hist_estado_t orbit_msg_hist_estado(int *qtd);
+size_t orbit_msg_hist_texto(char *dst, size_t n);
 
 // Tarefa que consulta o Orbit pela rede local. URL e chave vêm da NVS (ns "orbit": url, key) ou
 // do menuconfig; sem URL fica parada.
 void orbit_iniciar(void);
+void orbit_sincronizar_agora(void);
 void orbit_definir_acesso(const char *url, const char *chave);
+#define ORBIT_PERFIS_REDE 2
+bool orbit_definir_perfil_rede(unsigned slot, const char *ssid, const char *url);
+void orbit_obter_perfil_rede(unsigned slot, char *ssid, size_t ns, char *url, size_t nu);
 
 #ifdef __cplusplus
 }

@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 #define CASA_TEMAS_N 4
+#define CASA_ATORES_N 8
 #define CASA_CLIP_WALK 0
 #define CASA_CLIP_WORK 1
 #define CASA_CLIP_WORK2 2
@@ -49,15 +50,17 @@ typedef struct {
 } casa_tema_t;
 
 typedef struct {
+    const char *id;
+    const char *nome;
     int16_t ox, oy;
     uint8_t n_frames[CASA_CLIPS_N];
     uint16_t frames[CASA_CLIPS_N][CASA_CLIP_MAX_FRAMES];
 } casa_ator_art_t;
 
-extern const casa_sprite_t k_casa_sprites[221];
-extern const uint8_t k_casa_blobs[280565];
+extern const casa_sprite_t k_casa_sprites[288];
+extern const uint8_t k_casa_blobs[323258];
 extern const casa_tema_t k_casa_temas[CASA_TEMAS_N];
-extern const casa_ator_art_t k_casa_atores[3];
+extern const casa_ator_art_t k_casa_atores[8];
 extern const uint16_t k_casa_done_sign[4];
 extern const uint16_t k_casa_done_icons[3];
 extern const uint16_t k_casa_lampiao;

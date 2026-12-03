@@ -1604,7 +1604,9 @@ void agenda_ui_open(void)
 
     refresh_view();
 
+#ifndef CONFIG_APP_PROGRAMACAO
     nav_dots_create(s_panel, NAV_AGENDA, false);
+#endif
     s_timer = lv_timer_create(timer_cb, AGENDA_REFRESH_MS, NULL);
 }
 

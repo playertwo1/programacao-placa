@@ -67,3 +67,4 @@ void tasks_ui_open(void);
 void tasks_ui_close(void);
 bool tasks_ui_is_open(void);
 void tasks_ui_refresh_if_dirty(void);
+void tasks_preparar_reinicio(void);

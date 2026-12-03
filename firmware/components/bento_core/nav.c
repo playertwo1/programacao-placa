@@ -251,8 +251,9 @@ lv_obj_t *nav_dots_create(lv_obj_t *parent, nav_page_t p, bool on_light)
 {
     lv_obj_t *box = lv_obj_create(parent);
     lv_obj_remove_style_all(box);
-    lv_obj_set_size(box, 76, 8);
-    lv_obj_set_pos(box, 201, 445);
+    int w = (NAV_PAGINAS > 0) ? ((NAV_PAGINAS - 1) * 14 + 8) : 8;
+    lv_obj_set_size(box, w, 8);
+    lv_obj_set_pos(box, (480 - w) / 2, 445);
     lv_obj_remove_flag(box, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
     for (int i = 0; i < NAV_PAGINAS; i++) {
         lv_obj_t *d = lv_obj_create(box);

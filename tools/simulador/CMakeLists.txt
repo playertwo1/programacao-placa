@@ -20,8 +20,15 @@ target_link_libraries(lvgl PUBLIC PkgConfig::SDL2)
 
 # Telas e lógica reais do firmware.
 # Núcleo comum (bento_core) e partes do produto (main), como no firmware.
-set(CORE_C ui_common.c nav.c settings_ui.c tasks_ui.c alarms.c agenda_ui.c descanso_eco.c notif_ui.c util.c produto.c)
-set(MAIN_C main.c hub.c orbit.c trabalho_ui.c habitat.c casa_ui.c casa_artes.c casa_artes_dados.c historico_agentes.c extras.c memory.c wifi_ui.c produto_ganchos.c)
+set(CORE_C ui_common.c nav.c settings_ui.c tasks_ui.c alarms.c descanso_eco.c notif_ui.c util.c produto.c troca.c)
+set(MAIN_C main.c extras.c memory.c wifi_ui.c produto_ganchos.c)
+if(NOT "${PRODUTO}" STREQUAL "trabalho")
+    list(APPEND CORE_C agenda_ui.c)
+    list(APPEND MAIN_C hub.c habitat.c casa_ui.c casa_artes.c casa_artes_dados.c historico_agentes.c)
+endif()
+if(NOT "${PRODUTO}" STREQUAL "programacao")
+    list(APPEND MAIN_C orbit.c orbit_json.c orbit_resp.c trabalho_ui.c trabalho_msg.c trabalho_agenda.c)
+endif()
 list(TRANSFORM CORE_C PREPEND ${CORE}/)
 list(TRANSFORM MAIN_C PREPEND ${FW}/)
 set(FIRMWARE_C ${CORE_C} ${MAIN_C})

@@ -42,7 +42,9 @@
 #include <string.h>
 #include <time.h>
 
+#if !defined(CONFIG_APP_TRABALHO) && !defined(CONFIG_APP_PROGRAMACAO)
 #include "ai.h"
+#endif
 #include "audio.h"
 #include "cJSON.h"
 #include "esp_attr.h"
@@ -1194,8 +1196,10 @@ static void hub_task(void *arg)
         enviar_decisao();
 
         if (!net_connected() || portal_active()) continue;
+#if !defined(CONFIG_APP_TRABALHO) && !defined(CONFIG_APP_PROGRAMACAO)
         ai_state_t ast = ai_state();
         if (ast == AI_TRANSCRIBING || ast == AI_THINKING || ast == AI_SPEAKING) continue;
+#endif
 
         int64_t now = esp_timer_get_time();
         bool mqtt = mqtt_assumiu();
@@ -1809,7 +1813,12 @@ static void cartao_pedido(lv_obj_t *lista, const agentes_vista_t *v)
 static void abrir_historico_agentes(lv_event_t *e)
 {
     (void)e;
-    if (!nav_gesture_consumed()) hist_ag_abrir();
+    if (nav_gesture_consumed()) return;
+#ifdef CONFIG_APP_PROGRAMACAO
+    nav_goto(NAV_HISTORICO);
+#else
+    hist_ag_abrir();
+#endif
 }
 
 
@@ -3272,24 +3281,60 @@ void hub_pair_ui_open(void)
         char *pj = heap_caps_malloc(512, MALLOC_CAP_SPIRAM);
         if (pj && mqtt_link_get_pair_json(pj, 512)) {
             lv_obj_t *qr = lv_qrcode_create(s_pair_panel);
+#ifdef CONFIG_APP_PROGRAMACAO
+            lv_qrcode_set_size(qr, 208);
+#else
             lv_qrcode_set_size(qr, 232);
+#endif
             lv_qrcode_set_dark_color(qr, lv_color_black());
             lv_qrcode_set_light_color(qr, lv_color_hex(COL_IVORY));
             lv_qrcode_update(qr, pj, strlen(pj));
             lv_obj_set_style_border_color(qr, lv_color_hex(COL_IVORY), 0);  // margem clara para a leitura
             lv_obj_set_style_border_width(qr, 6, 0);
-            lv_obj_align(qr, LV_ALIGN_TOP_MID, 0, 120);
+            lv_obj_align(qr, LV_ALIGN_TOP_MID, 0, 114);
             lv_obj_t *dica = ui_label(s_pair_panel, &font_inter_20, COL_MUTED, "Leia no Lumen e no celular");
-            lv_obj_align(dica, LV_ALIGN_TOP_MID, 0, 366);
+            lv_obj_align(dica, LV_ALIGN_TOP_MID, 0, 336);
         }
         free(pj);
+#ifdef CONFIG_APP_PROGRAMACAO
+        char hurl[160] = "";
+        habitat_obter_url(hurl, sizeof hurl);
+        char hmsg[192];
+        if (hurl[0]) snprintf(hmsg, sizeof hmsg, "Habitat LAN: %.120s", hurl);
+        else snprintf(hmsg, sizeof hmsg, "Habitat LAN: configure em Wi-Fi > Celular");
+        lv_obj_t *hl = ui_label(s_pair_panel, &font_inter_20, hurl[0] ? COL_IVORY : COL_MUTED, hmsg);
+        lv_obj_set_width(hl, 432);
+        lv_label_set_long_mode(hl, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_set_style_text_align(hl, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_align(hl, LV_ALIGN_TOP_MID, 0, 364);
+#endif
     } else {
+#ifdef CONFIG_APP_PROGRAMACAO
+        char hurl[160] = "";
+        habitat_obter_url(hurl, sizeof hurl);
+        lv_obj_t *ht = ui_label(s_pair_panel, &font_inter_24, COL_IVORY, "Agent Habitat (LAN)");
+        lv_obj_align(ht, LV_ALIGN_TOP_MID, 0, 146);
+        lv_obj_t *hv = ui_label(s_pair_panel, &font_inter_20, hurl[0] ? COL_AMBER : COL_MUTED,
+                                hurl[0] ? hurl : "Configure URL e chave em Wi-Fi > Celular");
+        lv_obj_set_width(hv, 420);
+        lv_label_set_long_mode(hv, LV_LABEL_LONG_MODE_WRAP);
+        lv_obj_set_style_text_align(hv, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_align(hv, LV_ALIGN_TOP_MID, 0, 184);
+
+        lv_obj_t *h = ui_label(s_pair_panel, &font_inter_20, COL_MUTED,
+                               "Lumen/Uso: configure o broker em Wi-Fi > Celular");
+        lv_obj_set_width(h, 400);
+        lv_label_set_long_mode(h, LV_LABEL_LONG_MODE_WRAP);
+        lv_obj_set_style_text_align(h, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_align(h, LV_ALIGN_TOP_MID, 0, 268);
+#else
         lv_obj_t *h = ui_label(s_pair_panel, &font_inter_24, COL_MUTED,
                                "Configure o broker no portal em Wi-Fi > Celular");
         lv_obj_set_width(h, 400);
         lv_label_set_long_mode(h, LV_LABEL_LONG_MODE_WRAP);
         lv_obj_set_style_text_align(h, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_align(h, LV_ALIGN_TOP_MID, 0, 200);
+#endif
     }
     s_pair_timer = lv_timer_create(on_pair_tick, 1000, NULL);
 

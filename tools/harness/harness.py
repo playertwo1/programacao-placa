@@ -352,10 +352,10 @@ def build_parser() -> argparse.ArgumentParser:
     ui_p = subparsers.add_parser("ui", help="Send !ui <mode> to force or reset UI mode")
     ui_p.add_argument(
         "mode",
-        choices=("idle", "listening", "thinking", "speaking", "tasks", "task_added", "reminder", "alarms", "sd_info", "usage", "usage_forecast_preview", "agents_preview", "agents_multi_preview", "agents_chat_preview", "agents_usage_preview", "agent_turn", "agent_approve", "needs_you_question", "needs_you_permission", "needs_you_pc_only", "needs_you_private", "agentes", "agenda", "history", "agent_history_preview", "pair", "notif", "settings", "err_wifi", "err_ai", "err_limit", "page", "auto"),
-        help="Target UI mode ('page' precisa do numero 0-5)",
+        choices=("idle", "listening", "thinking", "speaking", "tasks", "task_added", "reminder", "alarms", "sd_info", "usage", "usage_forecast_preview", "agents_preview", "agents_multi_preview", "agents_chat_preview", "agents_usage_preview", "agent_turn", "agent_approve", "needs_you_question", "needs_you_permission", "needs_you_pc_only", "needs_you_private", "agentes", "agenda", "history", "agent_history_preview", "pair", "notif", "settings", "saude", "galeria", "err_wifi", "err_ai", "err_limit", "page", "auto"),
+        help="Target UI mode ('page' precisa do numero da pagina)",
     )
-    ui_p.add_argument("pagina", nargs="?", type=int, choices=range(6), metavar="0-5", help="Pagina para 'ui page': 0 Uso, 1 Agentes, 2 Descanso, 3 Tarefas, 4 Alarmes, 5 Agenda")
+    ui_p.add_argument("pagina", nargs="?", type=int, choices=range(6), metavar="0-5", help="Pagina para 'ui page': 0..N conforme produto")
 
     return parser
 

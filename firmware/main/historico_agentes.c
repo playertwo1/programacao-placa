@@ -578,11 +578,14 @@ void hist_ag_tick(void)
     renderizar(agora, online);
 }
 
+static bool s_pagina_nav;
+
 void hist_ag_fechar(void)
 {
     descartar_detalhe();
     if (!s_painel) return;
-    nav_pop_back(hist_ag_fechar);
+    if (!s_pagina_nav) nav_pop_back(hist_ag_fechar);
+    s_pagina_nav = false;
     lv_obj_delete(s_painel);
     s_painel = s_lista = s_status = s_atualizado = NULL;
 #ifdef CONFIG_APP_DEV_TOOLS
@@ -590,10 +593,11 @@ void hist_ag_fechar(void)
 #endif
 }
 
-void hist_ag_abrir(void)
+static void construir_painel(bool como_pagina)
 {
     if (s_painel) return;
     descartar_detalhe();
+    s_pagina_nav = como_pagina;
     s_painel = ui_panel_fullscreen(lv_layer_top());
     lv_obj_set_clickable(s_painel, true);
     lv_obj_set_scrollable(s_painel, false);
@@ -606,13 +610,29 @@ void hist_ag_abrir(void)
     s_lista = lv_obj_create(s_painel);
     lv_obj_remove_style_all(s_lista);
     lv_obj_set_pos(s_lista, 24, 151);
-    lv_obj_set_size(s_lista, 432, 303);
+    lv_obj_set_size(s_lista, 432, como_pagina ? 286 : 303);
     lv_obj_set_scroll_dir(s_lista, LV_DIR_VER);
     lv_obj_set_flex_flow(s_lista, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(s_lista, 8, 0);
-    nav_push_back(hist_ag_fechar);
+    if (como_pagina) {
+#ifdef CONFIG_APP_PROGRAMACAO
+        nav_dots_create(s_painel, NAV_HISTORICO, false);
+#endif
+    } else {
+        nav_push_back(hist_ag_fechar);
+    }
     s_render_minuto = -1;
     hist_ag_tick();
+}
+
+void hist_ag_abrir(void)
+{
+    construir_painel(false);
+}
+
+void hist_ag_abrir_pagina(void)
+{
+    construir_painel(true);
 }
 
 unsigned hist_ag_ultimas_encerradas(hist_registro_t *dst, unsigned max_itens)
@@ -700,6 +720,11 @@ void hist_ag_previa(void)
     };
     strlcpy(s_previa.itens[2].id, "000000000000000000000003", sizeof(s_previa.itens[2].id));
 
+#ifdef CONFIG_APP_PROGRAMACAO
+    if (nav_current() == NAV_HISTORICO) hist_ag_abrir_pagina();
+    else nav_goto(NAV_HISTORICO);
+#else
     hist_ag_abrir();
+#endif
 }
 #endif

@@ -15,6 +15,7 @@
 #include "nav.h"
 #include "net.h"
 #include "nvs.h"
+#include "persist.h"
 #include "settings_ui.h"
 #include "ui_common.h"
 
@@ -22,13 +23,14 @@ enum { CENTRAL, EMPILHADO, HORA_DESTAQUE, CONTORNO, ANALOGICO, SEGMENTOS, MATRIZ
 static const char *const nomes[ESTILOS] = {
     "Central", "Empilhado", "Hora em destaque", "Contorno", "Analógico", "Sete segmentos", "Matriz de pontos",
 };
-static const uint8_t tempos[] = {10, 20, 30, 60};
-static const char *const rotulos_tempo[] = {"10 s", "20 s", "30 s", "1 min"};
+static const uint32_t tempos[] = {10, 20, 30, 60, 300, 1800, 3600, 10800};
+static const char *const rotulos_tempo[] = {"10 s", "20 s", "30 s", "1 min", "5 min", "30 min", "1 h", "3 h"};
+enum { N_TEMPOS = sizeof(tempos) / sizeof(tempos[0]) };
 static uint8_t estilo = CENTRAL;
 static uint8_t tempo = 2;
 static lv_obj_t *tela, *relogio, *wifi, *bateria, *data, *cidade, *agentes[3];
 static lv_obj_t *ajustes, *estilos, *resumo, *sub_tempo, *sub_estilos;
-static lv_obj_t *botoes_tempo[4], *botoes_estilo[ESTILOS];
+static lv_obj_t *botoes_tempo[N_TEMPOS], *botoes_estilo[ESTILOS];
 static int hora = -1, minuto = -1;
 static int64_t atualizacao_us;
 
@@ -38,12 +40,13 @@ void descanso_eco_init(void)
     if (nvs_open("ui", NVS_READONLY, &h) != ESP_OK) return;
     uint8_t valor;
     if (nvs_get_u8(h, "eco_estilo", &valor) == ESP_OK && valor < ESTILOS) estilo = valor;
-    if (nvs_get_u8(h, "eco_tempo", &valor) == ESP_OK && valor < sizeof(tempos)) tempo = valor;
+    if (nvs_get_u8(h, "eco_tempo", &valor) == ESP_OK && valor < N_TEMPOS) tempo = valor;
     nvs_close(h);
 }
 
 static bool salvar(const char *chave, uint8_t valor)
 {
+    if (!persist_ui_pode_gravar()) return false;
     nvs_handle_t h;
     esp_err_t err = nvs_open("ui", NVS_READWRITE, &h);
     if (err == ESP_OK) {
@@ -403,24 +406,24 @@ static void escolher_tempo(lv_event_t *e)
     }
     tempo = i;
     rotulo(sub_tempo, "Tempo sem interação");
-    for (unsigned j = 0; j < sizeof(tempos); j++) destacar(botoes_tempo[j], j == tempo);
+    for (unsigned j = 0; j < N_TEMPOS; j++) destacar(botoes_tempo[j], j == tempo);
 }
 
 void descanso_eco_ajustes_abrir(void)
 {
     if (ajustes || nav_gesture_consumed()) return;
     ajustes = painel_ajustes("Descanso econômico", "Tempo sem interação", &sub_tempo);
-    for (unsigned i = 0; i < sizeof(tempos); i++) {
-        lv_obj_t *b = ui_button(ajustes, 102, 80, 14, COL_SURFACE, COL_DIVIDER, 1,
-                                &font_inter_24, COL_IVORY, rotulos_tempo[i], escolher_tempo, (void *)(uintptr_t)i);
-        lv_obj_set_pos(b, 24 + i * 110, 128);
+    for (unsigned i = 0; i < N_TEMPOS; i++) {
+        lv_obj_t *b = ui_button(ajustes, 102, 74, 14, COL_SURFACE, COL_DIVIDER, 1,
+                                &font_inter_20, COL_IVORY, rotulos_tempo[i], escolher_tempo, (void *)(uintptr_t)i);
+        lv_obj_set_pos(b, 24 + (i % 4) * 110, 126 + (i / 4) * 82);
         botoes_tempo[i] = b;
         destacar(b, i == tempo);
     }
-    lv_obj_t *estilo_bt = ui_button(ajustes, 432, 80, 14, COL_SURFACE, COL_DIVIDER, 1,
+    lv_obj_t *estilo_bt = ui_button(ajustes, 432, 76, 14, COL_SURFACE, COL_DIVIDER, 1,
                                     &font_inter_24, COL_IVORY, "Estilo do relógio", abrir_estilos, NULL);
-    lv_obj_set_pos(estilo_bt, 24, 248);
-    resumo = centro(ajustes, &font_inter_20, COL_MUTED, 344);
+    lv_obj_set_pos(estilo_bt, 24, 304);
+    resumo = centro(ajustes, &font_inter_20, COL_MUTED, 394);
     rotulo(resumo, nomes[estilo]);
     nav_push_back(descanso_eco_ajustes_fechar);
 }

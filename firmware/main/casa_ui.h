@@ -22,6 +22,11 @@ void casa_ui_tocar_morador(int i);
 void casa_ui_tocar_janela(void);
 void casa_ui_medir_fps(uint32_t *fps_x10, uint32_t *diram_livre, uint32_t *psram_livre);
 
+// Seletor visual deslizável de Habitat (temas) e Habitantes (modelos por agente).
+void casa_ui_galeria_abrir(void);
+void casa_ui_galeria_fechar(void);
+bool casa_ui_galeria_aberta(void);
+
 #ifdef __cplusplus
 }
 #endif

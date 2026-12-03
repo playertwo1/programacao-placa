@@ -212,7 +212,13 @@ void heap_caps_free(void *p) { free(p); }
 size_t heap_caps_get_free_size(uint32_t c) { return (c & MALLOC_CAP_INTERNAL) ? 120000 : 6000000; }
 size_t heap_caps_get_largest_free_block(uint32_t c) { return heap_caps_get_free_size(c) / 2; }
 size_t heap_caps_get_minimum_free_size(uint32_t c) { return heap_caps_get_free_size(c) / 2; }
-void esp_restart(void) { fprintf(stderr, "esp_restart: encerrando o simulador\n"); exit(0); }
+extern bool sim_ota_on_restart(void);
+void esp_restart(void)
+{
+    if (sim_ota_on_restart()) return;
+    fprintf(stderr, "esp_restart: encerrando o simulador\n");
+    exit(0);
+}
 void esp_system_abort(const char *m) { fprintf(stderr, "abort: %s\n", m); abort(); }
 uint32_t esp_get_free_heap_size(void) { return 6000000; }
 uint32_t esp_get_minimum_free_heap_size(void) { return 5000000; }

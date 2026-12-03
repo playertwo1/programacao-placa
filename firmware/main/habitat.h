@@ -36,6 +36,8 @@ void habitat_definir_acesso(const char *url, const char *chave);
 void habitat_obter_url(char *saida, size_t n);
 int habitat_obter_tema(void);
 void habitat_definir_tema(int tema);
+void habitat_obter_morador(int agente, char *id_out, size_t n);
+void habitat_definir_morador(int agente, const char *id);
 
 typedef struct {
     bool configurado;

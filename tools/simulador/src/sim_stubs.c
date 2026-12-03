@@ -8,12 +8,17 @@
 #include "ai.h"
 #include "battery.h"
 #include "crypto_box.h"
+#include "esp_app_desc.h"
 #include "esp_http_client.h"
+#include "esp_image_format.h"
 #include "esp_log.h"
+#include "esp_ota_ops.h"
+#include "esp_partition.h"
 #include "esp_timer.h"
 #include "http_util.h"
 #include "mqtt_link.h"
 #include "net.h"
+#include "nvs.h"
 #include "persist.h"
 #include "portal.h"
 #include "sdcard_store.h"
@@ -115,6 +120,8 @@ bool sdcard_raw_read_sectors(uint32_t a, uint32_t c, uint8_t *d) { (void)a; (voi
 void sdcard_raw_close(void) {}
 bool sdcard_is_present(void) { return false; }
 bool sdcard_is_mounted(void) { return false; }
+bool sdcard_ocupado(void) { return false; }
+void sdcard_fechar_para_reinicio(void) {}
 const char *sdcard_status_short(void) { return "sem cartão"; }
 void sdcard_get_probe_info(char *f, size_t fl, char *n, size_t nl, uint64_t *c) { if (fl) f[0] = 0; if (nl) n[0] = 0; *c = 0; }
 bool sdcard_store_save_json(const char *n, const char *j) { (void)n; (void)j; return false; }
@@ -160,7 +167,38 @@ int audio_preroll_samples(void) { return 0; }
 
 // ---- persistência: arquivos em sim-data/ (sobrevivem entre execuções) ----
 static void caminho(char *o, size_t l, const char *name) { snprintf(o, l, "sim-data/%s.json", name); }
-bool persist_init(void) { _mkdir("sim-data"); return true; }
+static bool s_sim_persist_montada = false;
+static bool s_sim_persist_pausada = false;
+static bool s_sim_ui_readonly = false;
+
+void persist_ui_nvs_init(void)
+{
+    s_sim_ui_readonly = false;
+    nvs_handle_t h;
+    if (nvs_open("ui", NVS_READWRITE, &h) != ESP_OK) return;
+    int32_t v = 0;
+    esp_err_t err = nvs_get_i32(h, "cfg_v", &v);
+    if (err == ESP_OK && v > PERSIST_FORMATO) {
+        s_sim_ui_readonly = true;
+    } else if (err == ESP_ERR_NVS_NOT_FOUND || (err == ESP_OK && v < PERSIST_FORMATO)) {
+        if (nvs_set_i32(h, "cfg_v", PERSIST_FORMATO) == ESP_OK) nvs_commit(h);
+    }
+    nvs_close(h);
+}
+bool persist_ui_pode_gravar(void) { return !s_sim_ui_readonly && !s_sim_persist_pausada; }
+bool persist_esta_montada(void) { return s_sim_persist_montada; }
+bool persist_gravacao_ativa(void) { return false; }
+void persist_pausar(bool pausar) { s_sim_persist_pausada = pausar; }
+void persist_fechar_para_reinicio(void) { s_sim_persist_pausada = true; s_sim_persist_montada = false; }
+
+bool persist_init(void)
+{
+    _mkdir("sim-data");
+    s_sim_persist_pausada = false;
+    s_sim_persist_montada = true;
+    persist_ui_nvs_init();
+    return true;
+}
 char *persist_load(const char *name, size_t max, const persist_legacy_t *lg)
 {
     (void)lg;
@@ -176,6 +214,7 @@ char *persist_load(const char *name, size_t max, const persist_legacy_t *lg)
 }
 bool persist_save(const char *name, const char *json)
 {
+    if (s_sim_persist_pausada) return false;
     char p[160]; caminho(p, sizeof p, name);
     FILE *f = fopen(p, "wb");
     if (!f) return false;
@@ -196,7 +235,136 @@ void persist_debounce_init(persist_debounce_t *d, const char *name, void (*cb)(v
 }
 void persist_debounce_kick(persist_debounce_t *d)
 {
-    if (!d->t) return;
+    if (!d->t || s_sim_persist_pausada) return;
     esp_timer_stop(d->t);
     esp_timer_start_once(d->t, 80000);
+}
+void persist_debounce_cancelar(persist_debounce_t *d)
+{
+    if (d && d->t) esp_timer_stop(d->t);
+}
+
+// ---- OTA / partições (F4 no simulador) ----
+static const esp_partition_t s_sim_ota0 = {
+    ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, 0x10000, 0x300000, "app0"
+};
+static const esp_partition_t s_sim_ota1 = {
+    ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_1, 0x310000, 0x300000, "app1"
+};
+static const esp_partition_t s_sim_ota2 = {
+    ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_2, 0x610000, 0x300000, "app2"
+};
+static int s_ota_modo = 0; // 0=OK, 1=slot invalido, 2=produto errado, 3=slot ausente, 4=pending_verify
+static int s_ota_reinicios = 0;
+static int s_ota_boot_subtipo = -1;
+static int s_ota_validados = 0;
+static int s_ota_rollbacks = 0;
+static bool s_ota_interceptar = false;
+
+const esp_app_desc_t *esp_app_get_description(void)
+{
+#ifdef CONFIG_APP_TRABALHO
+    static const esp_app_desc_t d = {ESP_APP_DESC_MAGIC_WORD, "sim", "bento_trabalho", __DATE__, __TIME__};
+#elif defined(CONFIG_APP_PROGRAMACAO)
+    static const esp_app_desc_t d = {ESP_APP_DESC_MAGIC_WORD, "sim", "bento_programacao", __DATE__, __TIME__};
+#else
+    static const esp_app_desc_t d = {ESP_APP_DESC_MAGIC_WORD, "sim", "amoled_base", __DATE__, __TIME__};
+#endif
+    return &d;
+}
+
+void sim_ota_reset(void)
+{
+    s_ota_modo = 0;
+    s_ota_reinicios = 0;
+    s_ota_boot_subtipo = -1;
+    s_ota_validados = 0;
+    s_ota_rollbacks = 0;
+    s_ota_interceptar = false;
+}
+void sim_ota_set_modo(int modo) { s_ota_modo = modo; s_ota_interceptar = true; }
+int sim_ota_reinicios(void) { return s_ota_reinicios; }
+int sim_ota_boot_subtipo(void) { return s_ota_boot_subtipo; }
+int sim_ota_validados(void) { return s_ota_validados; }
+int sim_ota_rollbacks(void) { return s_ota_rollbacks; }
+bool sim_ota_on_restart(void)
+{
+    if (!s_ota_interceptar) return false;
+    s_ota_reinicios++;
+    return true;
+}
+
+const esp_partition_t *esp_partition_find_first(esp_partition_type_t type,
+                                                esp_partition_subtype_t subtype,
+                                                const char *label)
+{
+    (void)label;
+    if (type != ESP_PARTITION_TYPE_APP) return NULL;
+    if (s_ota_modo == 3) return NULL;
+    if (subtype == ESP_PARTITION_SUBTYPE_APP_OTA_0) return &s_sim_ota0;
+    if (subtype == ESP_PARTITION_SUBTYPE_APP_OTA_1) return &s_sim_ota1;
+    if (subtype == ESP_PARTITION_SUBTYPE_APP_OTA_2) return &s_sim_ota2;
+    return NULL;
+}
+
+const esp_partition_t *esp_ota_get_running_partition(void)
+{
+#ifdef CONFIG_APP_PROGRAMACAO
+    return &s_sim_ota1;
+#else
+    return &s_sim_ota0;
+#endif
+}
+
+esp_err_t esp_ota_get_partition_description(const esp_partition_t *partition, esp_app_desc_t *app_desc)
+{
+    if (!partition || !app_desc) return ESP_ERR_INVALID_ARG;
+    memset(app_desc, 0, sizeof(*app_desc));
+    if (s_ota_modo == 1) return ESP_ERR_NOT_FOUND;
+    app_desc->magic_word = ESP_APP_DESC_MAGIC_WORD;
+    snprintf(app_desc->version, sizeof(app_desc->version), "sim-2");
+    if (s_ota_modo == 2) {
+        snprintf(app_desc->project_name, sizeof(app_desc->project_name), "outro_produto");
+    } else if (partition->subtype == ESP_PARTITION_SUBTYPE_APP_OTA_0) {
+        snprintf(app_desc->project_name, sizeof(app_desc->project_name), "bento_trabalho");
+    } else if (partition->subtype == ESP_PARTITION_SUBTYPE_APP_OTA_1) {
+        snprintf(app_desc->project_name, sizeof(app_desc->project_name), "bento_programacao");
+    } else {
+        snprintf(app_desc->project_name, sizeof(app_desc->project_name), "arduino-lib-builder");
+    }
+    return ESP_OK;
+}
+
+esp_err_t esp_image_verify(esp_image_verify_mode_t mode, const esp_partition_pos_t *part,
+                           esp_image_metadata_t *data)
+{
+    (void)mode; (void)part;
+    if (data) data->image_len = 2300000;
+    return s_ota_modo == 1 ? ESP_FAIL : ESP_OK;
+}
+
+esp_err_t esp_ota_set_boot_partition(const esp_partition_t *partition)
+{
+    if (!partition) return ESP_ERR_INVALID_ARG;
+    s_ota_boot_subtipo = (int)partition->subtype;
+    return ESP_OK;
+}
+
+esp_err_t esp_ota_get_state_partition(const esp_partition_t *partition, esp_ota_img_states_t *ota_state)
+{
+    if (!partition || !ota_state) return ESP_ERR_INVALID_ARG;
+    *ota_state = (s_ota_modo == 4) ? ESP_OTA_IMG_PENDING_VERIFY : ESP_OTA_IMG_VALID;
+    return ESP_OK;
+}
+
+esp_err_t esp_ota_mark_app_valid_cancel_rollback(void)
+{
+    s_ota_validados++;
+    return ESP_OK;
+}
+
+esp_err_t esp_ota_mark_app_invalid_rollback_and_reboot(void)
+{
+    s_ota_rollbacks++;
+    return ESP_OK;
 }

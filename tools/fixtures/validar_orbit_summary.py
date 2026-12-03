@@ -91,11 +91,14 @@ def validar(texto):
 
 
 MAX_TASKS_BYTES = 6144
+MAX_AGENDA_BYTES = 4096
 MAX_MESSAGE_BYTES = 1536
-HORA = re.compile(r"^\d{2}:\d{2}$")
+HORA = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+DIA = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 REF = re.compile(r"^[0-9a-f]{16}$")
 ITEM_V1 = {"id", "title", "dueTime", "alarmTime", "overdue", "done"}
 ITEM_V2 = ITEM_V1 | {"client"}
+ITEM_AGENDA = {"kind", "id", "title", "client", "time", "allDay", "alarmTime"}
 
 
 def _hora_ok(v):
@@ -200,6 +203,68 @@ def validar_message(texto):
     return erros
 
 
+def validar_agenda(texto):
+    """orbit.agenda v1: eventos do Google Agenda e follow-ups do dia (<= 4096 B)."""
+    erros = []
+    if len(texto.encode("utf-8")) > MAX_AGENDA_BYTES:
+        erros.append(f"maior que {MAX_AGENDA_BYTES} bytes")
+    try:
+        j = json.loads(texto)
+    except ValueError as e:
+        return [f"JSON invalido: {e}"]
+    if not isinstance(j, dict):
+        return ["a raiz precisa ser um objeto"]
+    for k in j:
+        if k not in {"schema", "generatedAt", "timezone", "day", "calendarOk", "total", "items", "truncated"}:
+            erros.append(f"campo fora da lista: {k}")
+    if j.get("schema") != 1 or isinstance(j.get("schema"), bool):
+        erros.append("schema precisa ser 1")
+    if not (isinstance(j.get("generatedAt"), str) and ISO_Z.match(j["generatedAt"])):
+        erros.append("generatedAt obrigatorio, ISO 8601 UTC com Z")
+    if not (isinstance(j.get("timezone"), str) and ZONA.match(j["timezone"])):
+        erros.append("timezone obrigatorio, nome IANA")
+    if not (isinstance(j.get("day"), str) and DIA.match(j["day"])):
+        erros.append("day obrigatorio, AAAA-MM-DD")
+    if not isinstance(j.get("calendarOk"), bool):
+        erros.append("calendarOk: booleano")
+    if not contagem_ok(j.get("total")):
+        erros.append("total: contagem inteira")
+    if not isinstance(j.get("truncated"), bool):
+        erros.append("truncated: booleano")
+    itens = j.get("items")
+    if not isinstance(itens, list) or len(itens) > 20:
+        erros.append("items: lista de ate 20")
+        itens = []
+    for i, it in enumerate(itens):
+        if not isinstance(it, dict):
+            erros.append(f"items[{i}]: precisa ser objeto")
+            continue
+        for k in it:
+            if k not in ITEM_AGENDA:
+                erros.append(f"items[{i}].{k}: campo fora da lista")
+        if it.get("kind") not in ("calendar", "followup"):
+            erros.append(f"items[{i}].kind: calendar ou followup")
+        if "id" in it:
+            if it.get("kind") == "followup":
+                if not (isinstance(it["id"], int) and not isinstance(it["id"], bool) and it["id"] > 0):
+                    erros.append(f"items[{i}].id: inteiro positivo para followup")
+            elif not (isinstance(it["id"], str) and 1 <= len(it["id"]) <= 128):
+                erros.append(f"items[{i}].id: string valida para calendar")
+        if not (isinstance(it.get("title"), str) and it["title"]):
+            erros.append(f"items[{i}].title: texto obrigatorio")
+        if "client" in it and not isinstance(it["client"], str):
+            erros.append(f"items[{i}].client: texto")
+        if not _hora_ok(it.get("time")):
+            erros.append(f"items[{i}].time: HH:MM ou null")
+        if "alarmTime" in it and not _hora_ok(it["alarmTime"]):
+            erros.append(f"items[{i}].alarmTime: HH:MM ou null")
+        if not isinstance(it.get("allDay"), bool):
+            erros.append(f"items[{i}].allDay: booleano")
+        elif it["allDay"] and it.get("time") is not None:
+            erros.append(f"items[{i}]: allDay true exige time null")
+    return erros
+
+
 def validar_send(texto):
     """Resposta de POST .../send (D74): 'sent:true' so com state 'sent'; incerto nunca vira enviado."""
     try:
@@ -242,8 +307,8 @@ def rodar_pasta(base, validador, nome):
 
 
 def main(argv):
-    if len(argv) > 2 and argv[1] in ("--tasks", "--message", "--send"):
-        v = {"--tasks": validar_tasks, "--message": validar_message, "--send": validar_send}[argv[1]]
+    if len(argv) > 2 and argv[1] in ("--tasks", "--agenda", "--message", "--send"):
+        v = {"--tasks": validar_tasks, "--agenda": validar_agenda, "--message": validar_message, "--send": validar_send}[argv[1]]
         erros = v(Path(argv[2]).read_text(encoding="utf-8"))
         print("OK" if not erros else "\n".join(erros))
         return 1 if erros else 0
@@ -254,6 +319,7 @@ def main(argv):
     raiz = Path(__file__).parent
     falhas = rodar_pasta(raiz / "orbit_summary", validar, "orbit_summary")
     falhas += rodar_pasta(raiz / "orbit_tasks", validar_tasks, "orbit_tasks")
+    falhas += rodar_pasta(raiz / "orbit_agenda", validar_agenda, "orbit_agenda")
     falhas += rodar_pasta(raiz / "orbit_message", validar_message, "orbit_message")
     falhas += rodar_pasta(raiz / "orbit_send", validar_send, "orbit_send")
     print("\n" + ("tudo certo" if not falhas else f"{falhas} falha(s)"))

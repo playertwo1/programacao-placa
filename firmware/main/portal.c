@@ -12,11 +12,16 @@
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "extras.h"
+#ifndef CONFIG_APP_TRABALHO
 #include "habitat.h"
 #include "hub.h"
-#include "orbit.h"
 #include "mqtt_link.h"
+#endif
+#ifndef CONFIG_APP_PROGRAMACAO
+#include "orbit.h"
+#endif
 #include "net.h"
+#include "sdkconfig.h"
 #include "weather.h"
 
 static const char *TAG = "portal";
@@ -190,24 +195,28 @@ static esp_err_t handle_get_root(httpd_req_t *req)
     char u_url[128] = {0}, b_url[128] = {0}, r_url[128] = {0}, ha_url[128] = {0};
     char u_esc[256] = {0}, b_esc[256] = {0}, r_esc[256] = {0}, ha_esc[256] = {0};
     char o_url[128] = {0}, o_esc[256] = {0};
-    char h_url[128] = {0}, h_esc[256] = {0};
+#ifndef CONFIG_APP_PROGRAMACAO
     orbit_obter_url(o_url, sizeof(o_url));
-    habitat_obter_url(h_url, sizeof(h_url));
     html_escape(o_url, o_esc, sizeof(o_esc));
-    html_escape(h_url, h_esc, sizeof(h_esc));
+#endif
     weather_get_city(city, sizeof(city));
-    hub_get_urls(u_url, sizeof(u_url), b_url, sizeof(b_url), r_url, sizeof(r_url));
     extras_get_ha_url(ha_url, sizeof(ha_url));
     html_escape(city, city_esc, sizeof(city_esc));
+    html_escape(ha_url, ha_esc, sizeof(ha_esc));
+
+    char h_url[128] = {0}, h_esc[256] = {0};
+    char m_uri[128] = {0}, m_user[64] = {0}, m_uri_esc[256] = {0}, m_user_esc[128] = {0};
+#ifndef CONFIG_APP_TRABALHO
+    habitat_obter_url(h_url, sizeof(h_url));
+    html_escape(h_url, h_esc, sizeof(h_esc));
+    hub_get_urls(u_url, sizeof(u_url), b_url, sizeof(b_url), r_url, sizeof(r_url));
     html_escape(u_url, u_esc, sizeof(u_esc));
     html_escape(b_url, b_esc, sizeof(b_esc));
     html_escape(r_url, r_esc, sizeof(r_esc));
-    html_escape(ha_url, ha_esc, sizeof(ha_esc));
-
-    char m_uri[128] = {0}, m_user[64] = {0}, m_uri_esc[256] = {0}, m_user_esc[128] = {0};
     mqtt_link_get_broker(m_uri, sizeof(m_uri), m_user, sizeof(m_user));
     html_escape(m_uri, m_uri_esc, sizeof(m_uri_esc));
     html_escape(m_user, m_user_esc, sizeof(m_user_esc));
+#endif
 
     char *html = heap_caps_malloc(8192, MALLOC_CAP_SPIRAM);
     if (!html) {
@@ -240,36 +249,63 @@ static esp_err_t handle_get_root(httpd_req_t *req)
         "<label>Senha Wi-Fi</label>"
         "<input name=\"pass\" type=\"password\" maxlength=\"64\" placeholder=\"Deixe vazio para manter\">"
         "<label>Cidade do clima</label>"
-        "<input name=\"city\" maxlength=\"63\" value=\"%s\">"
-        "<label>Tokenserver PC (U1)</label>"
-        "<input name=\"usage_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://192.168.1.10:8737/api/tokens\">"
-        "<label>Ponte Lumen PC (V6)</label>"
-        "<input name=\"bridge_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://192.168.1.10:8787\">"
-        "<label>Orbit no notebook (URL)</label>"
-        "<input name=\"orbit_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://192.168.1.10:8790\">"
-        "<label>Chave do Orbit (write-only)</label>"
-        "<input name=\"orbit_key\" type=\"password\" maxlength=\"95\" placeholder=\"Deixe vazio para manter\">"
-        "<label>Agent Habitat no PC (URL)</label>"
-        "<input name=\"habitat_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://192.168.1.10:23440\">"
-        "<label>Chave do Habitat (write-only)</label>"
-        "<input name=\"habitat_key\" type=\"password\" maxlength=\"95\" placeholder=\"Deixe vazio para manter\">"
-        "<label>Relay Cloudflare (URL)</label>"
-        "<input name=\"relay_url\" maxlength=\"127\" value=\"%s\" placeholder=\"https://seu-relay.workers.dev\">"
-        "<label>Chave Relay (write-only)</label>"
-        "<input name=\"relay_key\" type=\"password\" maxlength=\"127\" placeholder=\"Deixe vazio para manter\">"
-        "<label>Home Assistant (URL)</label>"
-        "<input name=\"ha_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://homeassistant.local:8123\">"
-        "<label>Token Home Assistant (write-only)</label>"
-        "<input name=\"ha_token\" type=\"password\" maxlength=\"255\" placeholder=\"Deixe vazio para manter\">"
-        "<label>Broker MQTT (URI)</label>"
-        "<input name=\"mqtt_uri\" maxlength=\"127\" value=\"%s\" placeholder=\"mqtts://host.hivemq.cloud:8883\">"
-        "<label>Usuário MQTT</label>"
-        "<input name=\"mqtt_user\" maxlength=\"63\" value=\"%s\">"
-        "<label>Senha MQTT (write-only)</label>"
-        "<input name=\"mqtt_pass\" type=\"password\" maxlength=\"95\" placeholder=\"Deixe vazio para manter\">"
-        "<button type=\"submit\">Salvar</button>"
-        "</form></div></body></html>",
-        city_esc, u_esc, b_esc, o_esc, h_esc, r_esc, ha_esc, m_uri_esc, m_user_esc);
+        "<input name=\"city\" maxlength=\"63\" value=\"%s\">",
+        city_esc);
+
+#ifndef CONFIG_APP_TRABALHO
+    if (n > 0 && n < 8192) {
+        n += snprintf(
+            html + n, (size_t)(8192 - n),
+            "<label>Tokenserver PC (U1)</label>"
+            "<input name=\"usage_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://192.168.1.10:8737/api/tokens\">"
+            "<label>Ponte Lumen PC (V6)</label>"
+            "<input name=\"bridge_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://192.168.1.10:8787\">",
+            u_esc, b_esc);
+    }
+#endif
+#ifndef CONFIG_APP_PROGRAMACAO
+    if (n > 0 && n < 8192) {
+        n += snprintf(
+            html + n, (size_t)(8192 - n),
+            "<label>Orbit no notebook (URL)</label>"
+            "<input name=\"orbit_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://192.168.1.10:8090\">"
+            "<label>Chave do Orbit (write-only)</label>"
+            "<input name=\"orbit_key\" type=\"password\" maxlength=\"95\" placeholder=\"Deixe vazio para manter\">",
+            o_esc);
+    }
+#endif
+#ifndef CONFIG_APP_TRABALHO
+    if (n > 0 && n < 8192) {
+        n += snprintf(
+            html + n, (size_t)(8192 - n),
+            "<label>Agent Habitat no PC (URL)</label>"
+            "<input name=\"habitat_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://192.168.1.10:23440\">"
+            "<label>Chave do Habitat (write-only)</label>"
+            "<input name=\"habitat_key\" type=\"password\" maxlength=\"95\" placeholder=\"Deixe vazio para manter\">"
+            "<label>Relay Cloudflare (URL)</label>"
+            "<input name=\"relay_url\" maxlength=\"127\" value=\"%s\" placeholder=\"https://seu-relay.workers.dev\">"
+            "<label>Chave Relay (write-only)</label>"
+            "<input name=\"relay_key\" type=\"password\" maxlength=\"127\" placeholder=\"Deixe vazio para manter\">"
+            "<label>Broker MQTT (URI)</label>"
+            "<input name=\"mqtt_uri\" maxlength=\"127\" value=\"%s\" placeholder=\"mqtts://host.hivemq.cloud:8883\">"
+            "<label>Usuário MQTT</label>"
+            "<input name=\"mqtt_user\" maxlength=\"63\" value=\"%s\">"
+            "<label>Senha MQTT (write-only)</label>"
+            "<input name=\"mqtt_pass\" type=\"password\" maxlength=\"95\" placeholder=\"Deixe vazio para manter\">",
+            h_esc, r_esc, m_uri_esc, m_user_esc);
+    }
+#endif
+    if (n > 0 && n < 8192) {
+        n += snprintf(
+            html + n, (size_t)(8192 - n),
+            "<label>Home Assistant (URL)</label>"
+            "<input name=\"ha_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://homeassistant.local:8123\">"
+            "<label>Token Home Assistant (write-only)</label>"
+            "<input name=\"ha_token\" type=\"password\" maxlength=\"255\" placeholder=\"Deixe vazio para manter\">"
+            "<button type=\"submit\">Salvar</button>"
+            "</form></div></body></html>",
+            ha_esc);
+    }
 
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     if (n > 0 && n < 8192) {
@@ -384,20 +420,30 @@ static esp_err_t handle_post_save(httpd_req_t *req)
         }
 
         // So valida o que mudou: valores antigos ja guardados nao travam o salvar.
+        extras_get_ha_url(campos->c_ha_url, sizeof(campos->c_ha_url));
+#ifndef CONFIG_APP_PROGRAMACAO
+        orbit_obter_url(campos->c_o_url, sizeof(campos->c_o_url));
+#endif
+#ifndef CONFIG_APP_TRABALHO
         mqtt_link_get_broker(campos->c_m_uri, sizeof(campos->c_m_uri), NULL, 0);
         hub_get_urls(campos->c_u_url, sizeof(campos->c_u_url), campos->c_b_url, sizeof(campos->c_b_url),
                      campos->c_r_url, sizeof(campos->c_r_url));
-        extras_get_ha_url(campos->c_ha_url, sizeof(campos->c_ha_url));
-        orbit_obter_url(campos->c_o_url, sizeof(campos->c_o_url));
         habitat_obter_url(campos->c_h_url, sizeof(campos->c_h_url));
+#endif
         const char *bad = NULL;
+#ifndef CONFIG_APP_TRABALHO
         if (strcmp(campos->m_uri, campos->c_m_uri) && !url_valida(campos->m_uri, 1)) bad = "Broker MQTT precisa começar com mqtts://";
         else if (strcmp(campos->r_url, campos->c_r_url) && !url_valida(campos->r_url, 2)) bad = "Relay precisa ser https://";
         else if (strcmp(campos->b_url, campos->c_b_url) && !url_valida(campos->b_url, 0)) bad = "Ponte: use https:// ou http:// só com endereço da rede local";
         else if (strcmp(campos->u_url, campos->c_u_url) && !url_valida(campos->u_url, 0)) bad = "Tokenserver: use https:// ou http:// só com endereço da rede local";
-        else if (strcmp(campos->o_url, campos->c_o_url) && campos->o_url[0] && !url_valida(campos->o_url, 0)) bad = "Orbit: use https:// ou http:// só com endereço da rede local";
         else if (strcmp(campos->h_url, campos->c_h_url) && campos->h_url[0] && !url_valida(campos->h_url, 0)) bad = "Habitat: use https:// ou http:// só com endereço da rede local";
-        else if (strcmp(campos->ha_url, campos->c_ha_url) && !url_valida(campos->ha_url, 0)) bad = "Home Assistant: use https:// ou http:// só com endereço da rede local";
+        else
+#endif
+#ifndef CONFIG_APP_PROGRAMACAO
+        if (strcmp(campos->o_url, campos->c_o_url) && campos->o_url[0] && !url_valida(campos->o_url, 0)) bad = "Orbit: use https:// ou http:// só com endereço da rede local";
+        else
+#endif
+        if (strcmp(campos->ha_url, campos->c_ha_url) && !url_valida(campos->ha_url, 0)) bad = "Home Assistant: use https:// ou http:// só com endereço da rede local";
         if (bad) {
             free(body);
             free(campos);
@@ -406,12 +452,22 @@ static esp_err_t handle_post_save(httpd_req_t *req)
         }
 
         if (campos->city[0]) weather_request_city(campos->city);
+#ifndef CONFIG_APP_TRABALHO
         if (has_mqtt) mqtt_link_set_broker(campos->m_uri[0] ? campos->m_uri : NULL, campos->m_user, campos->m_pass);  // uri/senha vazias mantem as atuais
         if (has_hub_fields) {
             hub_set_urls(campos->u_url, campos->b_url, campos->r_url, campos->r_key[0] ? campos->r_key : NULL);
         }
-        if (has_orbit) orbit_definir_acesso(campos->o_url, campos->o_key[0] ? campos->o_key : NULL);
         if (has_habitat) habitat_definir_acesso(campos->h_url, campos->h_key[0] ? campos->h_key : NULL);
+#else
+        (void)has_mqtt;
+        (void)has_hub_fields;
+        (void)has_habitat;
+#endif
+#ifndef CONFIG_APP_PROGRAMACAO
+        if (has_orbit) orbit_definir_acesso(campos->o_url, campos->o_key[0] ? campos->o_key : NULL);
+#else
+        (void)has_orbit;
+#endif
         if (has_ha_fields) {
             extras_set_ha(campos->ha_url, campos->ha_tok[0] ? campos->ha_tok : NULL);
         }

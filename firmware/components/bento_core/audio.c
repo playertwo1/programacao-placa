@@ -13,6 +13,7 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "nvs.h"
+#include "persist.h"
 
 #define SAMPLE_RATE     22050          // padrão do BSP: mono, 16 bits
 #define CHUNK_SAMPLES   441            // 20 ms
@@ -621,6 +622,7 @@ void audio_set_cat_sound(audio_category_t cat, int sound_id)
     if (sound_id >= AUDIO_BEEP_COUNT) sound_id = AUDIO_BEEP_COUNT - 1;
     s_cat_cfg[cat].sound_id = sound_id;
 
+    if (!persist_ui_pode_gravar()) return;
     nvs_handle_t h;
     if (nvs_open("ui", NVS_READWRITE, &h) == ESP_OK) {
         nvs_set_i32(h, s_cat_nvs_snd_keys[cat], sound_id);
@@ -643,6 +645,7 @@ void audio_set_cat_volume(audio_category_t cat, int vol_percent)
     if (vol_percent > max_v) vol_percent = max_v;
     s_cat_cfg[cat].volume = vol_percent;
 
+    if (!persist_ui_pode_gravar()) return;
     nvs_handle_t h;
     if (nvs_open("ui", NVS_READWRITE, &h) == ESP_OK) {
         nvs_set_i32(h, s_cat_nvs_vol_keys[cat], vol_percent);
@@ -762,6 +765,7 @@ void audio_set_volume(int vol_0_100)
     if (vol_0_100 == s_vol) return;
     s_vol = vol_0_100;
     if (s_spk) esp_codec_dev_set_out_vol(s_spk, s_vol);
+    if (!persist_ui_pode_gravar()) return;
     nvs_handle_t h;
     if (nvs_open("ui", NVS_READWRITE, &h) == ESP_OK) {
         nvs_set_i32(h, "vol", s_vol);

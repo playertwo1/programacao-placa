@@ -15,6 +15,7 @@
 #include "nvs.h"
 #include "persist.h"
 #include "sdkconfig.h"
+#include "util.h"
 
 static const char *TAG = "habitat";
 #define MAX_BYTES 768
@@ -31,6 +32,7 @@ static time_t s_recebido_em;
 static int64_t s_recebido_us;
 static char s_url[160], s_chave[96];
 static int s_tema;
+static char s_morador[HAB_N][24] = {"clawd", "cloudling", "atom"};
 static int s_ultimo_http;
 static time_t s_ultima_tentativa_em;
 static volatile bool s_acordar;
@@ -69,7 +71,7 @@ bool habitat_ler(const char *json, hab_resumo_t *r)
     if (!cJSON_IsNumber(schema) || schema->valuedouble != 1) goto fim;
     *r = (hab_resumo_t){0};
     const cJSON *g = cJSON_GetObjectItemCaseSensitive(j, "generatedAt");
-    if (!cJSON_IsString(g) || !orbit_horario_z(g->valuestring, &r->gerado)) goto fim;
+    if (!cJSON_IsString(g) || !util_parse_iso_utc(g->valuestring, &r->gerado)) goto fim;
     for (int i = 0; i < HAB_N; i++) r->a[i] = (hab_agente_resumo_t){HAB_AUSENTE, HAB_AUSENTE, HAB_AUSENTE, 0, false};
     const cJSON *ags = cJSON_GetObjectItemCaseSensitive(j, "agents");
     if (!cJSON_IsObject(ags) || !dentro(ags, k_nomes)) goto fim;
@@ -83,7 +85,7 @@ bool habitat_ler(const char *json, hab_resumo_t *r)
         const cJSON *f = cJSON_GetObjectItemCaseSensitive(a, "lastDoneAt");
         if (f) {
             if (cJSON_IsNull(f)) x->fim_ok = true;
-            else if (cJSON_IsString(f) && orbit_horario_z(f->valuestring, &x->fim)) x->fim_ok = true;
+            else if (cJSON_IsString(f) && util_parse_iso_utc(f->valuestring, &x->fim)) x->fim_ok = true;
             else goto fim;
         }
     }
@@ -201,6 +203,33 @@ void habitat_definir_tema(int tema)
     }
 }
 
+void habitat_obter_morador(int agente, char *id_out, size_t n)
+{
+    if (!id_out || !n) return;
+    if (agente < 0 || agente >= HAB_N) { id_out[0] = 0; return; }
+    garantir_lock();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    snprintf(id_out, n, "%s", s_morador[agente]);
+    xSemaphoreGive(s_lock);
+}
+
+void habitat_definir_morador(int agente, const char *id)
+{
+    if (agente < 0 || agente >= HAB_N || !id || !id[0]) return;
+    garantir_lock();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    snprintf(s_morador[agente], sizeof s_morador[agente], "%s", id);
+    xSemaphoreGive(s_lock);
+    nvs_handle_t h;
+    if (nvs_open("habitat", NVS_READWRITE, &h) == ESP_OK) {
+        char k[8];
+        snprintf(k, sizeof k, "mor%d", agente);
+        nvs_set_str(h, k, s_morador[agente]);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
 void habitat_saude_obter(hab_saude_t *saida)
 {
     if (!saida) return;
@@ -300,6 +329,12 @@ void habitat_iniciar(void)
         nvs_get_str(h, "key", s_chave, &n);
         int32_t tm_v = 0;
         if (nvs_get_i32(h, "tema", &tm_v) == ESP_OK && tm_v >= 0 && tm_v <= 3) s_tema = (int)tm_v;
+        for (int i = 0; i < HAB_N; i++) {
+            char k[8];
+            snprintf(k, sizeof k, "mor%d", i);
+            size_t mn = sizeof s_morador[i];
+            nvs_get_str(h, k, s_morador[i], &mn);
+        }
         nvs_close(h);
     }
 #ifndef CONFIG_APP_TRABALHO

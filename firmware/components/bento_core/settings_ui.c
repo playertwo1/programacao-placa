@@ -20,8 +20,10 @@
 #include "nav.h"
 #include "net.h"
 #include "nvs.h"
+#include "persist.h"
 #include "sdcard_store.h"
 #include "tasks_ui.h"
+#include "troca.h"
 
 #include "esp_app_desc.h"
 #include "esp_lcd_touch.h"
@@ -37,18 +39,24 @@ static const char *versao_firmware(void)
 static lv_obj_t *s_panel = NULL;
 static lv_obj_t *s_av_panel = NULL;
 static lv_obj_t *s_tela_panel = NULL;
+#ifndef CONFIG_APP_PROGRAMACAO
 static lv_obj_t *s_som_panel = NULL;
 static lv_obj_t *s_cat_panel = NULL;
+#endif
 static lv_obj_t *s_vol_lbl = NULL;
 static lv_obj_t *s_bri_lbl = NULL;
 static lv_obj_t *s_con_panel = NULL;
 static lv_obj_t *s_sobre_panel = NULL;
 static lv_obj_t *s_tema_panel = NULL;
+static lv_obj_t *s_troca_panel = NULL;
 static lv_obj_t *s_tema_btns[4] = {0};
 static lv_timer_t *s_con_timer = NULL;
 static lv_timer_t *s_sobre_timer = NULL;
 static lv_obj_t *s_con_lbl[7] = {0};   // [0] resumo; [1..3] títulos; [4..6] detalhes
 static lv_obj_t *s_sobre_lbl[2] = {0}; // memória, tempo ligado
+static lv_obj_t *s_troca_lbl[2] = {0}; // destino, verificação
+static lv_obj_t *s_troca_btn_ok = NULL;
+static troca_alvo_t s_troca_alvo = TROCA_ALVO_PADRAO;
 static int s_brightness = 80;
 
 static void on_eco(lv_event_t *e);
@@ -146,11 +154,13 @@ void settings_set_charger_pos(settings_charger_pos_t pos)
 {
     if (pos >= SETTINGS_CHARGER_POS_COUNT) pos = SETTINGS_CHARGER_RIGHT;
     s_charger_pos = pos;
-    nvs_handle_t h;
-    if (nvs_open("ui", NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_i32(h, "charger_pos", (int32_t)s_charger_pos);
-        nvs_commit(h);
-        nvs_close(h);
+    if (persist_ui_pode_gravar()) {
+        nvs_handle_t h;
+        if (nvs_open("ui", NVS_READWRITE, &h) == ESP_OK) {
+            nvs_set_i32(h, "charger_pos", (int32_t)s_charger_pos);
+            nvs_commit(h);
+            nvs_close(h);
+        }
     }
     settings_apply_rotation();
 }
@@ -161,11 +171,13 @@ static void save_brightness(int val)
     if (val > 100) val = 100;
     s_brightness = val;
     bsp_display_brightness_set(s_brightness);
-    nvs_handle_t h;
-    if (nvs_open("ui", NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_i32(h, "bright", s_brightness);
-        nvs_commit(h);
-        nvs_close(h);
+    if (persist_ui_pode_gravar()) {
+        nvs_handle_t h;
+        if (nvs_open("ui", NVS_READWRITE, &h) == ESP_OK) {
+            nvs_set_i32(h, "bright", s_brightness);
+            nvs_commit(h);
+            nvs_close(h);
+        }
     }
 }
 
@@ -221,11 +233,15 @@ static void nova_linha(lv_obj_t *p, int y, const char *titulo, const char *detal
 static void settings_voltar(void);
 static void av_voltar(void);
 static void tela_voltar(void);
+#ifndef CONFIG_APP_PROGRAMACAO
 static void som_voltar(void);
 static void cat_voltar(void);
+#endif
 static void con_voltar(void);
 static void sobre_voltar(void);
 static void tema_voltar(void);
+static void troca_voltar(void);
+static void on_sd(lv_event_t *e);
 
 // ---------- Tela (Orientação por posição do carregador e Brilho) ----------
 
@@ -292,7 +308,7 @@ static void open_tela_panel(void)
 }
 
 // ---------- Ajustes de Som por categoria (Tarefas, Alarmes, Agenda) ----------
-
+#ifndef CONFIG_APP_PROGRAMACAO
 static audio_category_t s_selected_cat = AUDIO_CAT_TAREFAS;
 static lv_obj_t *s_cat_vol_lbl = NULL;
 static lv_obj_t *s_cat_snd_btns[AUDIO_BEEP_COUNT] = {0};
@@ -426,13 +442,16 @@ static void open_som_panel(void)
 
     nav_push_back(som_voltar);
 }
+#endif
 
 // ---------- Som e Brilho (c07) ----------
 
 static void close_av_panel(void)
 {
     close_tela_panel();
+#ifndef CONFIG_APP_PROGRAMACAO
     close_som_panel();
+#endif
     nav_pop_back(av_voltar);
     if (s_av_panel) lv_obj_delete(s_av_panel);
     s_av_panel = NULL;
@@ -479,11 +498,13 @@ static void on_tela_opt(lv_event_t *e)
     open_tela_panel();
 }
 
+#ifndef CONFIG_APP_PROGRAMACAO
 static void on_som_opt(lv_event_t *e)
 {
     (void)e;
     open_som_panel();
 }
+#endif
 
 static void on_eco(lv_event_t *e)
 {
@@ -511,6 +532,19 @@ static lv_obj_t *av_bloco(lv_obj_t *p, int y_titulo, const char *titulo, lv_even
 static void open_av_panel(void)
 {
     close_av_panel();
+#ifdef CONFIG_APP_PROGRAMACAO
+    s_av_panel = nova_tela("Som e Tela", "Avisos, brilho e economia", NULL);
+    s_vol_lbl = av_bloco(s_av_panel, 118, "Volume dos avisos", on_vol_delta);
+    s_bri_lbl = av_bloco(s_av_panel, 230, "Brilho", on_bri_delta);
+
+    lv_obj_t *b_tela = ui_button(s_av_panel, 208, 76, 14, COL_SURFACE, COL_DIVIDER, 1,
+                                 &font_inter_20, COL_IVORY, "Orientação / Tela", on_tela_opt, NULL);
+    lv_obj_set_pos(b_tela, 24, 350);
+
+    lv_obj_t *b_eco = ui_button(s_av_panel, 208, 76, 14, COL_SURFACE, COL_DIVIDER, 1,
+                                &font_inter_20, COL_IVORY, "Descanso econ.", on_eco, NULL);
+    lv_obj_set_pos(b_eco, 248, 350);
+#else
     s_av_panel = nova_tela("Som, Brilho e Tela", "Ajustes da placa", NULL);
     s_vol_lbl = av_bloco(s_av_panel, 118, "Volume geral", on_vol_delta);
     s_bri_lbl = av_bloco(s_av_panel, 230, "Brilho", on_bri_delta);
@@ -522,6 +556,7 @@ static void open_av_panel(void)
     lv_obj_t *b_som = ui_button(s_av_panel, 208, 76, 14, COL_SURFACE, COL_DIVIDER, 1,
                                 &font_inter_20, COL_IVORY, "Sons por categoria", on_som_opt, NULL);
     lv_obj_set_pos(b_som, 248, 350);
+#endif
 
     refresh_av_labels();
     nav_push_back(av_voltar);
@@ -648,9 +683,18 @@ static void open_sobre_panel(void)
 #else
     const char *perfil = "Perfil · Uso";
 #endif
+#ifdef CONFIG_APP_PROGRAMACAO
+    nova_linha(s_sobre_panel, 124, b, perfil, NULL, NULL);
+    nova_linha(s_sobre_panel, 198, "Memória livre", "", NULL, &s_sobre_lbl[0]);
+    nova_linha(s_sobre_panel, 272, "Tempo ligado", "", NULL, &s_sobre_lbl[1]);
+    lv_obj_t *b_sd = ui_button(s_sobre_panel, 432, 64, 14, COL_SURFACE, COL_DIVIDER, 1,
+                               &font_inter_20, COL_IVORY, "Armazenamento", on_sd, NULL);
+    lv_obj_set_pos(b_sd, 24, 372);
+#else
     nova_linha(s_sobre_panel, 134, b, perfil, NULL, NULL);
     nova_linha(s_sobre_panel, 214, "Memória livre", "", NULL, &s_sobre_lbl[0]);
     nova_linha(s_sobre_panel, 294, "Tempo ligado", "", NULL, &s_sobre_lbl[1]);
+#endif
     atualizar_sobre();
     s_sobre_timer = lv_timer_create(on_sobre_timer, 1000, NULL);
     nav_push_back(sobre_voltar);
@@ -706,63 +750,200 @@ static void open_tema_panel(void)
     nav_push_back(tema_voltar);
 }
 
+// ---------- Troca de firmware (F4.1) ----------
+
+static void close_troca_panel(void)
+{
+    nav_pop_back(troca_voltar);
+    if (s_troca_panel) lv_obj_delete(s_troca_panel);
+    s_troca_panel = NULL;
+    s_troca_btn_ok = NULL;
+    memset(s_troca_lbl, 0, sizeof(s_troca_lbl));
+}
+
+static void troca_voltar(void) { close_troca_panel(); }
+
+static void on_troca_cancelar(lv_event_t *e)
+{
+    (void)e;
+    if (nav_gesture_consumed()) return;
+    close_troca_panel();
+}
+
+static void atualizar_troca_painel(const troca_info_t *info)
+{
+    if (!s_troca_panel || !info) return;
+    char dst[64];
+    if (info->alvo_versao[0]) snprintf(dst, sizeof dst, "%s · v%.24s", info->alvo_nome, info->alvo_versao);
+    else snprintf(dst, sizeof dst, "%s", info->alvo_nome);
+    lv_label_set_text(s_troca_lbl[0], dst);
+    lv_label_set_text(s_troca_lbl[1], info->motivo);
+    lv_obj_set_style_text_color(s_troca_lbl[1], lv_color_hex(info->disponivel ? COL_IVORY : COL_AMBER), 0);
+    if (s_troca_btn_ok) {
+        if (info->disponivel) lv_obj_remove_state(s_troca_btn_ok, LV_STATE_DISABLED);
+        else lv_obj_add_state(s_troca_btn_ok, LV_STATE_DISABLED);
+        lv_obj_set_style_border_color(s_troca_btn_ok, lv_color_hex(info->disponivel ? COL_AMBER : COL_DIVIDER), 0);
+        lv_obj_t *lbl = lv_obj_get_child(s_troca_btn_ok, 0);
+        if (lbl) lv_obj_set_style_text_color(lbl, lv_color_hex(info->disponivel ? COL_AMBER : COL_MUTED), 0);
+    }
+}
+
+static void on_troca_confirmar(lv_event_t *e)
+{
+    (void)e;
+    if (nav_gesture_consumed()) return;
+    char motivo[80] = "";
+    troca_estado_t st = troca_executar_alvo(s_troca_alvo, motivo, sizeof motivo);
+    if (st != TROCA_OK) {
+        troca_info_t info;
+        troca_consultar_alvo(s_troca_alvo, &info);
+        if (motivo[0]) snprintf(info.motivo, sizeof info.motivo, "%s", motivo);
+        atualizar_troca_painel(&info);
+    }
+}
+
+static void open_troca_panel(troca_alvo_t alvo)
+{
+    close_troca_panel();
+    s_troca_alvo = alvo;
+    troca_info_t info;
+    troca_consultar_alvo(alvo, &info);
+    char sub[64];
+    snprintf(sub, sizeof sub, "Em uso: %s · v%.20s", info.em_uso, info.versao_uso);
+    s_troca_panel = nova_tela("Trocar firmware", sub, NULL);
+    nova_linha(s_troca_panel, 134, "Destino", "", NULL, &s_troca_lbl[0]);
+    nova_linha(s_troca_panel, 214, "Estado antes do reinício", "", NULL, &s_troca_lbl[1]);
+    lv_obj_set_width(s_troca_lbl[1], 432);
+    lv_label_set_long_mode(s_troca_lbl[1], LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_height(s_troca_lbl[1], lv_font_get_line_height(&font_inter_20));
+
+    lv_obj_t *av = ui_label(s_troca_panel, &font_inter_20, COL_MUTED,
+                            "Tarefas, alarmes e ajustes ficam salvos antes de reiniciar.");
+    lv_obj_set_width(av, 432);
+    lv_label_set_long_mode(av, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_pos(av, 24, 304);
+
+    lv_obj_t *b_cancel = ui_button(s_troca_panel, 204, 72, 14, COL_SURFACE, COL_DIVIDER, 1,
+                                   &font_inter_24, COL_IVORY, "Cancelar", on_troca_cancelar, NULL);
+    lv_obj_set_pos(b_cancel, 24, 382);
+
+    s_troca_btn_ok = ui_button(s_troca_panel, 212, 72, 14, COL_SURFACE, COL_AMBER, 1,
+                               &font_inter_24, COL_AMBER, "Reiniciar", on_troca_confirmar, NULL);
+    lv_obj_set_pos(s_troca_btn_ok, 244, 382);
+
+    atualizar_troca_painel(&info);
+    nav_push_back(troca_voltar);
+}
+
 // ---------- Configurações (c01) ----------
 // Painel fora da faixa. Os subpainéis abrem por cima e mantêm este por baixo, então o gesto
 // de voltar de cada um retorna para cá; daqui, para o Descanso.
 
-static void on_wifi(lv_event_t *e) { (void)e; if (produto()->abrir_wifi) produto()->abrir_wifi(); }
-static void on_con(lv_event_t *e) { (void)e; open_con_panel(); }
-static void on_pair(lv_event_t *e) { (void)e; if (produto()->parear) produto()->parear(); }
+static void on_wifi(lv_event_t *e) { (void)e; if (nav_gesture_consumed()) return; if (produto()->abrir_wifi) produto()->abrir_wifi(); }
+static void on_con(lv_event_t *e) { (void)e; if (nav_gesture_consumed()) return; open_con_panel(); }
+static void on_pair(lv_event_t *e) { (void)e; if (nav_gesture_consumed()) return; if (produto()->parear) produto()->parear(); }
 static void on_char(lv_event_t *e)
 {
     (void)e;
+    if (nav_gesture_consumed()) return;
 #ifdef CONFIG_APP_PROGRAMACAO
-    open_tema_panel();
+    if (produto()->abrir_galeria_casa) produto()->abrir_galeria_casa();
+    else open_tema_panel();
 #else
     settings_ui_close();
     bento_showcase_open(&font_inter_24, &font_inter_20);
 #endif
 }
-static void on_av(lv_event_t *e) { (void)e; open_av_panel(); }
+static void on_av(lv_event_t *e) { (void)e; if (nav_gesture_consumed()) return; open_av_panel(); }
+#if !defined(CONFIG_APP_PROGRAMACAO) && !defined(CONFIG_APP_TRABALHO)
 static void on_tasks(lv_event_t *e)
 {
     (void)e;
+    if (nav_gesture_consumed()) return;
     settings_ui_close();
     nav_goto(NAV_TAREFAS);
 }
-static void on_sd(lv_event_t *e) { (void)e; sdcard_ui_open(); }
-static void on_sobre(lv_event_t *e) { (void)e; open_sobre_panel(); }
+#endif
+static void on_sd(lv_event_t *e) { (void)e; if (nav_gesture_consumed()) return; sdcard_ui_open(); }
+static void on_sobre(lv_event_t *e) { (void)e; if (nav_gesture_consumed()) return; open_sobre_panel(); }
+static void on_troca(lv_event_t *e)
+{
+    if (nav_gesture_consumed()) return;
+    troca_alvo_t alvo = (troca_alvo_t)(intptr_t)lv_event_get_user_data(e);
+    open_troca_panel(alvo);
+}
+
+static void add_troca_btn(lv_obj_t *parent, int x, int y, int w, int h,
+                          const char *rotulo, troca_alvo_t alvo)
+{
+    lv_obj_t *b = ui_button(parent, w, h, 14, COL_SURFACE, COL_AMBER, 1,
+                            &font_inter_20, COL_IVORY, rotulo, on_troca, (void *)(intptr_t)alvo);
+    lv_obj_set_pos(b, x, y);
+}
 
 static void add_grid_btn(lv_obj_t *parent, int col, int row, const char *txt,
                          const lv_font_t *font, lv_event_cb_t cb)
 {
-    lv_obj_t *b = ui_button(parent, 208, 80, 14, COL_SURFACE, COL_DIVIDER, 1, font, COL_IVORY,
+    lv_obj_t *b = ui_button(parent, 208, 66, 14, COL_SURFACE, COL_DIVIDER, 1, font, COL_IVORY,
                             txt, cb, NULL);
-    lv_obj_set_pos(b, col ? 248 : 24, 126 + 80 * row);
+    lv_obj_set_pos(b, col ? 248 : 24, 124 + 68 * row);
 }
 
 void settings_ui_open(void)
 {
     if (s_panel) settings_ui_close();
 
-    s_panel = nova_tela("Configurações", "Ajustes da placa", NULL);
+#ifdef CONFIG_APP_TRABALHO
+    const char *sub_uso = "Em uso: Trabalho";
+#elif defined(CONFIG_APP_PROGRAMACAO)
+    const char *sub_uso = "Em uso: Programação";
+#else
+    const char *sub_uso = "Ajustes da placa";
+#endif
+    s_panel = nova_tela("Configurações", sub_uso, NULL);
 
+#ifdef CONFIG_APP_PROGRAMACAO
     add_grid_btn(s_panel, 0, 0, "Wi-Fi e Portal", &font_inter_24, on_wifi);
-#ifdef CONFIG_APP_PROGRAMACAO
     add_grid_btn(s_panel, 1, 0, "Saúde", &font_inter_24, on_con);
+    add_grid_btn(s_panel, 0, 1, "Habitat e Agentes", &font_inter_20, on_char);
+    add_grid_btn(s_panel, 1, 1, "Som e Tela", &font_inter_24, on_av);
+    add_grid_btn(s_panel, 0, 2, "Pareamento", &font_inter_24, on_pair);
+    add_grid_btn(s_panel, 1, 2, "Sobre", &font_inter_24, on_sobre);
+
+    add_troca_btn(s_panel, 24, 380, 208, 64, "Trabalho", TROCA_ALVO_TRABALHO);
+    add_troca_btn(s_panel, 248, 380, 208, 64, "Pokémon", TROCA_ALVO_POKEMON);
+#elif defined(CONFIG_APP_TRABALHO)
+    static const struct {
+        int x, y, w, h;
+        const char *txt;
+        const lv_font_t *font;
+        lv_event_cb_t cb;
+    } k_trabalho_btns[] = {
+        {24, 132, 208, 92, "Wi-Fi e Portal", &font_inter_24, on_wifi},
+        {248, 132, 208, 92, "Som, brilho e tela", &font_inter_20, on_av},
+        {24, 240, 208, 92, "Armazenamento", &font_inter_20, on_sd},
+        {248, 240, 208, 92, "Sobre", &font_inter_24, on_sobre},
+    };
+    for (unsigned i = 0; i < sizeof k_trabalho_btns / sizeof k_trabalho_btns[0]; i++) {
+        lv_obj_t *b = ui_button(s_panel, k_trabalho_btns[i].w, k_trabalho_btns[i].h, 14, COL_SURFACE, COL_DIVIDER, 1,
+                                k_trabalho_btns[i].font, COL_IVORY, k_trabalho_btns[i].txt, k_trabalho_btns[i].cb, NULL);
+        lv_obj_set_pos(b, k_trabalho_btns[i].x, k_trabalho_btns[i].y);
+    }
+
+    add_troca_btn(s_panel, 24, 384, 208, 66, "Programação", TROCA_ALVO_PROGRAMACAO);
+    add_troca_btn(s_panel, 248, 384, 208, 66, "Pokémon", TROCA_ALVO_POKEMON);
 #else
+    add_grid_btn(s_panel, 0, 0, "Wi-Fi e Portal", &font_inter_24, on_wifi);
     add_grid_btn(s_panel, 1, 0, "Conexões", &font_inter_24, on_con);
-#endif
     add_grid_btn(s_panel, 0, 1, "Pareamento", &font_inter_24, on_pair);
-#ifdef CONFIG_APP_PROGRAMACAO
-    add_grid_btn(s_panel, 1, 1, "Tema da Casa", &font_inter_24, on_char);
-#else
     add_grid_btn(s_panel, 1, 1, "Personagem", &font_inter_24, on_char);
-#endif
     add_grid_btn(s_panel, 0, 2, "Som, brilho e tela", &font_inter_20, on_av);
     add_grid_btn(s_panel, 1, 2, "Tarefas e Alarmes", &font_inter_20, on_tasks);
     add_grid_btn(s_panel, 0, 3, "Armazenamento", &font_inter_20, on_sd);
     add_grid_btn(s_panel, 1, 3, "Sobre", &font_inter_24, on_sobre);
+
+    add_troca_btn(s_panel, 24, 402, 432, 58, "Trocar firmware", TROCA_ALVO_PADRAO);
+#endif
     nav_push_back(settings_voltar);
 }
 
@@ -770,11 +951,14 @@ void settings_ui_close(void)
 {
     descanso_eco_ajustes_fechar();
     close_tela_panel();
+#ifndef CONFIG_APP_PROGRAMACAO
     close_som_panel();
+#endif
     close_av_panel();
     close_con_panel();
     close_sobre_panel();
     close_tema_panel();
+    close_troca_panel();
     nav_pop_back(settings_voltar);
     if (s_panel) lv_obj_delete(s_panel);
     s_panel = NULL;
@@ -785,6 +969,9 @@ static void settings_voltar(void) { settings_ui_close(); }
 bool settings_ui_is_open(void)
 {
     return s_panel != NULL || s_av_panel != NULL || s_tela_panel != NULL ||
-           s_som_panel != NULL || s_cat_panel != NULL || s_con_panel != NULL ||
-           s_sobre_panel != NULL || s_tema_panel != NULL;
+#ifndef CONFIG_APP_PROGRAMACAO
+           s_som_panel != NULL || s_cat_panel != NULL ||
+#endif
+           s_con_panel != NULL ||
+           s_sobre_panel != NULL || s_tema_panel != NULL || s_troca_panel != NULL;
 }

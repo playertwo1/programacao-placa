@@ -8,6 +8,7 @@ extern "C" {
 
 void trabalho_ui_open(void);
 void trabalho_ui_close(void);
+void trabalho_ui_ocultar(bool ocultar);
 bool trabalho_ui_is_open(void);
 void trabalho_ui_teste(int passo);  // só simulador
 void trabalho_ui_rolar(int dy);  // só simulador: rola a lista ou o texto aberto

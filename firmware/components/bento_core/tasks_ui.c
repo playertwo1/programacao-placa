@@ -134,6 +134,13 @@ static void schedule_save(void)
     persist_debounce_kick(&s_save_db);
 }
 
+void tasks_preparar_reinicio(void)
+{
+    persist_debounce_cancelar(&s_save_db);
+    if (!s_lock || s_formato_novo) return;
+    on_save_timer();
+}
+
 static void load_tasks_json(const char *json, bool *need_save)
 {
     cJSON *root = cJSON_Parse(json);
@@ -1364,7 +1371,9 @@ static void render_list(void)
         lv_obj_set_pos(u, 24, 408);
     }
 
+#ifndef CONFIG_APP_PROGRAMACAO
     nav_dots_create(s_panel, NAV_TAREFAS, false);
+#endif
 }
 
 static void format_updated(int64_t ts, char *out, size_t len)

@@ -5,10 +5,10 @@
 ## Rotas (Bearer `orbd_...`, só na LAN)
 | Rota | Uso |
 |---|---|
-| `GET /api/device/messages/last` | Última conversa sem resposta. |
-| `POST /api/device/messages/:ref/draft` | Inicia, em job assíncrono, a geração do rascunho com a IA (mesmo fluxo de `/api/ai/reply`). Timeout de 90 s. |
-| `GET /api/device/messages/:ref/draft` | Estado: `running`, `ready` (com `text`), `failed`, `sending`, `sent` (entregue), `uncertain`. |
-| `POST /api/device/messages/:ref/send` | Corpo `{"job":"...","sha":"..."}` (estrito; `sha` = 16 primeiros hex do SHA-256 do texto mostrado). **D74:** aprova e envia ao cliente o rascunho que a própria placa gerou, pelo canal exclusivo da ponte. |
+| `GET /api/device/messages/last` | Conversa sem resposta **mais antiga** esperando. |
+| `POST /api/device/messages/:ref/draft` | Inicia, em job assíncrono, a geração de **3 opções diferentes** de resposta com a IA (mesmo fluxo de `/api/ai/reply-options`). Timeout de 90 s. |
+| `GET /api/device/messages/:ref/draft` | Estado: `running`, `ready` (com `text` e `options`: até 3 itens `{title, text}`), `failed`, `sending`, `sent` (entregue), `uncertain`. |
+| `POST /api/device/messages/:ref/send` | Corpo `{"job":"...","sha":"..."}` (estrito; `sha` = 16 primeiros hex do SHA-256 da opção escolhida na tela). **D74:** aprova e envia ao cliente exatamente a opção selecionada pela placa, pelo canal exclusivo da ponte. |
 
 ## Payload de `messages/last`
 ```json

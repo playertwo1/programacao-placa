@@ -16,6 +16,8 @@ void sdcard_raw_close(void);
 
 bool sdcard_is_present(void);
 bool sdcard_is_mounted(void);
+bool sdcard_ocupado(void);
+void sdcard_fechar_para_reinicio(void);
 const char *sdcard_status_short(void);
 void sdcard_get_probe_info(char *fs_out, size_t fs_len, char *name_out, size_t name_len, uint64_t *cap_mb_out);
 

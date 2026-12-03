@@ -35,11 +35,21 @@ typedef struct {
 
 void persist_debounce_init(persist_debounce_t *d, const char *name, void (*cb)(void));
 void persist_debounce_kick(persist_debounce_t *d);
+void persist_debounce_cancelar(persist_debounce_t *d);
 
-// F1.1: formato versionado dos arquivos de tarefas e alarmes, lidos pelos dois firmwares.
-// Gravamos "v":PERSIST_FORMATO. Se o arquivo vier com versão MAIOR (gravado por um firmware mais novo),
-// este firmware lê o que entende e NÃO grava por cima: o arquivo fica como está.
+// F1.1: formato versionado dos arquivos de tarefas, alarmes e configurações (NVS "ui"), lidos pelos dois firmwares.
+// Gravamos "v":PERSIST_FORMATO (e "cfg_v" no NVS). Se vier com versão MAIOR (gravado por um firmware mais novo),
+// este firmware lê o que entende e NÃO grava por cima: o arquivo ou NVS fica como está.
 #define PERSIST_FORMATO 1
+
+void persist_ui_nvs_init(void);
+bool persist_ui_pode_gravar(void);
+
+// F4.2 / F4.3: estado de armazenamento para autoteste e fechamento limpo antes de reiniciar.
+bool persist_esta_montada(void);
+bool persist_gravacao_ativa(void);
+void persist_pausar(bool pausar);
+void persist_fechar_para_reinicio(void);
 
 #ifdef __cplusplus
 }

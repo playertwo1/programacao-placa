@@ -1,11 +1,19 @@
 #include "casa_artes.h"
 #include "casa_artes_dados.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <zlib.h>
 
 #include "esp_heap_caps.h"
+#include "sdcard_store.h"
+
+#ifdef ESP_PLATFORM
+#define HAB_SD_PACK_PATH "/sdcard/habitat/moradores.pack"
+#else
+#define HAB_SD_PACK_PATH "../../sim-data/sdcard/habitat/moradores.pack"
+#endif
 
 #define N_SPRITES ((int)(sizeof(k_casa_sprites) / sizeof(k_casa_sprites[0])))
 
@@ -15,12 +23,42 @@ typedef struct {
     uint8_t *alpha;
 } spr_dec_t;
 
+typedef struct __attribute__((packed)) {
+    char magic[4];
+    uint16_t version;
+    uint16_t n_actors;
+    uint32_t n_sprites;
+} hab_pack_hdr_t;
+
+typedef struct __attribute__((packed)) {
+    char id[24];
+    char nome[28];
+    int16_t ox, oy;
+    uint8_t n_frames[CASA_CLIPS_N];
+    uint16_t frames[CASA_CLIPS_N][CASA_CLIP_MAX_FRAMES];
+    uint16_t pad;
+} hab_pack_actor_t;
+
+typedef struct __attribute__((packed)) {
+    uint16_t bx, by, w, h, n_pal, pad;
+    uint32_t pal_off, data_off, data_len, raw_len;
+} hab_pack_sprite_t;
+
 static spr_dec_t *s_cache;
 static uint16_t *s_fb;
 static uint16_t *s_bg;
 static lv_image_dsc_t s_dsc;
 static int s_bg_tema = -1, s_bg_dia = -1;
 static bool s_bg_luz, s_bg_noite, s_bg_valido;
+
+static hab_pack_actor_t *s_sd_atores;
+static casa_sprite_t *s_sd_sprites;
+static spr_dec_t *s_sd_cache;
+static uint16_t s_sd_n_atores;
+static uint32_t s_sd_n_sprites;
+static uint32_t s_sd_blobs_off;
+static bool s_sd_verificado;
+static char s_sd_caminho[160];
 
 static inline uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b)
 {
@@ -47,8 +85,131 @@ static inline uint16_t escurecer565(uint16_t c)
     return (uint16_t)((r << 11) | (g << 5) | b);
 }
 
+static void liberar_sd_pack(void)
+{
+    if (s_sd_cache) {
+        for (uint32_t i = 0; i < s_sd_n_sprites; i++) {
+            heap_caps_free(s_sd_cache[i].idx);
+            heap_caps_free(s_sd_cache[i].pal);
+            heap_caps_free(s_sd_cache[i].alpha);
+        }
+        heap_caps_free(s_sd_cache);
+        s_sd_cache = NULL;
+    }
+    heap_caps_free(s_sd_atores);
+    s_sd_atores = NULL;
+    heap_caps_free(s_sd_sprites);
+    s_sd_sprites = NULL;
+    s_sd_n_atores = 0;
+    s_sd_n_sprites = 0;
+    s_sd_blobs_off = 0;
+}
+
+static const char *resolver_pack_path(void)
+{
+#ifdef ESP_PLATFORM
+    return HAB_SD_PACK_PATH;
+#else
+    const char *env = getenv("HABITAT_SD_PACK");
+    return (env && env[0]) ? env : HAB_SD_PACK_PATH;
+#endif
+}
+
+void casa_artes_recarregar_sd(void)
+{
+    liberar_sd_pack();
+    s_sd_verificado = true;
+#ifdef ESP_PLATFORM
+    if (!sdcard_is_mounted()) return;
+#endif
+    const char *path = resolver_pack_path();
+    snprintf(s_sd_caminho, sizeof s_sd_caminho, "%s", path);
+    FILE *f = fopen(s_sd_caminho, "rb");
+    if (!f) return;
+
+    hab_pack_hdr_t hdr;
+    if (fread(&hdr, sizeof hdr, 1, f) != 1 || memcmp(hdr.magic, "HABP", 4) != 0 ||
+        hdr.version != 1 || hdr.n_actors == 0 || hdr.n_actors > 64 ||
+        hdr.n_sprites == 0 || hdr.n_sprites > 2048) {
+        fclose(f);
+        return;
+    }
+
+    s_sd_atores = heap_caps_calloc(hdr.n_actors, sizeof(hab_pack_actor_t), MALLOC_CAP_SPIRAM);
+    s_sd_sprites = heap_caps_calloc(hdr.n_sprites, sizeof(casa_sprite_t), MALLOC_CAP_SPIRAM);
+    s_sd_cache = heap_caps_calloc(hdr.n_sprites, sizeof(spr_dec_t), MALLOC_CAP_SPIRAM);
+    if (!s_sd_atores || !s_sd_sprites || !s_sd_cache) {
+        fclose(f);
+        liberar_sd_pack();
+        return;
+    }
+
+    if (fread(s_sd_atores, sizeof(hab_pack_actor_t), hdr.n_actors, f) != hdr.n_actors) {
+        fclose(f);
+        liberar_sd_pack();
+        return;
+    }
+    for (uint16_t a = 0; a < hdr.n_actors; a++) {
+        s_sd_atores[a].id[23] = 0;
+        s_sd_atores[a].nome[27] = 0;
+    }
+    for (uint32_t i = 0; i < hdr.n_sprites; i++) {
+        hab_pack_sprite_t ps;
+        if (fread(&ps, sizeof ps, 1, f) != 1) {
+            fclose(f);
+            liberar_sd_pack();
+            return;
+        }
+        s_sd_sprites[i] = (casa_sprite_t){
+            .bx = ps.bx, .by = ps.by, .w = ps.w, .h = ps.h, .n_pal = ps.n_pal,
+            .pal_off = ps.pal_off, .data_off = ps.data_off,
+            .data_len = ps.data_len, .raw_len = ps.raw_len,
+        };
+    }
+    s_sd_blobs_off = (uint32_t)(sizeof(hab_pack_hdr_t) +
+                                hdr.n_actors * sizeof(hab_pack_actor_t) +
+                                hdr.n_sprites * sizeof(hab_pack_sprite_t));
+    s_sd_n_atores = hdr.n_actors;
+    s_sd_n_sprites = hdr.n_sprites;
+    fclose(f);
+}
+
+static bool decodificar_sprite(const casa_sprite_t *sp, const uint8_t *pal_bytes,
+                               const uint8_t *comp_bytes, spr_dec_t *d)
+{
+    uint8_t *idx = heap_caps_malloc(sp->raw_len, MALLOC_CAP_SPIRAM);
+    uint16_t *pal = heap_caps_malloc((size_t)(sp->n_pal + 1) * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
+    uint8_t *alpha = heap_caps_malloc((size_t)(sp->n_pal + 1), MALLOC_CAP_SPIRAM);
+    if (!idx || !pal || !alpha) {
+        heap_caps_free(idx);
+        heap_caps_free(pal);
+        heap_caps_free(alpha);
+        return false;
+    }
+
+    uLongf dst_len = sp->raw_len;
+    if (uncompress(idx, &dst_len, comp_bytes, sp->data_len) != Z_OK || dst_len != sp->raw_len) {
+        heap_caps_free(idx);
+        heap_caps_free(pal);
+        heap_caps_free(alpha);
+        return false;
+    }
+
+    pal[0] = 0;
+    alpha[0] = 0;
+    for (uint16_t i = 0; i < sp->n_pal; i++) {
+        pal[i + 1] = rgb565(pal_bytes[i * 4 + 0], pal_bytes[i * 4 + 1], pal_bytes[i * 4 + 2]);
+        alpha[i + 1] = pal_bytes[i * 4 + 3];
+    }
+    d->idx = idx;
+    d->pal = pal;
+    d->alpha = alpha;
+    return true;
+}
+
 static bool garantir_buffers(void)
 {
+    if (!s_sd_verificado) casa_artes_recarregar_sd();
     if (!s_cache) {
         s_cache = heap_caps_calloc((size_t)N_SPRITES, sizeof(spr_dec_t), MALLOC_CAP_SPIRAM);
         if (!s_cache) return false;
@@ -77,41 +238,39 @@ static const spr_dec_t *obter_sprite(uint16_t id)
     const casa_sprite_t *sp = &k_casa_sprites[id];
     if (sp->w == 0 || sp->h == 0) return NULL;
     if (d->idx) return d;
-
-    uint8_t *idx = heap_caps_malloc(sp->raw_len, MALLOC_CAP_SPIRAM);
-    uint16_t *pal = heap_caps_malloc((size_t)(sp->n_pal + 1) * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
-    uint8_t *alpha = heap_caps_malloc((size_t)(sp->n_pal + 1), MALLOC_CAP_SPIRAM);
-    if (!idx || !pal || !alpha) {
-        heap_caps_free(idx);
-        heap_caps_free(pal);
-        heap_caps_free(alpha);
-        return NULL;
-    }
-
-    uLongf dst_len = sp->raw_len;
-    if (uncompress(idx, &dst_len, &k_casa_blobs[sp->data_off], sp->data_len) != Z_OK || dst_len != sp->raw_len) {
-        heap_caps_free(idx);
-        heap_caps_free(pal);
-        heap_caps_free(alpha);
-        return NULL;
-    }
-
-    pal[0] = 0;
-    alpha[0] = 0;
-    const uint8_t *p = &k_casa_blobs[sp->pal_off];
-    for (uint16_t i = 0; i < sp->n_pal; i++) {
-        uint8_t r = p[i * 4 + 0];
-        uint8_t g = p[i * 4 + 1];
-        uint8_t b = p[i * 4 + 2];
-        uint8_t a = p[i * 4 + 3];
-        pal[i + 1] = rgb565(r, g, b);
-        alpha[i + 1] = a;
-    }
-
-    d->idx = idx;
-    d->pal = pal;
-    d->alpha = alpha;
+    if (!decodificar_sprite(sp, &k_casa_blobs[sp->pal_off], &k_casa_blobs[sp->data_off], d)) return NULL;
     return d;
+}
+
+static const spr_dec_t *obter_sprite_sd(uint16_t id, const casa_sprite_t **sp_out)
+{
+    if (id >= s_sd_n_sprites || !s_sd_cache || !s_sd_sprites) return NULL;
+    spr_dec_t *d = &s_sd_cache[id];
+    const casa_sprite_t *sp = &s_sd_sprites[id];
+    if (sp->w == 0 || sp->h == 0) return NULL;
+    if (sp_out) *sp_out = sp;
+    if (d->idx) return d;
+
+    FILE *f = fopen(s_sd_caminho, "rb");
+    if (!f) return NULL;
+    size_t pal_bytes_n = (size_t)sp->n_pal * 4u;
+    uint8_t *pal_buf = pal_bytes_n ? heap_caps_malloc(pal_bytes_n, MALLOC_CAP_SPIRAM) : NULL;
+    uint8_t *comp_buf = heap_caps_malloc(sp->data_len, MALLOC_CAP_SPIRAM);
+    if ((pal_bytes_n && !pal_buf) || !comp_buf) {
+        heap_caps_free(pal_buf);
+        heap_caps_free(comp_buf);
+        fclose(f);
+        return NULL;
+    }
+    bool ok = (!pal_bytes_n || (fseek(f, (long)(s_sd_blobs_off + sp->pal_off), SEEK_SET) == 0 &&
+                                fread(pal_buf, 1, pal_bytes_n, f) == pal_bytes_n)) &&
+              fseek(f, (long)(s_sd_blobs_off + sp->data_off), SEEK_SET) == 0 &&
+              fread(comp_buf, 1, sp->data_len, f) == sp->data_len &&
+              decodificar_sprite(sp, pal_buf, comp_buf, d);
+    heap_caps_free(pal_buf);
+    heap_caps_free(comp_buf);
+    fclose(f);
+    return ok ? d : NULL;
 }
 
 static inline int esc15(int v)
@@ -163,11 +322,17 @@ static void blit_1x(uint16_t *dst, uint16_t id, int ox_1x, int oy_1x, bool noite
     }
 }
 
-static void blit_15x(uint16_t *dst, uint16_t id, int ox_15, int oy_15)
+static void blit_15x_ex(uint16_t *dst, bool sd, uint16_t id, int ox_15, int oy_15)
 {
-    const spr_dec_t *d = obter_sprite(id);
-    if (!d) return;
-    const casa_sprite_t *sp = &k_casa_sprites[id];
+    const casa_sprite_t *sp = NULL;
+    const spr_dec_t *d = NULL;
+    if (sd) {
+        d = obter_sprite_sd(id, &sp);
+    } else {
+        d = obter_sprite(id);
+        if (id < N_SPRITES) sp = &k_casa_sprites[id];
+    }
+    if (!d || !sp) return;
     int dx0 = ox_15 + sp->bx;
     int dy0 = oy_15 + sp->by;
 
@@ -291,13 +456,29 @@ bool casa_artes_desenhar(const casa_artes_estado_t *est, int64_t agora_ms)
             if (m->atencao) atencao_janela = true;
             continue;
         }
-        const casa_ator_art_t *art = &k_casa_atores[i];
+        int a_idx = m->ator;
+        if (a_idx < 0 || a_idx >= casa_artes_atores_total()) a_idx = i;
+        bool sd = a_idx >= CASA_ATORES_N;
+        int16_t ox = 0, oy = 0;
         int clip = m->clip < CASA_CLIPS_N ? m->clip : CASA_CLIP_IDLE;
-        int nf = art->n_frames[clip] > 0 ? art->n_frames[clip] : 1;
-        int fi = (int)((agora_ms / 180) % nf);
-        int x15 = esc15(m->x_1x) + art->ox;
-        int y15 = esc15(m->y_1x + m->dy_pulo_1x) + art->oy;
-        blit_15x(s_fb, art->frames[clip][fi], x15, y15);
+        uint8_t nf = 1;
+        uint16_t spr_id = 0;
+        if (sd) {
+            const hab_pack_actor_t *sa = &s_sd_atores[a_idx - CASA_ATORES_N];
+            ox = sa->ox; oy = sa->oy;
+            nf = sa->n_frames[clip] > 0 ? sa->n_frames[clip] : 1;
+            int fi = (int)((agora_ms / 180) % nf);
+            spr_id = sa->frames[clip][fi];
+        } else {
+            const casa_ator_art_t *art = &k_casa_atores[a_idx];
+            ox = art->ox; oy = art->oy;
+            nf = art->n_frames[clip] > 0 ? art->n_frames[clip] : 1;
+            int fi = (int)((agora_ms / 180) % nf);
+            spr_id = art->frames[clip][fi];
+        }
+        int x15 = esc15(m->x_1x) + ox;
+        int y15 = esc15(m->y_1x + m->dy_pulo_1x) + oy;
+        blit_15x_ex(s_fb, sd, spr_id, x15, y15);
 
         if (m->ajudantes > 0) {
             int hf = (int)((agora_ms / 400) % 2);
@@ -350,6 +531,8 @@ const lv_image_dsc_t *casa_artes_dsc(void)
 
 void casa_artes_liberar(void)
 {
+    liberar_sd_pack();
+    s_sd_verificado = false;
     if (s_cache) {
         for (int i = 0; i < N_SPRITES; i++) {
             heap_caps_free(s_cache[i].idx);
@@ -362,6 +545,44 @@ void casa_artes_liberar(void)
     heap_caps_free(s_fb); s_fb = NULL;
     heap_caps_free(s_bg); s_bg = NULL;
     s_bg_valido = false;
+}
+
+int casa_artes_atores_total(void)
+{
+    if (!s_sd_verificado) casa_artes_recarregar_sd();
+    return CASA_ATORES_N + (int)s_sd_n_atores;
+}
+
+int casa_artes_ator_por_id(const char *id)
+{
+    if (!id || !id[0]) return -1;
+    if (!s_sd_verificado) casa_artes_recarregar_sd();
+    for (int i = 0; i < CASA_ATORES_N; i++) {
+        if (strcmp(k_casa_atores[i].id, id) == 0) return i;
+    }
+    for (uint16_t i = 0; i < s_sd_n_atores; i++) {
+        if (strcmp(s_sd_atores[i].id, id) == 0) return CASA_ATORES_N + (int)i;
+    }
+    return -1;
+}
+
+const char *casa_artes_ator_id(int idx)
+{
+    if (idx < 0 || idx >= casa_artes_atores_total()) return k_casa_atores[0].id;
+    if (idx < CASA_ATORES_N) return k_casa_atores[idx].id;
+    return s_sd_atores[idx - CASA_ATORES_N].id;
+}
+
+const char *casa_artes_ator_nome(int idx)
+{
+    if (idx < 0 || idx >= casa_artes_atores_total()) return k_casa_atores[0].nome;
+    if (idx < CASA_ATORES_N) return k_casa_atores[idx].nome;
+    return s_sd_atores[idx - CASA_ATORES_N].nome;
+}
+
+bool casa_artes_ator_no_sd(int idx)
+{
+    return idx >= CASA_ATORES_N && idx < casa_artes_atores_total();
 }
 
 const char *casa_artes_tema_nome(int tema)

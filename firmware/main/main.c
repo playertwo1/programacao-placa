@@ -5,8 +5,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if !defined(CONFIG_APP_TRABALHO) && !defined(CONFIG_APP_PROGRAMACAO)
 #include "agenda_ui.h"
 #include "ai.h"
+#else
+typedef enum { AI_OFF = 0, AI_TRANSCRIBING, AI_THINKING, AI_SPEAKING, AI_DONE, AI_ERROR } ai_state_t;
+static inline ai_state_t ai_state(void) { return AI_OFF; }
+static inline bool ai_ask(const int16_t *p, int n, int r) { (void)p; (void)n; (void)r; return false; }
+static inline void ai_texts(char *h, size_t hn, char *a, size_t an) { if (hn) h[0] = 0; if (an) a[0] = 0; }
+static inline bool ai_last_added_task(char *o, size_t n) { if (n) o[0] = 0; return false; }
+static inline bool agenda_poll_due(int64_t t, char *s, size_t n, int64_t *o) { (void)t; (void)s; (void)n; (void)o; return false; }
+#endif
 #include "alarms.h"
 #include "bsp/esp-bsp.h"
 #include "driver/gpio.h"
@@ -27,14 +36,32 @@
 #include "extras.h"
 #include "fonts.h"
 #include "harness.h"
+#ifndef CONFIG_APP_TRABALHO
+#include "historico_agentes.h"
 #include "hub.h"
-#include "orbit.h"
-#include "produto.h"
 #include "habitat.h"
 #include "mqtt_link.h"
+#include "casa_ui.h"
+#else
+static inline void hub_init(void) {}
+static inline void hub_tick_lvgl(void) {}
+static inline void hub_panico(void) {}
+static inline bool hub_pedido_pendente(void) { return false; }
+static inline bool hub_alert_active(void) { return false; }
+static inline bool hub_animacao_ativa(void) { return false; }
+static inline bool hub_contar_trabalhando(unsigned c[3]) { (void)c; return false; }
+static inline lv_obj_t *hub_faixa_agentes(lv_obj_t *p, int x, int y, int w) { (void)p; (void)x; (void)y; (void)w; return NULL; }
+static inline void hub_atualizar_faixa(lv_obj_t *f) { (void)f; }
+static inline void casa_ui_tick(void) {}
+static inline bool casa_ui_atencao_ativa(void) { return false; }
+static inline void casa_ui_embutir(lv_obj_t *p) { (void)p; }
+#endif
+#ifndef CONFIG_APP_PROGRAMACAO
+#include "orbit.h"
+#endif
+#include "produto.h"
 #include "memory.h"
 #include "bento_ui.h"
-#include "casa_ui.h"
 #include "nav.h"
 #include "net.h"
 #include "portal.h"
@@ -43,7 +70,12 @@
 #include "settings_ui.h"
 #include "descanso_eco.h"
 #include "tasks_ui.h"
+#include "troca.h"
+#ifndef CONFIG_APP_PROGRAMACAO
 #include "trabalho_ui.h"
+#else
+static inline bool trabalho_ui_is_open(void) { return false; }
+#endif
 #include "ui_state.h"
 #include "weather.h"
 #include "wifi_ui.h"
@@ -129,6 +161,11 @@ static EXT_RAM_BSS_ATTR memory_turn_t s_chat_turns[8];
 
 typedef enum { ALERT_NONE = 0, ALERT_TASK, ALERT_ALARM, ALERT_EVENT } alert_kind_t;
 static alert_kind_t s_alert_kind = ALERT_NONE;
+
+bool main_alarme_ativo(void)
+{
+    return s_alert_kind != ALERT_NONE;
+}
 static uint32_t s_alert_id = 0;
 static char s_alert_hhmm[8] = "";
 static char s_alert_title[96] = "";
@@ -165,6 +202,7 @@ static void set_text_if_changed(lv_obj_t *l, const char *txt)
     if (strcmp(lv_label_get_text(l), txt) != 0) lv_label_set_text(l, txt);
 }
 
+#ifndef CONFIG_APP_PROGRAMACAO
 static void on_recorded(const int16_t *pcm, int samples, int rate)
 {
     // O toque mínimo conta só o tempo segurado, sem o pré-roll que vem no começo do buffer.
@@ -178,9 +216,14 @@ static void on_recorded(const int16_t *pcm, int samples, int rate)
     ESP_LOGI(TAG, "fala gravada (%d ms): enviando para IA", ms);
     ai_ask(pcm, samples, rate);
 }
+#endif
 
 static void begin_hold_talk(hold_src_t src, lv_indev_t *indev)
 {
+#ifdef CONFIG_APP_PROGRAMACAO
+    (void)indev;
+    (void)src;
+#else
     if (!s_has_ai || !s_has_audio || s_hold_src != HOLD_NONE) return;
     ai_state_t ast_ai = ai_state();
     if (s_has_ai && (ast_ai == AI_TRANSCRIBING || ast_ai == AI_THINKING || ast_ai == AI_SPEAKING)) {
@@ -206,14 +249,17 @@ static void begin_hold_talk(hold_src_t src, lv_indev_t *indev)
         s_short_hold_us = 0;
         refresh_ui(NULL);
     }
+#endif
 }
 
+#ifndef CONFIG_APP_PROGRAMACAO
 static void end_hold_talk(void)
 {
     s_hold_src = HOLD_NONE;
     s_hold_indev = NULL;
     audio_record_stop();
 }
+#endif
 
 static bool any_touch_pressed(void)
 {
@@ -229,6 +275,10 @@ static bool any_touch_pressed(void)
     return false;
 }
 
+#ifndef CONFIG_APP_PROGRAMACAO
+static void on_rem_snooze(lv_event_t *e);
+#endif
+
 static void poll_hold_inputs(void)
 {
     static int64_t inicio_panico;
@@ -240,6 +290,12 @@ static void poll_hold_inputs(void)
             s_btn_down = raw_down;
             if (s_btn_down) {
                 ESP_LOGI(TAG, "GPIO18 pressionado");
+#ifndef CONFIG_APP_PROGRAMACAO
+                if (s_alert_kind != ALERT_NONE) {
+                    on_rem_snooze(NULL);
+                    return;
+                }
+#endif
                 if (trabalho_ui_is_open()) return;  // no Trabalho o lateral troca de página
                 if (descanso_eco_acordar()) return;
                 if (hub_pedido_pendente()) inicio_panico = esp_timer_get_time();
@@ -250,9 +306,11 @@ static void poll_hold_inputs(void)
             } else {
                 inicio_panico = 0;
                 ESP_LOGI(TAG, "GPIO18 solto");
+#ifndef CONFIG_APP_PROGRAMACAO
                 if (s_hold_src == HOLD_BTN) {
                     end_hold_talk();
                 }
+#endif
             }
         }
         s_btn_raw_prev = raw_down;
@@ -263,6 +321,7 @@ static void poll_hold_inputs(void)
         hub_panico();
     }
 
+#ifndef CONFIG_APP_PROGRAMACAO
     if (s_hold_src == HOLD_TOUCH && !any_touch_pressed()) {
         ESP_LOGI(TAG, "toque solto");
         end_hold_talk();
@@ -302,6 +361,7 @@ static void poll_hold_inputs(void)
             }
         }
     }
+#endif
 }
 
 static void on_wifi(lv_event_t *e)
@@ -311,6 +371,7 @@ static void on_wifi(lv_event_t *e)
     wifi_ui_open();
 }
 
+#ifndef CONFIG_APP_PROGRAMACAO
 // So o rosto trata o toque aqui: pressao de 2 s abre a Conversa. Os gestos de
 // deslize da v2 sao detectados em nav.c.
 static void on_idle_touch(lv_event_t *e)
@@ -390,6 +451,7 @@ static void on_act_foot(lv_event_t *e)
     LIMPAR_PREVIA();
     refresh_ui(NULL);
 }
+#endif
 
 static void on_err_btn1_press(lv_event_t *e)
 {
@@ -423,6 +485,7 @@ static void on_err_btn2(lv_event_t *e)
     refresh_ui(NULL);
 }
 
+#ifndef CONFIG_APP_PROGRAMACAO
 static void on_task_added_view(lv_event_t *e)
 {
     (void)e;
@@ -439,6 +502,7 @@ static void on_task_added_close(lv_event_t *e)
     LIMPAR_PREVIA();
     refresh_ui(NULL);
 }
+#endif
 
 static void on_agentes_tap(lv_event_t *e)
 {
@@ -449,6 +513,7 @@ static void on_agentes_tap(lv_event_t *e)
 
 static bool nav_idle_provider(void) { return s_last_view == VIEW_IDLE; }
 
+#ifndef CONFIG_APP_PROGRAMACAO
 static void on_rem_snooze(lv_event_t *e)
 {
     (void)e;
@@ -464,6 +529,9 @@ static void on_rem_snooze(lv_event_t *e)
         strlcpy(s_ev_adiado_titulo, s_alert_title, sizeof(s_ev_adiado_titulo));
     }
     s_alert_kind = ALERT_NONE;
+#ifdef CONFIG_APP_TRABALHO
+    trabalho_ui_ocultar(false);
+#endif
     refresh_ui(NULL);
 }
 
@@ -478,6 +546,9 @@ static void on_rem_done(lv_event_t *e)
         alarms_complete_id(s_alert_id);
     }
     s_alert_kind = ALERT_NONE;
+#ifdef CONFIG_APP_TRABALHO
+    trabalho_ui_ocultar(false);
+#endif
     refresh_ui(NULL);
 }
 
@@ -650,6 +721,7 @@ static void rebuild_chat_bubbles(void)
     lv_obj_scroll_to_y(s_chat_scroll, LV_COORD_MAX, LV_ANIM_OFF);
     s_chat_dirty = false;
 }
+#endif
 
 static void update_idle_widgets(bool preview_idle)
 {
@@ -760,6 +832,17 @@ static void set_active_body(const char *txt, uint32_t color_hex, bool mode_chang
 
 static view_mode_t resolve_view_mode(audio_state_t ast, ai_state_t st)
 {
+#ifdef CONFIG_APP_PROGRAMACAO
+    (void)ast;
+    (void)st;
+#ifdef CONFIG_APP_DEV_TOOLS
+    if (s_preview == UI_PREVIEW_ERR_WIFI) return VIEW_ERR_WIFI;
+    if (s_preview == UI_PREVIEW_ERR_AI) return VIEW_ERR_AI;
+    if (s_preview == UI_PREVIEW_ERR_LIMIT) return VIEW_ERR_LIMIT;
+#endif
+    if (s_err_wifi) return VIEW_ERR_WIFI;
+    return VIEW_IDLE;
+#else
 #ifdef CONFIG_APP_DEV_TOOLS
     switch (s_preview) {
     case UI_PREVIEW_IDLE:      return VIEW_IDLE;
@@ -796,6 +879,7 @@ static view_mode_t resolve_view_mode(audio_state_t ast, ai_state_t st)
     }
     if (s_chat_manual_open) return VIEW_SPEAKING;
     return VIEW_IDLE;
+#endif
 }
 
 static void refresh_ui(lv_timer_t *t)
@@ -805,13 +889,19 @@ static void refresh_ui(lv_timer_t *t)
     int64_t now_us = esp_timer_get_time();
     if (t != NULL) {
         poll_hold_inputs();
+#ifndef CONFIG_APP_PROGRAMACAO
         poll_alerts_1s(now_us);
+#endif
         hub_tick_lvgl();
         casa_ui_tick();
         notif_ui_tick_lvgl();
     }
+#if !defined(CONFIG_APP_TRABALHO) && !defined(CONFIG_APP_PROGRAMACAO)
     tasks_ui_refresh_if_dirty();
     agenda_ui_refresh_if_dirty();  // mudanças do MQTT só marcam; o redesenho é aqui, na tarefa do LVGL
+#elif defined(CONFIG_APP_TRABALHO)
+    tasks_ui_refresh_if_dirty();
+#endif
 
     audio_state_t ast = audio_state();
     ai_state_t st = ai_state();
@@ -872,9 +962,11 @@ static void refresh_ui(lv_timer_t *t)
     }
 
     set_visible(s_idle_view, is_idle && !economico);
+#ifndef CONFIG_APP_PROGRAMACAO
     set_visible(s_active_view, is_act);
     set_visible(s_task_view, is_task);
     set_visible(s_rem_view, is_rem);
+#endif
     set_visible(s_err_view, is_err);
 #ifdef CONFIG_APP_PROGRAMACAO
     set_visible(s_face, false);
@@ -884,8 +976,10 @@ static void refresh_ui(lv_timer_t *t)
     set_visible(s_hint_l, is_idle && !economico);
     set_visible(s_hint_r, is_idle && !economico);
     set_visible(s_dots, is_idle && !economico);
+#ifndef CONFIG_APP_PROGRAMACAO
     set_visible(s_act_back_btn, is_act);
     set_visible(s_act_mic_btn, is_act && s_has_audio && s_has_ai);
+#endif
 
     if (economico) return;
     if (is_idle) {
@@ -913,15 +1007,16 @@ static void refresh_ui(lv_timer_t *t)
         return;
     }
 
+#ifndef CONFIG_APP_PROGRAMACAO
     if (is_act) {
         bool allow_expand = (mode == VIEW_SPEAKING || mode == VIEW_THINKING);
-        if (allow_expand) {
+        if (allow_expand && s_faixa_conversa) {
             int fx = (mode == VIEW_THINKING) ? 148 : 110;
             int fw = (mode == VIEW_THINKING) ? 144 : 180;
             if (lv_obj_get_x(s_faixa_conversa) != fx) lv_obj_set_x(s_faixa_conversa, fx);
             if (lv_obj_get_width(s_faixa_conversa) != fw) lv_obj_set_width(s_faixa_conversa, fw);
             hub_atualizar_faixa(s_faixa_conversa);
-        } else {
+        } else if (s_faixa_conversa) {
             lv_obj_set_hidden(s_faixa_conversa, true);
         }
         if (!allow_expand) s_chat_expanded = false;
@@ -1029,6 +1124,12 @@ static void refresh_ui(lv_timer_t *t)
         }
         return;
     }
+#else
+    (void)mode_changed;
+    (void)is_task;
+    (void)is_rem;
+    (void)is_act;
+#endif
 
     if (mode == VIEW_ERR_WIFI) {
         s_err_kind = ERR_WIFI;
@@ -1176,6 +1277,7 @@ static lv_obj_t *make_hint(lv_obj_t *scr, int x)
     return h;
 }
 
+#ifndef CONFIG_APP_PROGRAMACAO
 static void build_active_view(lv_obj_t *scr)
 {
     s_active_view = make_view(scr);
@@ -1304,6 +1406,7 @@ static void build_active_overlay_buttons(lv_obj_t *scr)
     set_visible(s_act_back_btn, false);
     set_visible(s_act_mic_btn, false);
 }
+#endif
 
 static void build_err_view(lv_obj_t *scr)
 {
@@ -1351,6 +1454,7 @@ static void build_err_view(lv_obj_t *scr)
     lv_obj_center(btn2_lbl);
 }
 
+#ifndef CONFIG_APP_PROGRAMACAO
 static void build_task_view(lv_obj_t *scr)
 {
     s_task_view = make_view(scr);
@@ -1476,6 +1580,7 @@ static void build_rem_view(lv_obj_t *scr)
     lv_label_set_text(l_done, "Parar");
     lv_obj_center(l_done);
 }
+#endif
 
 static void build_ui(void)
 {
@@ -1487,18 +1592,26 @@ static void build_ui(void)
     nav_init(bsp_display_get_input_dev());
     nav_set_idle_provider(nav_idle_provider);
     nav_set_swipe_down(settings_ui_open);
+#ifndef CONFIG_APP_TRABALHO
     static const nav_page_ops_t k_uso = {hub_usage_ui_open, hub_usage_ui_close};
     static const nav_page_ops_t k_agentes = {hub_agentes_ui_open, hub_agentes_ui_close};
+    nav_register_page(NAV_USO, &k_uso);
+    nav_register_page(NAV_AGENTES, &k_agentes);
+#endif
+#ifdef CONFIG_APP_PROGRAMACAO
+    static const nav_page_ops_t k_historico = {hist_ag_abrir_pagina, hist_ag_fechar};
+    nav_register_page(NAV_HISTORICO, &k_historico);
+#elif !defined(CONFIG_APP_TRABALHO)
     static const nav_page_ops_t k_tarefas = {tasks_ui_open, tasks_ui_close};
     static const nav_page_ops_t k_alarmes = {alarms_ui_open, alarms_ui_close};
     static const nav_page_ops_t k_agenda = {agenda_ui_open, agenda_ui_close};
-    nav_register_page(NAV_USO, &k_uso);
-    nav_register_page(NAV_AGENTES, &k_agentes);
     nav_register_page(NAV_TAREFAS, &k_tarefas);
     nav_register_page(NAV_ALARMES, &k_alarmes);
     nav_register_page(NAV_AGENDA, &k_agenda);
+#endif
 
     build_idle_view(scr);
+#ifndef CONFIG_APP_PROGRAMACAO
     build_active_view(scr);
 
     s_face = bento_face_create(scr, 480);
@@ -1509,6 +1622,7 @@ static void build_ui(void)
         lv_obj_add_event_cb(s_face, on_idle_touch, LV_EVENT_RELEASED, NULL);
         lv_obj_add_event_cb(s_face, on_face_click, LV_EVENT_CLICKED, NULL);
     }
+#endif
 
     // Dicas de borda e pontos da faixa ficam acima do rosto (z-order).
     s_hint_l = make_hint(scr, 24);
@@ -1519,9 +1633,11 @@ static void build_ui(void)
     s_dots = nav_dots_create(scr, NAV_DESCANSO, true);
 #endif
 
+#ifndef CONFIG_APP_PROGRAMACAO
     build_active_overlay_buttons(scr);
     build_task_view(scr);
     build_rem_view(scr);
+#endif
     build_err_view(scr);
 
     refresh_ui(NULL);
@@ -1665,8 +1781,12 @@ void app_main(void)
     mqtt_link_start();
 #endif
     extras_init();
+#ifndef CONFIG_APP_TRABALHO
     hub_init();
+#endif
+#ifndef CONFIG_APP_PROGRAMACAO
     orbit_iniciar();
+#endif
 #ifndef CONFIG_APP_TRABALHO
     habitat_iniciar();  // cache-habitat (desatualizado até chegar resumo novo)
 #endif
@@ -1674,16 +1794,25 @@ void app_main(void)
     s_has_ai = ai_start();  // Trabalho e Programação não têm voz (D7)
 #endif
 
+#ifndef CONFIG_APP_PROGRAMACAO
     bento_init();
+#endif
     tasks_init();
+#if !defined(CONFIG_APP_TRABALHO) && !defined(CONFIG_APP_PROGRAMACAO)
     agenda_ui_init();
+#endif
     memory_init();
     alarms_init();
     weather_start();
 
-    bsp_display_lock(-1);
-    lv_async_call(build_ui_async, NULL);
-    bsp_display_unlock();
+    if (!disp) {
+        troca_autoteste_boot(false, NULL);
+    } else {
+        bsp_display_lock(-1);
+        lv_async_call(build_ui_async, NULL);
+        bsp_display_unlock();
+        troca_autoteste_boot(true, NULL);
+    }
 
 #ifdef CONFIG_APP_DEV_TOOLS
     harness_start(disp);

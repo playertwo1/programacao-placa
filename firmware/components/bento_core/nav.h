@@ -11,11 +11,21 @@
 
 #include <stdbool.h>
 #include "lvgl.h"
+#include "sdkconfig.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+#ifdef CONFIG_APP_PROGRAMACAO
+typedef enum {
+    NAV_USO = 0,
+    NAV_AGENTES,
+    NAV_DESCANSO,
+    NAV_HISTORICO,
+    NAV_PAGINAS
+} nav_page_t;
+#else
 typedef enum {
     NAV_USO = 0,
     NAV_AGENTES,
@@ -25,6 +35,7 @@ typedef enum {
     NAV_AGENDA,
     NAV_PAGINAS
 } nav_page_t;
+#endif
 
 typedef struct {
     void (*open)(void);    // cria o painel da pagina (em lv_layer_top)

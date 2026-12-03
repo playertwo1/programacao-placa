@@ -9,7 +9,9 @@
 #include <time.h>
 #include <windows.h>
 #include "esp_http_client.h"
+#ifndef CONFIG_APP_PROGRAMACAO
 #include "orbit.h"
+#endif
 #include "http_util.h"
 
 bool sim_pc_ligado = true;  // tecla K: desliga o "PC" (Lumen fora do ar)
@@ -122,7 +124,14 @@ static int orbit_sim(const char *url, int post, const char *body, char **out)
     if (!r) return 404;
     const char *resp = NULL;
     int st = 404;
-    if (strstr(r, "/draft")) {
+    if (strstr(r, "/history")) {
+        resp = "{\"schema\":1,\"ref\":\"0123456789abcdef\",\"name\":\"Maria Souza Exemplo\",\"items\":["
+               "{\"from\":\"them\",\"time\":\"09:12\",\"text\":\"Bom dia! Tudo bem? Gostaria de revisar o contrato.\"},"
+               "{\"from\":\"me\",\"time\":\"09:18\",\"text\":\"Bom dia, Maria! Claro, me mande os pontos que quer ajustar.\"},"
+               "{\"from\":\"them\",\"time\":\"09:24\",\"text\":\"Oi, consegue me mandar o contrato hoje com a clausula nova?\"}"
+               "]}";
+        st = 200;
+    } else if (strstr(r, "/draft")) {
         if (post) {
             s_sim_rascunho_t0 = time(NULL);
             resp = "{\"state\":\"running\",\"job\":\"0123456789abcdef\",\"name\":\"Maria Souza Exemplo\"}";
@@ -141,6 +150,7 @@ static int orbit_sim(const char *url, int post, const char *body, char **out)
             st = 200;
         }
     } else if (strstr(r, "/send")) {
+#ifndef CONFIG_APP_PROGRAMACAO
         char sha[17], esperado[80];
         orbit_resp_sha(SIM_RASCUNHO, sha);
         snprintf(esperado, sizeof esperado, "{\"job\":\"0123456789abcdef\",\"sha\":\"%s\"}", sha);
@@ -157,6 +167,10 @@ static int orbit_sim(const char *url, int post, const char *body, char **out)
                 st = 200;
             } else { resp = "{\"ok\":true,\"sent\":true,\"state\":\"sent\"}"; st = 200; }
         }
+#else
+        resp = "{\"error\":\"Indisponível\",\"sent\":false}";
+        st = 404;
+#endif
     }
     if (out && resp) *out = copiar(resp);
     return st;

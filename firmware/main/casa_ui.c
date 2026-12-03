@@ -44,6 +44,7 @@ static bool s_embutida;
 static int64_t s_ultimo_tick_ms;
 static casa_artes_estado_t s_ultimo_est;
 static bool s_quadro_estatico_ok;
+static lv_obj_t *s_gal_painel;
 
 static int lerp(int a, int b, int64_t t, int64_t dur)
 {
@@ -108,25 +109,63 @@ static void ao_status_clique(lv_event_t *e)
 static void atualizar_uso_faixa(void)
 {
     if (!s_uso_lbl) return;
+    static const char *const k_curto[HAB_N] = {"Claude", "Codex", "Antigrav."};
     static hub_usage_t u;
     bool tem = hub_usage_snapshot(&u);
     char b[80];
-    if (!tem || !u.has_data) {
-        snprintf(b, sizeof b, "Uso · Indisponível");
+    if (tem && u.has_data) {
+        char c5[16], x5[16], a5[16];
+        if (u.claude_5h_pct >= 0) snprintf(c5, sizeof c5, "%d%%", u.claude_5h_pct > 100 ? 100 : u.claude_5h_pct);
+        else snprintf(c5, sizeof c5, "—");
+        if (u.codex_5h_pct >= 0) snprintf(x5, sizeof x5, "%d%%", u.codex_5h_pct > 100 ? 100 : u.codex_5h_pct);
+        else snprintf(x5, sizeof x5, "—");
+        if (u.ag_5h_pct >= 0) snprintf(a5, sizeof a5, "%d%%", u.ag_5h_pct > 100 ? 100 : u.ag_5h_pct);
+        else snprintf(a5, sizeof a5, "—");
+        snprintf(b, sizeof b, "5h · Claude %s · Codex %s · AG %s", c5, x5, a5);
         if (strcmp(lv_label_get_text(s_uso_lbl), b)) lv_label_set_text(s_uso_lbl, b);
-        lv_obj_set_style_text_color(s_uso_lbl, lv_color_hex(COL_MUTED), 0);
+        lv_obj_set_style_text_color(s_uso_lbl, lv_color_hex(u.online ? DES_PANEL_FG : COL_MUTED), 0);
         return;
     }
-    char c5[16], x5[16], a5[16];
-    if (u.claude_5h_pct >= 0) snprintf(c5, sizeof c5, "%d%%", u.claude_5h_pct > 100 ? 100 : u.claude_5h_pct);
-    else snprintf(c5, sizeof c5, "—");
-    if (u.codex_5h_pct >= 0) snprintf(x5, sizeof x5, "%d%%", u.codex_5h_pct > 100 ? 100 : u.codex_5h_pct);
-    else snprintf(x5, sizeof x5, "—");
-    if (u.ag_5h_pct >= 0) snprintf(a5, sizeof a5, "%d%%", u.ag_5h_pct > 100 ? 100 : u.ag_5h_pct);
-    else snprintf(a5, sizeof a5, "—");
-    snprintf(b, sizeof b, "5h · Claude %s · Codex %s · AG %s", c5, x5, a5);
+
+    hist_registro_t ult;
+    if (hist_ag_ultimas_encerradas(&ult, 1) > 0) {
+        const char *nome = ult.provedor < HAB_N ? k_curto[ult.provedor] : "Agente";
+        if (ult.fim >= 1700000000) {
+            time_t ts = (time_t)ult.fim;
+            struct tm tm_;
+            localtime_r(&ts, &tm_);
+            snprintf(b, sizeof b, "Último: %s · %02d:%02d", nome, tm_.tm_hour, tm_.tm_min);
+        } else {
+            snprintf(b, sizeof b, "Último: %s terminou", nome);
+        }
+        if (strcmp(lv_label_get_text(s_uso_lbl), b)) lv_label_set_text(s_uso_lbl, b);
+        lv_obj_set_style_text_color(s_uso_lbl, lv_color_hex(DES_PANEL_FG), 0);
+        return;
+    }
+
+    hab_resumo_t hr;
+    if (habitat_obter(&hr, NULL) == ORBIT_ATUAL) {
+        for (int i = 0; i < HAB_N; i++) {
+            if (hr.a[i].atencao == 1) {
+                snprintf(b, sizeof b, "Atenção: %s", k_curto[i]);
+                if (strcmp(lv_label_get_text(s_uso_lbl), b)) lv_label_set_text(s_uso_lbl, b);
+                lv_obj_set_style_text_color(s_uso_lbl, lv_color_hex(DES_AMBER), 0);
+                return;
+            }
+        }
+        for (int i = 0; i < HAB_N; i++) {
+            if (hr.a[i].trabalhando == 1) {
+                snprintf(b, sizeof b, "Ativo agora: %s", k_curto[i]);
+                if (strcmp(lv_label_get_text(s_uso_lbl), b)) lv_label_set_text(s_uso_lbl, b);
+                lv_obj_set_style_text_color(s_uso_lbl, lv_color_hex(DES_PANEL_FG), 0);
+                return;
+            }
+        }
+    }
+
+    snprintf(b, sizeof b, "Uso · Indisponível");
     if (strcmp(lv_label_get_text(s_uso_lbl), b)) lv_label_set_text(s_uso_lbl, b);
-    lv_obj_set_style_text_color(s_uso_lbl, lv_color_hex(u.online ? DES_PANEL_FG : COL_MUTED), 0);
+    lv_obj_set_style_text_color(s_uso_lbl, lv_color_hex(COL_MUTED), 0);
 }
 
 static void preencher_estado_artes(casa_artes_estado_t *est, int64_t agora, orbit_estado_t e)
@@ -158,6 +197,10 @@ static void preencher_estado_artes(casa_artes_estado_t *est, int64_t agora, orbi
         casa_artes_estacao_pos(tema, i, &st_x, &st_y);
         int64_t t = agora - s_m[i].desde_ms;
         casa_artes_morador_t *am = &est->mor[i];
+        char mid[24] = "";
+        habitat_obter_morador(i, mid, sizeof mid);
+        int a_idx = casa_artes_ator_por_id(mid);
+        am->ator = (int16_t)(a_idx >= 0 ? a_idx : i);
         am->atencao = s_m[i].janela;
         atencao_alguma |= s_m[i].janela;
         am->ajudantes = (tem_cnt && cnt[i] > 1) ? (uint8_t)(cnt[i] - 1) : 0;
@@ -262,7 +305,7 @@ void casa_ui_tick(void)
     s_estado_iniciado = true;
     s_cena = casa_cena(s_m);
 
-    bool visivel = !s_embutida || (nav_current() == NAV_DESCANSO && !nav_in_detail());
+    bool visivel = !s_gal_painel && (!s_embutida || (nav_current() == NAV_DESCANSO && !nav_in_detail()));
     if (!visivel) {
         s_quadro_estatico_ok = false;
         s_ultimo_tick_ms = 0;
@@ -338,12 +381,14 @@ static void construir(lv_obj_t *pai, bool embutida)
     if (embutida) {
         s_status_btn = lv_obj_create(pai);
         lv_obj_remove_style_all(s_status_btn);
-        lv_obj_set_size(s_status_btn, 280, 30);
-        lv_obj_set_pos(s_status_btn, 100, 44);
+        lv_obj_set_size(s_status_btn, 320, 34);
+        lv_obj_set_pos(s_status_btn, 80, 42);
         lv_obj_set_scrollable(s_status_btn, false);
         lv_obj_set_clickable(s_status_btn, true);
+        lv_obj_set_ext_click_area(s_status_btn, 6);
         lv_obj_add_event_cb(s_status_btn, ao_status_clique, LV_EVENT_CLICKED, NULL);
         s_status = ui_label(s_status_btn, &font_inter_20, COL_MUTED, "");
+        lv_obj_set_clickable(s_status, false);
         lv_obj_center(s_status);
     } else {
         s_status_btn = NULL;
@@ -494,6 +539,7 @@ void casa_ui_medir_fps(uint32_t *fps_x10, uint32_t *diram_livre, uint32_t *psram
     for (int i = 0; i < 3; i++) {
         est.mor[i].visivel = true;
         est.mor[i].estacao_ativa = true;
+        est.mor[i].ator = (int16_t)i;
         est.mor[i].clip = CASA_CLIP_WORK;
         casa_artes_estacao_pos(est.tema, i, &est.mor[i].x_1x, &est.mor[i].y_1x);
     }
@@ -509,4 +555,334 @@ void casa_ui_medir_fps(uint32_t *fps_x10, uint32_t *diram_livre, uint32_t *psram
     if (fps_x10) *fps_x10 = (uint32_t)(((int64_t)n * 10000000LL) / dt_us);
     if (diram_livre) *diram_livre = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
     if (psram_livre) *psram_livre = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    s_quadro_estatico_ok = false;
+    memset(&s_ultimo_est, 0, sizeof s_ultimo_est);
+    s_ultimo_tick_ms = 0;
 }
+
+// ---------- Seletor visual de Habitat e Habitantes ----------
+
+static lv_obj_t *s_gal_img, *s_gal_aba_btn[2], *s_gal_aba_lbl[2];
+static lv_obj_t *s_gal_pil[HAB_N], *s_gal_pil_lbl[HAB_N], *s_gal_dica, *s_gal_nome, *s_gal_salvar_btn, *s_gal_salvar_lbl;
+static lv_timer_t *s_gal_timer;
+static bool s_gal_bloq, s_gal_pushed, s_gal_dragged;
+static lv_point_t s_gal_press;
+static int s_gal_aba;        // 0=Habitat, 1=Habitantes
+static int s_gal_agente;     // 0..2
+static int s_gal_tema;       // 0..CASA_TEMAS_N-1
+static int s_gal_mor[HAB_N]; // índice em casa_artes_atores_total()
+
+static void galeria_voltar(void);
+
+static bool galeria_tem_alteracoes(void)
+{
+    if (s_gal_tema != habitat_obter_tema()) return true;
+    for (int i = 0; i < HAB_N; i++) {
+        char mid[24] = "";
+        habitat_obter_morador(i, mid, sizeof mid);
+        int cur = casa_artes_ator_por_id(mid);
+        if (cur < 0) cur = i;
+        if (s_gal_mor[i] != cur) return true;
+    }
+    return false;
+}
+
+static void galeria_desenhar(void)
+{
+    if (!s_gal_img) return;
+    int64_t agora = esp_timer_get_time() / 1000;
+    casa_artes_estado_t est;
+    memset(&est, 0, sizeof est);
+    est.tema = s_gal_tema;
+    est.noite = false;
+    est.luz_acesa = true;
+    est.fumaca = true;
+    est.porta = 0;
+    for (int i = 0; i < HAB_N; i++) {
+        est.mor[i].visivel = true;
+        est.mor[i].estacao_ativa = true;
+        est.mor[i].ator = (int16_t)s_gal_mor[i];
+        est.mor[i].clip = (s_gal_aba == 1 && i == s_gal_agente) ? CASA_CLIP_WORK : CASA_CLIP_IDLE;
+        casa_artes_estacao_pos(est.tema, i, &est.mor[i].x_1x, &est.mor[i].y_1x);
+    }
+    if (casa_artes_desenhar(&est, agora)) lv_obj_invalidate(s_gal_img);
+}
+
+static void galeria_atualizar_ui(void)
+{
+    if (!s_gal_painel) return;
+    for (int a = 0; a < 2; a++) {
+        bool sel = (a == s_gal_aba);
+        lv_obj_set_style_border_color(s_gal_aba_btn[a], lv_color_hex(sel ? DES_AMBER : DES_OUTLINE), 0);
+        lv_obj_set_style_border_width(s_gal_aba_btn[a], sel ? 2 : 1, 0);
+        lv_obj_set_style_text_color(s_gal_aba_lbl[a], lv_color_hex(sel ? DES_PANEL_FG : COL_MUTED), 0);
+    }
+    for (int i = 0; i < HAB_N; i++) {
+        lv_obj_set_hidden(s_gal_pil[i], s_gal_aba != 1);
+        bool sel = (i == s_gal_agente);
+        lv_obj_set_style_border_color(s_gal_pil[i], lv_color_hex(sel ? DES_AMBER : DES_OUTLINE), 0);
+        lv_obj_set_style_border_width(s_gal_pil[i], sel ? 2 : 1, 0);
+        lv_obj_set_style_text_color(s_gal_pil_lbl[i], lv_color_hex(sel ? DES_PANEL_FG : COL_MUTED), 0);
+    }
+    lv_obj_set_hidden(s_gal_dica, s_gal_aba != 0);
+
+    char buf[72];
+    if (s_gal_aba == 0) {
+        snprintf(buf, sizeof buf, "Deslize o cenário · %d/%d", s_gal_tema + 1, CASA_TEMAS_N);
+        lv_label_set_text(s_gal_dica, buf);
+        lv_label_set_text(s_gal_nome, casa_artes_tema_nome(s_gal_tema));
+    } else {
+        int tot = casa_artes_atores_total();
+        int idx = s_gal_mor[s_gal_agente];
+        if (idx < 0 || idx >= tot) idx = 0;
+        const char *nm = casa_artes_ator_nome(idx);
+        const char *sd = casa_artes_ator_no_sd(idx) ? " (SD)" : "";
+        snprintf(buf, sizeof buf, "%s%s · %d/%d", nm, sd, idx + 1, tot);
+        lv_label_set_text(s_gal_nome, buf);
+    }
+
+    bool sujo = galeria_tem_alteracoes();
+    lv_obj_set_style_border_color(s_gal_salvar_btn, lv_color_hex(sujo ? DES_AMBER : DES_OUTLINE), 0);
+    lv_obj_set_style_text_color(s_gal_salvar_lbl, lv_color_hex(sujo ? DES_AMBER : COL_MUTED), 0);
+    lv_label_set_text(s_gal_salvar_lbl, sujo ? "Salvar" : "Salvo");
+    galeria_desenhar();
+}
+
+static void galeria_passo(int dir)
+{
+    if (s_gal_aba == 0) {
+        s_gal_tema = ((s_gal_tema + dir) % CASA_TEMAS_N + CASA_TEMAS_N) % CASA_TEMAS_N;
+    } else {
+        int tot = casa_artes_atores_total();
+        if (tot < 1) tot = 1;
+        s_gal_mor[s_gal_agente] = ((s_gal_mor[s_gal_agente] + dir) % tot + tot) % tot;
+    }
+    audio_beep();
+    galeria_atualizar_ui();
+}
+
+static void on_gal_aba(lv_event_t *e)
+{
+    s_gal_aba = (int)(intptr_t)lv_event_get_user_data(e);
+    galeria_atualizar_ui();
+}
+
+static void on_gal_agente(lv_event_t *e)
+{
+    s_gal_agente = (int)(intptr_t)lv_event_get_user_data(e);
+    s_gal_aba = 1;
+    galeria_atualizar_ui();
+}
+
+static void on_gal_estacao_clique(lv_event_t *e)
+{
+    if (s_gal_dragged) return;
+    int i = (int)(intptr_t)lv_event_get_user_data(e);
+    if (i >= 0 && i < HAB_N) {
+        s_gal_agente = i;
+        s_gal_aba = 1;
+        galeria_atualizar_ui();
+    }
+}
+
+static void on_gal_passo(lv_event_t *e)
+{
+    int dir = (int)(intptr_t)lv_event_get_user_data(e);
+    galeria_passo(dir);
+}
+
+static void on_gal_palco_touch(lv_event_t *e)
+{
+    lv_indev_t *indev = lv_indev_active();
+    if (!indev) return;
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_PRESSED) {
+        lv_indev_get_point(indev, &s_gal_press);
+        s_gal_dragged = false;
+    } else if (code == LV_EVENT_PRESSING && !s_gal_dragged) {
+        lv_point_t pt;
+        lv_indev_get_point(indev, &pt);
+        int dx = pt.x - s_gal_press.x;
+        int dy = pt.y - s_gal_press.y;
+        if (abs(dx) >= 48 && abs(dx) > abs(dy)) {
+            s_gal_dragged = true;
+            galeria_passo(dx < 0 ? 1 : -1);
+        }
+    }
+}
+
+static void on_gal_salvar(lv_event_t *e)
+{
+    (void)e;
+    habitat_definir_tema(s_gal_tema);
+    for (int i = 0; i < HAB_N; i++) {
+        habitat_definir_morador(i, casa_artes_ator_id(s_gal_mor[i]));
+    }
+    audio_beep();
+    galeria_atualizar_ui();
+}
+
+static void on_gal_voltar(lv_event_t *e)
+{
+    (void)e;
+    casa_ui_galeria_fechar();
+}
+
+static void on_gal_timer(lv_timer_t *t)
+{
+    (void)t;
+    galeria_desenhar();
+}
+
+static void galeria_voltar(void)
+{
+    casa_ui_galeria_fechar();
+}
+
+void casa_ui_galeria_abrir(void)
+{
+    casa_ui_galeria_fechar();
+    casa_artes_recarregar_sd();
+
+    s_gal_tema = habitat_obter_tema();
+    for (int i = 0; i < HAB_N; i++) {
+        char mid[24] = "";
+        habitat_obter_morador(i, mid, sizeof mid);
+        int idx = casa_artes_ator_por_id(mid);
+        s_gal_mor[i] = idx >= 0 ? idx : i;
+    }
+    s_gal_aba = 0;
+    s_gal_agente = 0;
+
+    s_gal_painel = ui_panel_fullscreen(lv_layer_top());
+    lv_obj_set_clickable(s_gal_painel, true);
+    lv_obj_set_scrollable(s_gal_painel, false);
+    s_gal_bloq = true;
+    nav_block(true);
+    s_gal_pushed = true;
+    nav_push_back(galeria_voltar);
+
+    static const char *const k_abas[2] = {"Habitat", "Habitantes"};
+    for (int a = 0; a < 2; a++) {
+        lv_obj_t *b = lv_obj_create(s_gal_painel);
+        lv_obj_remove_style_all(b);
+        lv_obj_set_size(b, 210, 40);
+        lv_obj_set_pos(b, a ? 246 : 24, 12);
+        lv_obj_set_scrollable(b, false);
+        lv_obj_set_clickable(b, true);
+        lv_obj_set_style_radius(b, 12, 0);
+        lv_obj_set_style_bg_color(b, lv_color_hex(DES_PANEL_BG), 0);
+        lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(b, 1, 0);
+        lv_obj_add_event_cb(b, on_gal_aba, LV_EVENT_CLICKED, (void *)(intptr_t)a);
+        s_gal_aba_lbl[a] = ui_label(b, &font_inter_20, DES_PANEL_FG, k_abas[a]);
+        lv_obj_center(s_gal_aba_lbl[a]);
+        s_gal_aba_btn[a] = b;
+    }
+
+    const lv_image_dsc_t *dsc = casa_artes_dsc();
+    s_gal_img = lv_image_create(s_gal_painel);
+    lv_obj_set_pos(s_gal_img, 0, 58);
+    lv_obj_set_size(s_gal_img, CASA_FB_W, CASA_FB_H);
+    if (dsc) lv_image_set_src(s_gal_img, dsc);
+    lv_obj_set_clickable(s_gal_img, true);
+    lv_obj_add_event_cb(s_gal_img, on_gal_palco_touch, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(s_gal_img, on_gal_palco_touch, LV_EVENT_PRESSING, NULL);
+
+    for (int i = 0; i < HAB_N; i++) {
+        lv_obj_t *hz = lv_obj_create(s_gal_painel);
+        lv_obj_remove_style_all(hz);
+        lv_obj_set_pos(hz, i * 160, 58 + 148);
+        lv_obj_set_size(hz, 160, 140);
+        lv_obj_set_clickable(hz, true);
+        lv_obj_add_event_cb(hz, on_gal_palco_touch, LV_EVENT_PRESSED, NULL);
+        lv_obj_add_event_cb(hz, on_gal_palco_touch, LV_EVENT_PRESSING, NULL);
+        lv_obj_add_event_cb(hz, on_gal_estacao_clique, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+    }
+
+    static const char *const k_curto[HAB_N] = {"Claude", "Codex", "Antigrav."};
+    const int pw = 138, gap = 9;
+    for (int i = 0; i < HAB_N; i++) {
+        lv_obj_t *p = lv_obj_create(s_gal_painel);
+        lv_obj_remove_style_all(p);
+        lv_obj_set_size(p, pw, 30);
+        lv_obj_set_pos(p, 24 + i * (pw + gap), 350);
+        lv_obj_set_scrollable(p, false);
+        lv_obj_set_clickable(p, true);
+        lv_obj_set_style_radius(p, 10, 0);
+        lv_obj_set_style_bg_color(p, lv_color_hex(DES_PANEL_BG), 0);
+        lv_obj_set_style_bg_opa(p, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(p, 1, 0);
+        lv_obj_add_event_cb(p, on_gal_agente, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+
+        lv_obj_t *dot = lv_obj_create(p);
+        lv_obj_remove_style_all(dot);
+        lv_obj_set_size(dot, 8, 8);
+        lv_obj_set_pos(dot, 10, 11);
+        lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(dot, lv_color_hex(k_cor[i]), 0);
+        lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
+        lv_obj_set_clickable(dot, false);
+
+        s_gal_pil_lbl[i] = ui_label(p, &font_inter_20, COL_MUTED, k_curto[i]);
+        lv_obj_set_pos(s_gal_pil_lbl[i], 24, 3);
+        lv_obj_set_clickable(s_gal_pil_lbl[i], false);
+        s_gal_pil[i] = p;
+    }
+
+    s_gal_dica = ui_label(s_gal_painel, &font_inter_20, COL_MUTED, "");
+    lv_obj_set_width(s_gal_dica, 432);
+    lv_obj_set_style_text_align(s_gal_dica, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(s_gal_dica, 24, 353);
+
+    lv_obj_t *b_prev = ui_button(s_gal_painel, 56, 40, 12, DES_PANEL_BG, DES_OUTLINE, 1,
+                                 &font_inter_24, DES_PANEL_FG, "<", on_gal_passo, (void *)(intptr_t)-1);
+    lv_obj_set_pos(b_prev, 24, 384);
+    lv_obj_t *b_next = ui_button(s_gal_painel, 56, 40, 12, DES_PANEL_BG, DES_OUTLINE, 1,
+                                 &font_inter_24, DES_PANEL_FG, ">", on_gal_passo, (void *)(intptr_t)1);
+    lv_obj_set_pos(b_next, 400, 384);
+
+    s_gal_nome = ui_label(s_gal_painel, &font_inter_20, DES_PANEL_FG, "");
+    lv_obj_set_width(s_gal_nome, 304);
+    lv_label_set_long_mode(s_gal_nome, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_text_align(s_gal_nome, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(s_gal_nome, 88, 392);
+
+    lv_obj_t *b_voltar = ui_button(s_gal_painel, 148, 40, 12, DES_PANEL_BG, DES_OUTLINE, 1,
+                                   &font_inter_20, COL_MUTED, "Voltar", on_gal_voltar, NULL);
+    lv_obj_set_pos(b_voltar, 24, 430);
+
+    s_gal_salvar_btn = ui_button(s_gal_painel, 272, 40, 12, DES_PANEL_BG, DES_OUTLINE, 1,
+                                 &font_inter_20, COL_MUTED, "Salvo", on_gal_salvar, NULL);
+    lv_obj_set_pos(s_gal_salvar_btn, 184, 430);
+    s_gal_salvar_lbl = lv_obj_get_child(s_gal_salvar_btn, 0);
+
+    s_gal_timer = lv_timer_create(on_gal_timer, 100, NULL);
+    galeria_atualizar_ui();
+}
+
+void casa_ui_galeria_fechar(void)
+{
+    if (s_gal_timer) lv_timer_delete(s_gal_timer);
+    s_gal_timer = NULL;
+    if (s_gal_pushed) {
+        s_gal_pushed = false;
+        nav_pop_back(galeria_voltar);
+    }
+    if (s_gal_bloq) {
+        s_gal_bloq = false;
+        nav_block(false);
+    }
+    if (s_gal_painel) lv_obj_delete(s_gal_painel);
+    s_gal_painel = s_gal_img = s_gal_dica = s_gal_nome = s_gal_salvar_btn = s_gal_salvar_lbl = NULL;
+    memset(s_gal_aba_btn, 0, sizeof s_gal_aba_btn);
+    memset(s_gal_aba_lbl, 0, sizeof s_gal_aba_lbl);
+    memset(s_gal_pil, 0, sizeof s_gal_pil);
+    memset(s_gal_pil_lbl, 0, sizeof s_gal_pil_lbl);
+    s_quadro_estatico_ok = false;
+    memset(&s_ultimo_est, 0, sizeof s_ultimo_est);
+    s_ultimo_tick_ms = 0;
+    casa_ui_tick();
+}
+
+bool casa_ui_galeria_aberta(void) { return s_gal_painel != NULL; }

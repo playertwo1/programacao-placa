@@ -4,25 +4,37 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
-#include "casa_ui.h"
-#include "habitat.h"
-#include "hub.h"
-#include "mqtt_link.h"
 #include "net.h"
 #include "portal.h"
 #include "sdkconfig.h"
 #include "ui_common.h"
 #include "weather.h"
 #include "wifi_ui.h"
+#ifdef CONFIG_APP_TRABALHO
+#include "trabalho_ui.h"
+#else
+#include "casa_ui.h"
+#include "habitat.h"
+#include "historico_agentes.h"
+#include "hub.h"
+#include "mqtt_link.h"
+#endif
 
 static void fechar_antes(void)
 {
+#ifndef CONFIG_APP_TRABALHO
     hub_jobs_fechar();
+    hist_ag_fechar();
+    casa_ui_galeria_fechar();
     if (casa_ui_is_open()) casa_ui_close();
     if (hub_usage_ui_is_open()) hub_usage_ui_close();
     if (hub_agent_ui_is_open()) hub_agent_ui_close();
     if (hub_pair_ui_is_open()) hub_pair_ui_close();
+#else
+    if (trabalho_ui_is_open()) trabalho_ui_ocultar(true);
+#endif
     // portal em uso fica aberto (sessao do celular); o resto da tela Wi-Fi fecha
     if (wifi_ui_is_open() && !portal_active()) wifi_ui_close();
 }
@@ -33,8 +45,10 @@ static void fechar_depois(void)
 }
 
 static void abrir_wifi(void) { wifi_ui_open(); }
-static void parear(void) { hub_pair_ui_open(); }
 static void cidade(char *saida, size_t n) { weather_get_city(saida, n); }
+
+#ifndef CONFIG_APP_TRABALHO
+static void parear(void) { hub_pair_ui_open(); }
 
 static void conexoes(char *broker, size_t nb, char *titulo, size_t nt, char *detalhe, size_t nd, char *msgs, size_t nm)
 {
@@ -65,7 +79,9 @@ static bool contar_trabalhando(unsigned contagem[3])
     }
     return false;
 }
+#endif
 
+#ifdef CONFIG_APP_PROGRAMACAO
 static const char *gancho_txt(int8_t v)
 {
     if (v == 1) return "OK";
@@ -79,8 +95,6 @@ static void fmt_hhmm(time_t ts, char out[8])
     localtime_r(&ts, &tm_);
     snprintf(out, 8, "%02d:%02d", tm_.tm_hour, tm_.tm_min);
 }
-
-#ifdef CONFIG_APP_PROGRAMACAO
 static void saude_linhas(char *sub, size_t ns, char t[3][48], char d[3][96], uint32_t cor_t[3])
 {
     hab_resumo_t hr = {0};
@@ -195,20 +209,27 @@ static int tema_casa(int novo_tema)
     }
     return habitat_obter_tema();
 }
+static void abrir_galeria_casa(void) { casa_ui_galeria_abrir(); }
 #endif
+
+extern bool main_alarme_ativo(void);
 
 static const produto_ganchos_t k_ganchos = {
     .fechar_antes = fechar_antes,
     .fechar_depois = fechar_depois,
     .abrir_wifi = abrir_wifi,
+#ifndef CONFIG_APP_TRABALHO
     .parear = parear,
     .conexoes = conexoes,
+    .contar_trabalhando = contar_trabalhando,
+#endif
 #ifdef CONFIG_APP_PROGRAMACAO
     .saude = saude_linhas,
     .tema_casa = tema_casa,
+    .abrir_galeria_casa = abrir_galeria_casa,
 #endif
     .cidade = cidade,
-    .contar_trabalhando = contar_trabalhando,
+    .alarme_tocando = main_alarme_ativo,
 };
 
 void produto_ganchos_registrar(void) { produto_registrar(&k_ganchos); }

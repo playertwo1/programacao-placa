@@ -1,7 +1,11 @@
 #pragma once
-typedef struct { const char *version; const char *project_name; const char *date; const char *time; } esp_app_desc_t;
-static inline const esp_app_desc_t *esp_app_get_description(void)
-{
-    static const esp_app_desc_t d = {"sim", "simulador", __DATE__, __TIME__};
-    return &d;
-}
+#include <stdint.h>
+#define ESP_APP_DESC_MAGIC_WORD 0xABCD5432u
+typedef struct {
+    uint32_t magic_word;
+    char version[32];
+    char project_name[32];
+    char date[16];
+    char time[16];
+} esp_app_desc_t;
+const esp_app_desc_t *esp_app_get_description(void);

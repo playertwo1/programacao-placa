@@ -9,7 +9,7 @@ Volta ao [bloco O](O-ORBIT.md). Levantamento de 02/12/2026 em `orbit-pj` (`web/s
 | Página do Orbit | Vira tela na placa? | Dado necessário | Contrato v1 |
 |---|---|---|---|
 | Hoje / Início V3 (resumo, "Agora", fila) | **Sim: Início do Trabalho** (já no simulador) | contagens, próximo retorno e compromisso | cobre |
-| Hoje: próximos follow-ups e agenda de hoje | **Sim: Follow-ups e Agenda** | hora de cada item, rótulo genérico | precisa **lista de horários** (v1.1) |
+| Hoje: próximos follow-ups e agenda de hoje | **Sim: Follow-ups e Agenda** | hora, título, dia inteiro/sem hora | coberto por [ORBIT-AGENDA-v1](contratos/ORBIT-AGENDA-v1.md) (`GET /api/device/agenda`) |
 | Radar de relacionamento | **Sim: Radar** | crítico, atenção, observar | cobre |
 | Conversas | **Sim: Mensagens**, em duas variantes | v1: contagem e idade; v2: nome e prévia | v1 cobre a contagem; texto exige v2 |
 | Avisos (Notificações/Mais) | **Sim: Central de avisos** | contagem por tipo e hora do último | cobre as contagens; hora do último é novo |
