@@ -405,8 +405,11 @@ static void pagina_mensagens(const orbit_resumo_t *r, bool atual)
 
 static void marcar_feita(lv_event_t *ev)
 {
-    uint32_t id = (uint32_t)(uintptr_t)lv_event_get_user_data(ev);
-    if (orbit_tarefas_obter(NULL, NULL) != ORBIT_NUNCA) orbit_tarefa_concluir(id);
+    int i = (int)(uintptr_t)lv_event_get_user_data(ev);
+    if (!s_linhas || i < 0 || i >= ORBIT_TAREFAS_MAX) return;
+    uint32_t id = s_linhas[i].id;
+    // Usa a origem da linha desenhada, não a fonte que pode ter chegado depois.
+    if (s_linhas_orbit) orbit_tarefa_concluir(id);
     else tasks_complete_id(id);
     montar();
 }
@@ -494,6 +497,14 @@ static void pagina_meu_dia(void)
     else if (v1_com_cliente) snprintf(b, sizeof b, "NO ORBIT");
     else snprintf(b, sizeof b, "SEM PENDÊNCIAS");
     cabecalho(b, "Meu Dia");
+    orbit_tarefa_envio_t envio = do_orbit ? orbit_tarefa_envio() : ORBIT_TAREFA_SEM_ACAO;
+    const char *aviso = envio == ORBIT_TAREFA_ENVIANDO ? "Sincronizando…"
+                      : envio == ORBIT_TAREFA_NAO_CONFIRMADA ? "Orbit não confirmou"
+                      : envio == ORBIT_TAREFA_CONFIRMADA ? "Orbit confirmou" : NULL;
+    if (aviso) {
+        uint32_t cor = envio == ORBIT_TAREFA_NAO_CONFIRMADA ? COL_AMBER : COL_MUTED;
+        lv_obj_align(trab_texto(s_conteudo, &font_inter_20, cor, 0, 0, aviso), LV_ALIGN_TOP_RIGHT, -24, ot->v2 ? 10 : 58);
+    }
     if (do_orbit && ot->v2) {
         lv_obj_t *bn = ui_button(s_conteudo, 108, 42, 14, COL_CARTAO, COL_LARANJA, 1,
                                  &font_inter_20, COL_LARANJA, "+ Nova", cb_nova_tarefa, NULL);
@@ -530,10 +541,10 @@ static void pagina_meu_dia(void)
         if (x->feita) {
             lv_obj_set_style_bg_color(circ, lv_color_hex(COL_LARANJA), 0);
             lv_obj_set_style_bg_opa(circ, LV_OPA_COVER, 0);
-        } else {
+        } else if (envio != ORBIT_TAREFA_ENVIANDO) {
             lv_obj_add_flag(circ, LV_OBJ_FLAG_CLICKABLE);
             lv_obj_set_ext_click_area(circ, 8);
-            lv_obj_add_event_cb(circ, marcar_feita, LV_EVENT_CLICKED, (void *)(uintptr_t)x->id);
+            lv_obj_add_event_cb(circ, marcar_feita, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
         }
         lv_obj_t *tit = trab_texto(c, &font_inter_24, x->feita || velho ? COL_MUTED : COL_IVORY, 60, y + (x->cliente[0] ? 8 : 13), x->titulo);
         lv_label_set_long_mode(tit, LV_LABEL_LONG_DOT);
@@ -544,7 +555,7 @@ static void pagina_meu_dia(void)
             lv_label_set_long_mode(cl, LV_LABEL_LONG_DOT);
             lv_obj_set_size(cl, 360, 24);
         }
-        if (!x->feita) {
+        if (!x->feita && envio != ORBIT_TAREFA_ENVIANDO) {
             lv_obj_t *area = trab_caixa(c, 56, y, 376, h_linha, -1);
             lv_obj_add_flag(area, LV_OBJ_FLAG_CLICKABLE);
             lv_obj_add_event_cb(area, abrir_linha_i, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
