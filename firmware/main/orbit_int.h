@@ -16,6 +16,7 @@
 #define ORBIT_MAX_MENSAGEM_BYTES 1536
 #define ORBIT_MAX_FILA_MSG_BYTES 4096
 #define ORBIT_MAX_REVISAO_BYTES 9600
+#define ORBIT_PORTA_PADRAO 8090  // porta do serviço da placa no PC (OrbitCompanion)
 #define ORBIT_CACHE_KEY "cache-orbit"
 #define ORBIT_CACHE_TAREFAS_KEY "cache-orbit-tarefas"
 
