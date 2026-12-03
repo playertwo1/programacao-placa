@@ -78,7 +78,9 @@ void orbit_tarefa_criar(const char *titulo, const char *hora_hhmm, bool amanha, 
 // Endereço base do Orbit na rede local (ex.: http://192.168.1.10:8790).
 void orbit_obter_url(char *saida, size_t n);
 
-// ---- Agenda do dia (orbit.agenda v1, docs/roadmap/dois-firmwares/contratos/ORBIT-AGENDA-v1.md) ----
+// ---- Agenda (orbit.agenda v1/v2, docs/roadmap/dois-firmwares/contratos/ORBIT-AGENDA-v1.md) ----
+// A placa pede v2: hoje + retornos atrasados + próximos 7 dias (`em`/`atrasado`). Só os de hoje
+// viram alarme e entram no "próximo" da página Hoje.
 #define ORBIT_AGENDA_MAX 20
 typedef enum {
     ORBIT_AGENDA_CALENDAR = 0,
@@ -92,6 +94,8 @@ typedef struct {
     char cliente[32];   // vazio quando não é follow-up de cliente
     char hora[6];       // "HH:MM" ou vazio
     char alarme[6];     // "HH:MM" ou vazio
+    char em[11];        // v2: "AAAA-MM-DD" quando não é hoje (atrasado ou próximos dias); vazio = hoje
+    bool atrasado;      // v2: data anterior a hoje
     bool dia_todo;
 } orbit_agenda_item_t;
 typedef struct {
@@ -113,6 +117,38 @@ void orbit_agenda_concluir_item(const orbit_agenda_item_t *item);
 void orbit_agenda_adiar_item(const orbit_agenda_item_t *item, bool amanha, const char *hhmm);
 void orbit_agenda_editar_item(const orbit_agenda_item_t *item, const char *titulo, const char *hora_hhmm,
                               bool alterar_hora, bool mover_amanha, const char *alarme_hhmm, bool alterar_alarme);
+
+// ---- Revisar: sugestões da IA (orbit.review v1, docs/roadmap/dois-firmwares/contratos/ORBIT-REVIEW-v1.md) ----
+// Só na RAM (nome de cliente e texto de sugestão nunca vão para a flash).
+#define ORBIT_REVISAO_MAX 24
+typedef enum { ORBIT_REV_AGENDA = 0, ORBIT_REV_OPORTUNIDADE = 1, ORBIT_REV_OUTRO = 2 } orbit_rev_grupo_t;
+typedef struct {
+    char fonte[20];      // "suggestion", "fact_suggestion", ...
+    uint32_t id;
+    orbit_rev_grupo_t grupo;
+    char categoria[12];  // agenda, opportunity, fact, relation, summary, obsidian, note, client (cor do tipo)
+    char rotulo[24];     // "Retorno", "Oportunidade", ...
+    char rotulo_aprovar[24];  // texto do botão principal ("Agendar", "Criar oport.", ...); vazio = "Aprovar"
+    char titulo[100];
+    char cliente[36];
+    char detalhe[124];
+    char prazo[11];      // retorno: data sugerida pela IA (vazio = a placa pergunta "Para quando?")
+    int confianca;       // 0..100, -1 = sem
+    bool pode_aprovar, pode_rejeitar;
+} orbit_rev_item_t;
+typedef struct {
+    int n, total;
+    int qtd[3];          // pendentes por grupo no Orbit
+    orbit_rev_item_t itens[ORBIT_REVISAO_MAX];
+} orbit_revisao_t;
+typedef enum { ORBIT_REV_APROVAR, ORBIT_REV_REJEITAR, ORBIT_REV_DEPOIS } orbit_rev_acao_t;
+
+orbit_revisao_t *orbit_revisao_novo(void);  // zerada, em PSRAM; libere com free()
+bool orbit_revisao_ler(const char *json, orbit_revisao_t *saida);
+orbit_estado_t orbit_revisao_obter(orbit_revisao_t *saida, time_t *recebido_em);
+bool orbit_revisao_injetar(const char *json);
+// Tira o item da lista local já e envia a decisão. `prazo` ("AAAA-MM-DD") só vale para aprovar retorno.
+void orbit_revisao_decidir(const char *fonte, uint32_t id, orbit_rev_acao_t acao, const char *prazo);
 
 // Muda a cada leitura nova ou mudança de estado (a tela só se reconstrói quando isto muda).
 uint32_t orbit_versao(void);

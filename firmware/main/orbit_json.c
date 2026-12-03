@@ -236,7 +236,8 @@ bool orbit_agenda_ler(const char *json, orbit_agenda_t *saida)
     if (!ag) return false;
     cJSON *raiz = cJSON_Parse(json);
     static const char *const root_keys[] = {"schema", "generatedAt", "timezone", "day", "calendarOk", "truncated", "total", "items", NULL};
-    static const char *const item_keys[] = {"kind", "id", "title", "client", "time", "allDay", "alarmTime", NULL};
+    static const char *const item_keys[] = {"kind", "id", "title", "client", "time", "allDay", "alarmTime",
+                                            "on", "overdue", NULL};
     bool ok = cJSON_IsObject(raiz) && orbit_json_dentro(raiz, root_keys);
     const cJSON *sch = ok ? cJSON_GetObjectItemCaseSensitive(raiz, "schema") : NULL;
     const cJSON *gen = ok ? cJSON_GetObjectItemCaseSensitive(raiz, "generatedAt") : NULL;
@@ -246,7 +247,8 @@ bool orbit_agenda_ler(const char *json, orbit_agenda_t *saida)
     const cJSON *trunc = ok ? cJSON_GetObjectItemCaseSensitive(raiz, "truncated") : NULL;
     const cJSON *itens = ok ? cJSON_GetObjectItemCaseSensitive(raiz, "items") : NULL;
     time_t dummy = 0;
-    ok = ok && cJSON_IsNumber(sch) && sch->valuedouble == 1 &&
+    bool v2 = cJSON_IsNumber(sch) && sch->valuedouble == 2;
+    ok = ok && cJSON_IsNumber(sch) && (sch->valuedouble == 1 || v2) &&
          cJSON_IsString(gen) && util_parse_iso_utc(gen->valuestring, &dummy) &&
          cJSON_IsString(tz) && tz->valuestring[0] &&
          orbit_json_dia_valido(day, ag->dia) &&
@@ -266,6 +268,10 @@ bool orbit_agenda_ler(const char *json, orbit_agenda_t *saida)
             const cJSON *tm = cJSON_GetObjectItemCaseSensitive(it, "time");
             const cJSON *ad = cJSON_GetObjectItemCaseSensitive(it, "allDay");
             const cJSON *al = cJSON_GetObjectItemCaseSensitive(it, "alarmTime");
+            const cJSON *on = cJSON_GetObjectItemCaseSensitive(it, "on");
+            const cJSON *od = cJSON_GetObjectItemCaseSensitive(it, "overdue");
+            if (!v2 && (on || od)) { ok = false; break; }
+            if (od && !cJSON_IsBool(od)) { ok = false; break; }
             if (!cJSON_IsString(kd) || !cJSON_IsString(ti) || !ti->valuestring[0] ||
                 (cl && !cJSON_IsString(cl)) || !cJSON_IsBool(ad)) { ok = false; break; }
             orbit_agenda_tipo_t tipo;
@@ -298,6 +304,9 @@ bool orbit_agenda_ler(const char *json, orbit_agenda_t *saida)
             if (al && !orbit_json_hora_valida_ou_nula(al, dst->alarme)) { ok = false; break; }
             dst->dia_todo = cJSON_IsTrue(ad);
             if (dst->dia_todo && dst->hora[0]) { ok = false; break; }
+            if (on && !orbit_json_dia_valido(on, dst->em)) { ok = false; break; }
+            dst->atrasado = cJSON_IsTrue(od);
+            if (dst->atrasado && !dst->em[0]) { ok = false; break; }
         }
     }
     cJSON_Delete(raiz);
@@ -380,5 +389,93 @@ fim:
         if (out_sem_resposta) *out_sem_resposta = sem_resp;
         if (out_gerado) *out_gerado = gerado;
     }
+    return ok;
+}
+
+bool orbit_revisao_ler(const char *json, orbit_revisao_t *saida)
+{
+    if (!json || !saida || strlen(json) > ORBIT_MAX_REVISAO_BYTES) return false;
+    orbit_revisao_t *rv = orbit_revisao_novo();
+    if (!rv) return false;
+    cJSON *raiz = cJSON_Parse(json);
+    static const char *const root_keys[] = {"schema", "generatedAt", "total", "counts", "items", "truncated", NULL};
+    static const char *const cnt_keys[] = {"agenda", "opportunity", "other", NULL};
+    static const char *const item_keys[] = {"source", "id", "group", "category", "label", "approveLabel",
+                                            "title", "client", "detail", "confidence", "dueOn",
+                                            "canApprove", "canReject", NULL};
+    bool ok = cJSON_IsObject(raiz) && orbit_json_dentro(raiz, root_keys);
+    const cJSON *sch = ok ? cJSON_GetObjectItemCaseSensitive(raiz, "schema") : NULL;
+    const cJSON *gen = ok ? cJSON_GetObjectItemCaseSensitive(raiz, "generatedAt") : NULL;
+    const cJSON *cnt = ok ? cJSON_GetObjectItemCaseSensitive(raiz, "counts") : NULL;
+    const cJSON *trunc = ok ? cJSON_GetObjectItemCaseSensitive(raiz, "truncated") : NULL;
+    const cJSON *itens = ok ? cJSON_GetObjectItemCaseSensitive(raiz, "items") : NULL;
+    time_t dummy = 0;
+    ok = ok && cJSON_IsNumber(sch) && sch->valuedouble == 1 &&
+         cJSON_IsString(gen) && util_parse_iso_utc(gen->valuestring, &dummy) &&
+         orbit_json_contagem(raiz, "total", &rv->total) && rv->total != ORBIT_AUSENTE &&
+         cJSON_IsObject(cnt) && orbit_json_dentro(cnt, cnt_keys) &&
+         orbit_json_contagem(cnt, "agenda", &rv->qtd[ORBIT_REV_AGENDA]) &&
+         orbit_json_contagem(cnt, "opportunity", &rv->qtd[ORBIT_REV_OPORTUNIDADE]) &&
+         orbit_json_contagem(cnt, "other", &rv->qtd[ORBIT_REV_OUTRO]) &&
+         rv->qtd[0] >= 0 && rv->qtd[1] >= 0 && rv->qtd[2] >= 0 &&
+         cJSON_IsBool(trunc) && cJSON_IsArray(itens) && cJSON_GetArraySize(itens) <= ORBIT_REVISAO_MAX;
+    if (ok) {
+        const cJSON *it;
+        cJSON_ArrayForEach(it, itens) {
+            if (!cJSON_IsObject(it) || !orbit_json_dentro(it, item_keys)) { ok = false; break; }
+            const cJSON *src = cJSON_GetObjectItemCaseSensitive(it, "source");
+            const cJSON *id = cJSON_GetObjectItemCaseSensitive(it, "id");
+            const cJSON *gr = cJSON_GetObjectItemCaseSensitive(it, "group");
+            const cJSON *ca = cJSON_GetObjectItemCaseSensitive(it, "category");
+            const cJSON *lb = cJSON_GetObjectItemCaseSensitive(it, "label");
+            const cJSON *al = cJSON_GetObjectItemCaseSensitive(it, "approveLabel");
+            const cJSON *ti = cJSON_GetObjectItemCaseSensitive(it, "title");
+            const cJSON *cl = cJSON_GetObjectItemCaseSensitive(it, "client");
+            const cJSON *dt = cJSON_GetObjectItemCaseSensitive(it, "detail");
+            const cJSON *cf = cJSON_GetObjectItemCaseSensitive(it, "confidence");
+            const cJSON *du = cJSON_GetObjectItemCaseSensitive(it, "dueOn");
+            const cJSON *pa = cJSON_GetObjectItemCaseSensitive(it, "canApprove");
+            const cJSON *pr = cJSON_GetObjectItemCaseSensitive(it, "canReject");
+            if (!cJSON_IsString(src) || !src->valuestring[0] || strlen(src->valuestring) >= 20 ||
+                !cJSON_IsNumber(id) || id->valuedouble <= 0 || id->valuedouble > 999999999 ||
+                id->valuedouble != (double)(uint32_t)id->valuedouble ||
+                !cJSON_IsString(gr) || !cJSON_IsString(lb) || (al && !cJSON_IsString(al)) ||
+                !cJSON_IsString(ca) || !ca->valuestring[0] || strlen(ca->valuestring) >= 12 ||
+                !cJSON_IsString(ti) || !ti->valuestring[0] ||
+                (cl && !cJSON_IsString(cl)) || (dt && !cJSON_IsString(dt)) ||
+                (cf && (!cJSON_IsNumber(cf) || cf->valuedouble < 0 || cf->valuedouble > 100)) ||
+                !cJSON_IsBool(pa) || !cJSON_IsBool(pr)) { ok = false; break; }
+            for (const char *c = src->valuestring; *c; c++) {
+                if (!((*c >= 'a' && *c <= 'z') || *c == '_')) { ok = false; break; }
+            }
+            for (const char *c = ca->valuestring; ok && *c; c++) {
+                if (!(*c >= 'a' && *c <= 'z')) ok = false;
+            }
+            if (!ok) break;
+            orbit_rev_grupo_t g;
+            if (!strcmp(gr->valuestring, "agenda")) g = ORBIT_REV_AGENDA;
+            else if (!strcmp(gr->valuestring, "opportunity")) g = ORBIT_REV_OPORTUNIDADE;
+            else if (!strcmp(gr->valuestring, "other")) g = ORBIT_REV_OUTRO;
+            else { ok = false; break; }
+            orbit_rev_item_t *d = &rv->itens[rv->n++];
+            memset(d, 0, sizeof *d);
+            snprintf(d->fonte, sizeof d->fonte, "%s", src->valuestring);
+            d->id = (uint32_t)id->valuedouble;
+            d->grupo = g;
+            snprintf(d->categoria, sizeof d->categoria, "%s", ca->valuestring);
+            orbit_copiar_utf8(d->rotulo, sizeof d->rotulo, lb->valuestring);
+            if (al) orbit_copiar_utf8(d->rotulo_aprovar, sizeof d->rotulo_aprovar, al->valuestring);
+            orbit_copiar_utf8(d->titulo, sizeof d->titulo, ti->valuestring);
+            if (cl) orbit_copiar_utf8(d->cliente, sizeof d->cliente, cl->valuestring);
+            if (dt) orbit_copiar_utf8(d->detalhe, sizeof d->detalhe, dt->valuestring);
+            if (du && !orbit_json_dia_valido(du, d->prazo)) { ok = false; break; }
+            d->confianca = cf ? (int)cf->valuedouble : -1;
+            d->pode_aprovar = cJSON_IsTrue(pa);
+            d->pode_rejeitar = cJSON_IsTrue(pr);
+        }
+    }
+    cJSON_Delete(raiz);
+    if (ok) *saida = *rv;
+    free(rv);
     return ok;
 }

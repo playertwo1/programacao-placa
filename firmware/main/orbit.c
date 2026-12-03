@@ -55,6 +55,10 @@ static int s_msg_fila_n;
 static bool s_tem_msg;
 static time_t s_msg_em;
 static int64_t s_msg_us;
+static orbit_revisao_t *s_revisao;
+static bool s_tem_revisao;
+static time_t s_revisao_em;
+static int64_t s_revisao_us;
 static uint32_t s_versao;
 static volatile bool s_sinc_agora;
 static bool s_ao_vivo;
@@ -252,7 +256,7 @@ static void sincronizar_alarmes_orbit(void)
         for (int i = 0; i < s_agenda->n && count < 16; i++) {
             const orbit_agenda_item_t *a = &s_agenda->itens[i];
             int h = 0, m = 0;
-            if (!a->alarme[0] || !parse_hhmm(a->alarme, &h, &m)) continue;
+            if (a->em[0] || !a->alarme[0] || !parse_hhmm(a->alarme, &h, &m)) continue;  // só hoje vira alarme
             uint32_t oid = (a->tipo == ORBIT_AGENDA_FOLLOWUP && a->id_tarefa > 0)
                                ? a->id_tarefa
                                : (0x80000000u | fnv1a_31(a->id_cal[0] ? a->id_cal : a->titulo));
@@ -398,18 +402,19 @@ bool orbit_agenda_primeiro(orbit_agenda_item_t *saida, bool *cal_ok, int *total,
     orbit_lock();
     bool tem = s_tem_agenda && s_agenda;
     if (cal_ok) *cal_ok = tem && s_agenda->calendario_ok;
-    if (total) *total = tem ? s_agenda->total : 0;
-    bool ok = tem && s_agenda->n > 0;
-    if (ok && saida) {
-        const orbit_agenda_item_t *it = &s_agenda->itens[0];
-        for (int i = 0; i < s_agenda->n; i++) {
-            if (s_agenda->itens[i].hora[0] && strcmp(s_agenda->itens[i].hora, now_hhmm) >= 0) {
-                it = &s_agenda->itens[i];
-                break;
-            }
-        }
-        *saida = *it;
+    // v2 traz atrasados e próximos dias: aqui só contam os de hoje (`em` vazio).
+    const orbit_agenda_item_t *primeiro = NULL, *proximo = NULL;
+    int hoje = 0;
+    for (int i = 0; tem && i < s_agenda->n; i++) {
+        const orbit_agenda_item_t *a = &s_agenda->itens[i];
+        if (a->em[0]) continue;
+        hoje++;
+        if (!primeiro) primeiro = a;
+        if (!proximo && a->hora[0] && strcmp(a->hora, now_hhmm) >= 0) proximo = a;
     }
+    if (total) *total = hoje;
+    bool ok = primeiro != NULL;
+    if (ok && saida) *saida = proximo ? *proximo : *primeiro;
     orbit_unlock();
     return ok;
 }
@@ -506,6 +511,44 @@ uint32_t orbit_versao(void)
     uint32_t v = s_versao;
     orbit_unlock();
     return v;
+}
+
+orbit_revisao_t *orbit_revisao_novo(void) { return orbit_aloc(sizeof(orbit_revisao_t)); }
+
+static void guardar_revisao(const orbit_revisao_t *rv)
+{
+    orbit_garantir_lock();
+    orbit_lock();
+    if (!s_revisao) s_revisao = orbit_revisao_novo();
+    if (s_revisao) {
+        *s_revisao = *rv;
+        s_tem_revisao = true;
+        s_revisao_em = time(NULL);
+        s_revisao_us = esp_timer_get_time();
+        s_versao++;
+    }
+    orbit_unlock();
+}
+
+bool orbit_revisao_injetar(const char *json)
+{
+    orbit_revisao_t *rv = orbit_revisao_novo();
+    bool ok = rv && orbit_revisao_ler(json, rv);
+    if (ok) guardar_revisao(rv);
+    free(rv);
+    return ok;
+}
+
+orbit_estado_t orbit_revisao_obter(orbit_revisao_t *saida, time_t *recebido_em)
+{
+    orbit_garantir_lock();
+    orbit_lock();
+    bool tem = s_tem_revisao && s_revisao;
+    if (tem && saida) *saida = *s_revisao;
+    if (tem && recebido_em) *recebido_em = s_revisao_em;
+    bool velho = tem && (esp_timer_get_time() - s_revisao_us) > (int64_t)ORBIT_VALIDADE_S * 1000000;
+    orbit_unlock();
+    return !tem ? ORBIT_NUNCA : velho ? ORBIT_DESATUALIZADO : ORBIT_ATUAL;
 }
 
 typedef struct { char caminho[360]; char corpo[384]; } pedido_t;
@@ -1028,10 +1071,72 @@ static void consultar_tarefas(const char *url, const char *chave, http_sess_t *s
     free(acc);
 }
 
+void orbit_revisao_decidir(const char *fonte, uint32_t id, orbit_rev_acao_t acao, const char *prazo)
+{
+    if (!fonte || !fonte[0] || strlen(fonte) >= 20 || id == 0) return;
+    for (const char *c = fonte; *c; c++) {
+        if (!((*c >= 'a' && *c <= 'z') || *c == '_')) return;
+    }
+    orbit_garantir_lock();
+    orbit_lock();
+    if (s_revisao) {
+        for (int i = 0; i < s_revisao->n; i++) {
+            orbit_rev_item_t *it = &s_revisao->itens[i];
+            if (it->id != id || strcmp(it->fonte, fonte) != 0) continue;
+            if (it->grupo >= ORBIT_REV_AGENDA && it->grupo <= ORBIT_REV_OUTRO && s_revisao->qtd[it->grupo] > 0) {
+                s_revisao->qtd[it->grupo]--;
+            }
+            memmove(it, it + 1, (size_t)(s_revisao->n - i - 1) * sizeof *it);
+            s_revisao->n--;
+            if (s_revisao->total > 0) s_revisao->total--;
+            s_versao++;
+            break;
+        }
+    }
+    orbit_unlock();
+    static const char *const nomes[] = {"approve", "reject", "later"};
+    char caminho[96], corpo[40] = "{}";
+    snprintf(caminho, sizeof caminho, "/api/device/review/%s/%u/%s", fonte, (unsigned)id, nomes[acao]);
+    bool prazo_ok = acao == ORBIT_REV_APROVAR && prazo && strlen(prazo) >= 5 && strlen(prazo) <= 10;
+    for (const char *c = prazo_ok ? prazo : ""; *c; c++) {
+        if (!((*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'z') || *c == '-')) prazo_ok = false;
+    }
+    if (prazo_ok) snprintf(corpo, sizeof corpo, "{\"dueOn\":\"%s\"}", prazo);
+    despachar_rota(caminho, corpo);
+}
+
+static void consultar_revisao(const char *url, const char *chave, http_sess_t *sess, char *etag, size_t etag_n)
+{
+    char rota[200], novo_etag[40] = "";
+    snprintf(rota, sizeof rota, "%s/api/device/review", url);
+    char *resp = NULL;
+    int st = http_request_psram_ex(rota, HTTP_METHOD_GET, chave, NULL, NULL, 0, 8000,
+                                   &resp, ORBIT_MAX_REVISAO_BYTES + 1, etag, novo_etag, sizeof novo_etag, sess);
+    if (st == 304) {
+        orbit_lock();
+        if (s_tem_revisao) {
+            s_revisao_em = time(NULL);
+            s_revisao_us = esp_timer_get_time();
+        }
+        orbit_unlock();
+        free(resp);
+        return;
+    }
+    orbit_revisao_t *rv = orbit_revisao_novo();
+    if (rv && st == 200 && resp && orbit_revisao_ler(resp, rv)) {
+        if (novo_etag[0]) snprintf(etag, etag_n, "%s", novo_etag);
+        guardar_revisao(rv);
+    } else {
+        etag[0] = 0;  // 404 = Orbit antigo sem a rota: a página Revisar fica "Indisponível"
+    }
+    free(resp);
+    free(rv);
+}
+
 static void consultar_agenda(const char *url, const char *chave, http_sess_t *sess, char *etag, size_t etag_n)
 {
     char rota[200], novo_etag[40] = "";
-    snprintf(rota, sizeof rota, "%s/api/device/agenda", url);
+    snprintf(rota, sizeof rota, "%s/api/device/agenda?v=2", url);
     char *resp = NULL;
     int st = http_request_psram_ex(rota, HTTP_METHOD_GET, chave, NULL, NULL, 0, 8000,
                                    &resp, ORBIT_MAX_AGENDA_BYTES + 1, etag, novo_etag, sizeof novo_etag, sess);
@@ -1104,7 +1209,7 @@ static void tarefa(void *arg)
 {
     (void)arg;
     http_sess_t *sess = http_sess_open();
-    char etag_sum[40] = "", etag_tasks[40] = "", etag_ag[40] = "", etag_msg[40] = "";
+    char etag_sum[40] = "", etag_tasks[40] = "", etag_ag[40] = "", etag_msg[40] = "", etag_rev[40] = "";
     char prev_url[160] = "";
     bool tasks_paginado = false;
     int falhas_rede = 0;
@@ -1124,7 +1229,7 @@ static void tarefa(void *arg)
         }
         if (strcmp(prev_url, url) != 0) {
             snprintf(prev_url, sizeof prev_url, "%s", url);
-            etag_sum[0] = etag_tasks[0] = etag_ag[0] = etag_msg[0] = 0;
+            etag_sum[0] = etag_tasks[0] = etag_ag[0] = etag_msg[0] = etag_rev[0] = 0;
             tasks_paginado = false;
         }
         char rota[200], novo_etag[40] = "";
@@ -1179,6 +1284,7 @@ static void tarefa(void *arg)
             consultar_tarefas(url, chave, sess, etag_tasks, sizeof etag_tasks, &tasks_paginado);
             consultar_agenda(url, chave, sess, etag_ag, sizeof etag_ag);
             consultar_mensagens(url, chave, sess, etag_msg, sizeof etag_msg);
+            consultar_revisao(url, chave, sess, etag_rev, sizeof etag_rev);
         }
         for (int s = 0; s < espera_s; s++) {
             if (s_sinc_agora) {

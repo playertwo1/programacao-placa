@@ -16,7 +16,8 @@
 #include "tasks_ui.h"
 #include "wifi_ui.h"
 
-#define N_PAGINAS 6
+#define N_PAGINAS 7
+#define PAG_REVISAR 4
 
 trab_ctx_t g_trab;
 
@@ -165,6 +166,13 @@ void trab_fechar_overlay(void)
 }
 
 void trab_cb_fechar(lv_event_t *ev) { (void)ev; trab_fechar_overlay(); }
+
+void trab_remontar(void)
+{
+    if (g_trab.overlay) return;
+    g_trab.forcar = true;
+    montar();
+}
 
 void trab_ov_voltar(void)
 {
@@ -590,9 +598,12 @@ static void pagina_agenda(const orbit_resumo_t *r)
         trab_hhmm(ag_em, h, sizeof h);
         snprintf(sup, sizeof sup, "DESATUALIZADO ÀS %s", h);
     } else if (ea != ORBIT_NUNCA && ag->total > 0) {
-        snprintf(sup, sizeof sup, ag->total == 1 ? "HOJE · 1 ITEM" : "HOJE · %d ITENS", ag->total);
+        int atras = 0;
+        for (int i = 0; i < ag->n; i++) atras += ag->itens[i].atrasado ? 1 : 0;
+        if (atras) snprintf(sup, sizeof sup, atras == 1 ? "%d ITENS · %d ATRASADO" : "%d ITENS · %d ATRASADOS", ag->total, atras);
+        else snprintf(sup, sizeof sup, ag->total == 1 ? "1 ITEM" : "%d ITENS", ag->total);
     } else {
-        snprintf(sup, sizeof sup, "HOJE");
+        snprintf(sup, sizeof sup, "HOJE E PRÓXIMOS DIAS");
     }
     cabecalho(sup, "Agenda");
     if (ea != ORBIT_NUNCA && !ag->calendario_ok) {
@@ -616,7 +627,7 @@ static void pagina_agenda(const orbit_resumo_t *r)
     lv_obj_t *c = trab_caixa(s_conteudo, 20, 100, 440, 336, 24);
     if (ag->n == 0) {
         lv_obj_center(trab_texto(c, &font_inter_24, COL_MUTED, 0, 0,
-                                 ag->calendario_ok ? "Sem compromisso hoje" : "Google Agenda indisponível"));
+                                 ag->calendario_ok ? "Nada na agenda" : "Google Agenda indisponível"));
         free(ag);
         return;
     }
@@ -632,6 +643,13 @@ static void pagina_agenda(const orbit_resumo_t *r)
     if (s_ag_qtd > ORBIT_AGENDA_MAX) s_ag_qtd = ORBIT_AGENDA_MAX;
     if (s_ag_qtd > 0) memcpy(s_ag_itens, ag->itens, (size_t)s_ag_qtd * sizeof *s_ag_itens);
 
+    char amanha[11] = "";
+    {
+        time_t t = time(NULL) + 86400;
+        struct tm tm_;
+        localtime_r(&t, &tm_);
+        strftime(amanha, sizeof amanha, "%Y-%m-%d", &tm_);
+    }
     int y = 4;
     for (int i = 0; i < ag->n; i++) {
         const orbit_agenda_item_t *it = &ag->itens[i];
@@ -639,21 +657,31 @@ static void pagina_agenda(const orbit_resumo_t *r)
         lv_obj_t *dot = trab_caixa(c, 18, y + 19, 10, 10, -1);
         lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
         lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
-        lv_obj_set_style_bg_color(dot, lv_color_hex(it->tipo == ORBIT_AGENDA_CALENDAR ? COL_LARANJA : COL_OBSERVAR), 0);
+        lv_obj_set_style_bg_color(dot, lv_color_hex(it->atrasado ? COL_RED :
+                                                    it->tipo == ORBIT_AGENDA_CALENDAR ? COL_LARANJA : COL_OBSERVAR), 0);
 
         lv_obj_t *tit = trab_texto(c, &font_inter_24, COL_IVORY, 40, y + 8, it->titulo);
         lv_label_set_long_mode(tit, LV_LABEL_LONG_DOT);
         lv_obj_set_size(tit, it->hora[0] ? 278 : 272, 30);
 
-        char tag_buf[14];
+        char tag_buf[20];
         const char *tag_h = it->hora[0] ? tag_buf : (it->dia_todo ? "Dia todo" : "Sem hora");
         if (it->hora[0]) snprintf(tag_buf, sizeof tag_buf, "%s%s", it->hora, it->alarme[0] ? " *" : "");
         uint32_t cor_h = it->hora[0] ? (it->alarme[0] ? COL_LARANJA : COL_IVORY) : (it->dia_todo ? COL_LARANJA : COL_MUTED);
+        if (it->em[0]) {  // v2: outro dia (atrasado ou próximos)
+            if (!strcmp(it->em, amanha)) snprintf(tag_buf, sizeof tag_buf, "Amanhã");
+            else snprintf(tag_buf, sizeof tag_buf, "%.2s/%.2s", it->em + 8, it->em + 5);
+            tag_h = tag_buf;
+            cor_h = it->atrasado ? COL_RED : COL_MUTED;
+        }
         lv_obj_align(trab_texto(c, &font_inter_20, cor_h, 0, 0, tag_h), LV_ALIGN_TOP_RIGHT, -16, y + 11);
 
-        const char *sub_txt = it->cliente[0] ? it->cliente :
-                              (it->tipo == ORBIT_AGENDA_CALENDAR ? "Google Agenda" : "Retorno Orbit");
-        lv_obj_t *sub = trab_texto(c, &font_inter_20, COL_MUTED, 40, y + 38, sub_txt);
+        const char *sub_base = it->cliente[0] ? it->cliente :
+                               (it->tipo == ORBIT_AGENDA_CALENDAR ? "Google Agenda" : "Retorno Orbit");
+        char sub_buf[48];
+        if (it->atrasado) snprintf(sub_buf, sizeof sub_buf, "Atrasado · %s", sub_base);
+        else snprintf(sub_buf, sizeof sub_buf, "%s", sub_base);
+        lv_obj_t *sub = trab_texto(c, &font_inter_20, it->atrasado ? COL_RED : COL_MUTED, 40, y + 38, sub_buf);
         lv_label_set_long_mode(sub, LV_LABEL_LONG_DOT);
         lv_obj_set_size(sub, 380, 24);
 
@@ -744,7 +772,7 @@ static void pontos_atualizar(void)
         lv_obj_set_size(s_pontos[i], on ? 22 : 8, 8);
         lv_obj_set_style_bg_color(s_pontos[i], lv_color_hex(on ? COL_IVORY : 0x4A4B50), 0);
     }
-    int x = 240 - (22 + 5 * 8 + 5 * 14) / 2;
+    int x = 240 - (22 + (N_PAGINAS - 1) * 8 + (N_PAGINAS - 1) * 14) / 2;
     for (int i = 0; i < N_PAGINAS; i++) {
         lv_obj_set_pos(s_pontos[i], x, 450);
         x += (i == s_pagina ? 22 : 8) + 14;
@@ -779,7 +807,8 @@ static void montar(void)
     case 1: pagina_mensagens(&r, atual); break;
     case 2: pagina_meu_dia(); break;
     case 3: pagina_agenda(&r); break;
-    case 4: pagina_alarmes(); break;
+    case PAG_REVISAR: trab_pagina_revisar(s_conteudo); break;
+    case 5: pagina_alarmes(); break;
     default: pagina_mais(&r, atual); break;
     }
     if (s_lista && s_lista_y > 0) {
@@ -788,7 +817,7 @@ static void montar(void)
     }
     char err_msg[48];
     if (orbit_acao_erro(err_msg, sizeof err_msg)) {
-        lv_obj_t *av = trab_caixa(s_conteudo, 40, 400, 400, 36, 12);
+        lv_obj_t *av = trab_caixa(s_conteudo, 40, s_pagina == PAG_REVISAR ? 96 : 400, 400, 36, 12);
         lv_obj_set_style_bg_color(av, lv_color_hex(0x3A1E10), 0);
         lv_obj_set_style_border_color(av, lv_color_hex(COL_LARANJA), 0);
         lv_obj_center(trab_texto(av, &font_inter_20, COL_LARANJA, 0, 0, err_msg));
@@ -869,6 +898,8 @@ void trabalho_ui_teste(int passo)
         return;
     } else if (passo == 7 && s_pagina == 3) {
         abrir_agenda_i_idx(0);
+    } else if (s_pagina == PAG_REVISAR) {
+        trab_revisar_teste(passo);
     }
 }
 
@@ -936,6 +967,7 @@ void trabalho_ui_close(void)
     g_trab.ov = OV_NENHUM;
     g_trab.ov_dyn = g_trab.ov_caixa = s_lista = NULL;
     trab_agenda_limpar_refs();
+    trab_revisar_limpar();
     free(s_linhas);
     s_linhas = NULL;
     free(s_ag_itens);

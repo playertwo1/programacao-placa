@@ -148,6 +148,19 @@ static void orbit_agenda_carregar(const char *nome)
     fprintf(stderr, "Orbit agenda: %s %s\n", nome, orbit_agenda_injetar(json) ? "aceita" : "RECUSADA");
 }
 
+static void orbit_revisao_carregar(const char *nome)
+{
+    static char json[9700];
+    char caminho[200];
+    snprintf(caminho, sizeof caminho, "../../tools/fixtures/orbit_review/%s.json", nome);
+    FILE *f = fopen(caminho, "rb");
+    if (!f) { fprintf(stderr, "fixture não encontrada: %s\n", caminho); return; }
+    size_t n = fread(json, 1, sizeof json - 1, f);
+    fclose(f);
+    json[n] = 0;
+    fprintf(stderr, "Orbit revisão: %s %s\n", nome, orbit_revisao_injetar(json) ? "aceita" : "RECUSADA");
+}
+
 // Última mensagem sem resposta (orbit.message v1): fixture sintética, sem dado de cliente real.
 static void orbit_mensagem_carregar(const char *nome)
 {
@@ -215,7 +228,7 @@ static int tecla_impl(SDL_Event *e)
         static int pg;
         pg += e->key.keysym.sym == SDLK_RIGHT ? 1 : -1;
         if (pg < 0) pg = 0;
-        if (pg > 5) pg = 5;
+        if (pg > 6) pg = 6;
         trabalho_ui_ir(pg);
         break;
     }
@@ -290,7 +303,7 @@ static bool salvar_bmp(const char *caminho)
 
 #ifndef CONFIG_APP_PROGRAMACAO
 // Confere os leitores em C contra as fixtures dos contratos: as válidas entram, as inválidas são recusadas.
-// tipo 0 = orbit.summary, 1 = orbit.tasks (v1/v2), 2 = orbit.message, 3 = orbit.agenda.
+// tipo 0 = orbit.summary, 1 = orbit.tasks (v1/v2), 2 = orbit.message, 3 = orbit.agenda, 4 = orbit.review.
 static bool orbit_aceita(int tipo, const char *json)
 {
     if (tipo == 0) { orbit_resumo_t r; return orbit_ler(json, &r); }
@@ -298,6 +311,12 @@ static bool orbit_aceita(int tipo, const char *json)
         orbit_tarefas_t *t = orbit_tarefas_novo();
         bool ok = t && orbit_tarefas_ler(json, t);
         free(t);
+        return ok;
+    }
+    if (tipo == 4) {
+        orbit_revisao_t *rv = orbit_revisao_novo();
+        bool ok = rv && orbit_revisao_ler(json, rv);
+        free(rv);
         return ok;
     }
     if (tipo == 3) {
@@ -316,7 +335,8 @@ static int orbit_teste(void)
         {"../../tools/fixtures/orbit_summary", 0, 1}, {"../../tools/fixtures/orbit_summary/invalidos", 0, 0},
         {"../../tools/fixtures/orbit_tasks", 1, 1}, {"../../tools/fixtures/orbit_tasks/invalidos", 1, 0},
         {"../../tools/fixtures/orbit_message", 2, 1}, {"../../tools/fixtures/orbit_message/invalidos", 2, 0},
-        {"../../tools/fixtures/orbit_agenda", 3, 1}, {"../../tools/fixtures/orbit_agenda/invalidos", 3, 0}};
+        {"../../tools/fixtures/orbit_agenda", 3, 1}, {"../../tools/fixtures/orbit_agenda/invalidos", 3, 0},
+        {"../../tools/fixtures/orbit_review", 4, 1}, {"../../tools/fixtures/orbit_review/invalidos", 4, 0}};
     int falhas = 0;
     for (unsigned v = 0; v < sizeof pastas / sizeof pastas[0]; v++) {
         char padrao[260];
@@ -325,7 +345,7 @@ static int orbit_teste(void)
         HANDLE h = FindFirstFileA(padrao, &fd);
         if (h == INVALID_HANDLE_VALUE) { printf("ERR pasta %s\n", pastas[v].pasta); return 1; }
         do {
-            char caminho[300], json[6300];
+            char caminho[300], json[9700];
             snprintf(caminho, sizeof caminho, "%s/%s", pastas[v].pasta, fd.cFileName);
             FILE *f = fopen(caminho, "rb");
             if (!f) { falhas++; continue; }
@@ -336,7 +356,8 @@ static int orbit_teste(void)
             bool certo = pastas[v].valido ? aceito : !aceito;
             const char *nome = pastas[v].tipo == 0 ? "summary" :
                                pastas[v].tipo == 1 ? "tasks" :
-                               pastas[v].tipo == 2 ? "message" : "agenda";
+                               pastas[v].tipo == 2 ? "message" :
+                               pastas[v].tipo == 3 ? "agenda" : "review";
             printf("%s %s %s/%s\n", certo ? "OK  " : "FALHA", pastas[v].valido ? "valido  " : "invalido",
                    nome, fd.cFileName);
             falhas += !certo;
@@ -382,6 +403,25 @@ static int orbit_teste(void)
         falhas++;
     }
     free(tf);
+
+    // Agenda v2: atrasado/próximos dias não contam no "próximo" de hoje.
+    orbit_agenda_carregar("v2");
+    orbit_agenda_item_t pri;
+    int tot_hoje = 0;
+    if (!orbit_agenda_primeiro(&pri, NULL, &tot_hoje, time(NULL)) || tot_hoje != 1 || strcmp(pri.titulo, "Reunião de carteira") != 0) {
+        printf("FALHA agenda v2 primeiro de hoje (tot=%d)\n", tot_hoje);
+        falhas++;
+    }
+    // Revisar: decidir tira o item da lista local e ajusta as contagens.
+    orbit_revisao_carregar("basico");
+    orbit_revisao_t *rv = orbit_revisao_novo();
+    orbit_revisao_decidir("suggestion", 903, ORBIT_REV_DEPOIS, NULL);
+    if (!rv || orbit_revisao_obter(rv, NULL) != ORBIT_ATUAL || rv->n != 4 || rv->total != 4 ||
+        rv->qtd[ORBIT_REV_OPORTUNIDADE] != 1 || rv->itens[2].id != 904) {
+        printf("FALHA revisao decidir local\n");
+        falhas++;
+    }
+    free(rv);
 
     printf("%s\n", falhas ? "orbit_teste: FALHOU" : "orbit_teste: tudo certo");
     fflush(stdout);
@@ -611,6 +651,11 @@ static void *console_thread(void *arg)
             snprintf(nm, sizeof nm, "%s", l + 13);
             nm[strcspn(nm, "\r\n")] = 0;
             orbit_agenda_carregar(nm);
+        } else if (!strncmp(l, "orbit_revisao ", 14)) {  // "orbit_revisao nome-da-fixture": página Revisar
+            char nm[100];
+            snprintf(nm, sizeof nm, "%s", l + 14);
+            nm[strcspn(nm, "\r\n")] = 0;
+            orbit_revisao_carregar(nm);
         } else if (!strncmp(l, "trabalho_pag ", 13)) {  // "trabalho_pag N": abre página N no Trabalho
             pthread_mutex_lock(&s_lv_lock);
             trabalho_ui_ir(atoi(l + 13));
