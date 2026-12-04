@@ -112,9 +112,9 @@ static void aplicar_fallback_ip(const char *orig, const char *ip, char *out, siz
         snprintf(out, n, "%s", orig);
         return;
     }
-    const char *p = strchr(orig + 7, ':');
-    if (p) snprintf(out, n, "http://%s%s", ip, p);
-    else snprintf(out, n, "http://%s", ip);
+    const char *host = orig + 7;
+    const char *sufixo = host + strcspn(host, ":/?#");
+    snprintf(out, n, "http://%s%s", ip, sufixo);
 }
 
 // O fallback descoberto em outro Wi-Fi nunca substitui o endereço desta rede.
@@ -1071,8 +1071,9 @@ static void fixar_url_descoberta(const char *ssid, const char *url)
         if (!strcmp(s_perfis[i].ssid, ssid)) slot = i;
     for (int i = 0; slot < 0 && i < ORBIT_PERFIS_REDE; i++)
         if (!s_perfis[i].ssid[0]) slot = i;
-    // Sem vaga ou se a gravação falhar, mantém o endereço apenas na RAM para este SSID.
-    bool salvo = slot >= 0 && gravar_perfil_locked((unsigned)slot, ssid, url);
+    // Só grava quando o endereço confirmado difere do perfil persistido.
+    bool salvo = slot >= 0 && strcmp(s_perfis[slot].url, url) &&
+                 gravar_perfil_locked((unsigned)slot, ssid, url);
     orbit_unlock();
     if (salvo) ESP_LOGI(TAG, "endereço do Orbit salvo para a rede atual: %s", url);
 }
@@ -1364,9 +1365,13 @@ static void tarefa(void *arg)
                     bool achou = mdns_descobrir_orbit(descoberto, sizeof descoberto);
                     if (achou && na_rede(ssid)) {
                         orbit_lock();
-                        snprintf(s_mdns_ip, sizeof s_mdns_ip, "%s", descoberto);
-                        snprintf(s_mdns_ssid, sizeof s_mdns_ssid, "%s", ssid);
-                        snprintf(s_fixar_ssid, sizeof s_fixar_ssid, "%s", ssid);
+                        char candidata[sizeof url];
+                        aplicar_fallback_ip(url, descoberto, candidata, sizeof candidata);
+                        if (strcmp(candidata, url)) {
+                            snprintf(s_mdns_ip, sizeof s_mdns_ip, "%s", descoberto);
+                            snprintf(s_mdns_ssid, sizeof s_mdns_ssid, "%s", ssid);
+                            snprintf(s_fixar_ssid, sizeof s_fixar_ssid, "%s", ssid);
+                        }
                         orbit_unlock();
                         ESP_LOGI(TAG, "mDNS orbit-pc.local -> %s", descoberto);
                     } else {
