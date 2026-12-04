@@ -28,7 +28,8 @@ typedef enum {
     OV_AGENDA_EDIT,
     OV_AGENDA_TECLADO,
     OV_AGENDA_ALARME,
-    OV_AGENDA_ADIAR
+    OV_AGENDA_ADIAR,
+    OV_REVISAR_PRAZO
 } trab_ov_t;
 
 typedef struct {
@@ -63,6 +64,7 @@ void trab_novo_overlay(const char *titulo);
 void trab_fechar_overlay(void);
 void trab_ov_voltar(void);
 void trab_cb_fechar(lv_event_t *ev);
+void trab_remontar(void);  // reconstrói a página atual (sem overlay)
 
 // Fluxo de mensagem / rascunho IA / envio (trabalho_msg.c).
 void trab_abrir_msg(lv_event_t *ev);
@@ -78,3 +80,8 @@ void trab_abrir_nova_tarefa(void);
 void trab_agenda_limpar_refs(void);
 bool trab_agenda_voltar_passo(void);
 void trab_agenda_teste_adiar(void);
+
+// Página Revisar: sugestões da IA (trabalho_revisar.c).
+void trab_pagina_revisar(lv_obj_t *conteudo);
+void trab_revisar_limpar(void);
+bool trab_revisar_teste(int passo);

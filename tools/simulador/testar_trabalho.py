@@ -62,7 +62,7 @@ def main():
     assert os.path.exists(EXE_TRAB), f"Falta {EXE_TRAB} — rode .\\compilar.ps1 -Produto trabalho"
     os.makedirs(CAP_DIR, exist_ok=True)
 
-    print("[1/5] Testes de núcleo (orbit_teste + f1_f4_teste)...")
+    print("[1/6] Testes de núcleo (orbit_teste + f1_f4_teste)...")
     out = run_cmds(EXE_TRAB, [
         "orbit_teste",
         "f1_f4_teste",
@@ -73,14 +73,14 @@ def main():
     assert "f1_f4_teste: tudo certo" in out, out
     assert "FALHA" not in out and "FAIL" not in out, out
 
-    print("[2/5] Páginas do Trabalho (0..5) + Configurações 2x2...")
-    bmps = [os.path.join(CAP_DIR, f"pag_{i}.bmp") for i in range(6)]
+    print("[2/6] Páginas do Trabalho (0..6) + Configurações 2x2...")
+    bmps = [os.path.join(CAP_DIR, f"pag_{i}.bmp") for i in range(7)]
     cfg_bmp = os.path.join(CAP_DIR, "cfg_2x2.bmp")
     sobre_bmp = os.path.join(CAP_DIR, "cfg_sobre.bmp")
     eco_bmp = os.path.join(CAP_DIR, "eco_2x4.bmp")
     eco_3h_bmp = os.path.join(CAP_DIR, "eco_3h.bmp")
-    cmds = ["esperar 200"]
-    for i in range(6):
+    cmds = ["esperar 200", "orbit_revisao basico", "orbit_agenda v2"]
+    for i in range(7):
         cmds += [f"trabalho_pag {i}", "esperar 250", f"snap {bmps[i]}"]
     cmds += [
         "tecla s", "esperar 250", f"snap {cfg_bmp}",
@@ -89,10 +89,10 @@ def main():
     ]
     out = run_cmds(EXE_TRAB, cmds)
     assert "ERR snap" not in out, out
-    for i in range(1, 6):
+    for i in range(1, 7):
         d = diff_ratio(bmps[0], bmps[i])
         assert d > 0.02, f"Página {i} indistinguível da página 0 ({d:.4f})"
-    assert diff_ratio(bmps[5], cfg_bmp) > 0.05, "Configurações não abriu sobre Trabalho"
+    assert diff_ratio(bmps[6], cfg_bmp) > 0.05, "Configurações não abriu sobre Trabalho"
     assert diff_ratio(cfg_bmp, sobre_bmp) > 0.05, "Card Sobre na grade 2x2 não abriu"
 
     out_eco = run_cmds(EXE_TRAB, [
@@ -107,7 +107,7 @@ def main():
     assert diff_ratio(cfg_bmp, eco_bmp) > 0.05, "Painel Descanso econômico não abriu"
     assert diff_ratio(eco_bmp, eco_3h_bmp) > 0.001, "Botão 3 h em Descanso econômico não selecionou"
 
-    print("[3/5] Fluxo de Mensagens (histórico anterior + gerar opções + envio ok/falha)...")
+    print("[3/6] Fluxo de Mensagens (histórico anterior + gerar opções + envio ok/falha)...")
     msg_det = os.path.join(CAP_DIR, "msg_det.bmp")
     msg_hist = os.path.join(CAP_DIR, "msg_hist.bmp")
     msg_back = os.path.join(CAP_DIR, "msg_back.bmp")
@@ -134,7 +134,7 @@ def main():
     assert diff_ratio(msg_det, msg_back) < 0.02, "Botão Última msg não voltou à visualização inicial"
     assert diff_ratio(msg_det, msg_op) > 0.01, "Opções geradas não renderizaram"
 
-    print("[4/5] Meu Dia (+ Nova / detalhe / adiar) & Agenda (editar / alarme / done)...")
+    print("[4/6] Meu Dia (+ Nova / detalhe / adiar) & Agenda (editar / alarme / done)...")
     md_v2 = os.path.join(CAP_DIR, "md_v2.bmp")
     md_nova = os.path.join(CAP_DIR, "md_nova.bmp")
     ag_det = os.path.join(CAP_DIR, "ag_det.bmp")
@@ -156,7 +156,45 @@ def main():
     assert diff_ratio(bmps[3], ag_det) > 0.02, "Detalhe de Agenda não abriu"
     assert diff_ratio(ag_det, ag_edit) > 0.01, "Modal Editar da Agenda não abriu"
 
-    print("[5/5] Regressão Bug crítico #1: Alarme sobre Trabalho (ocultar -> Parar -> restaurar)...")
+    print("[5/6] Revisar: aprovar retorno pede data, rejeitar pede 2 toques, depois some...")
+    rv_ini = os.path.join(CAP_DIR, "rv_inicial.bmp")
+    rv_prazo = os.path.join(CAP_DIR, "rv_prazo.bmp")
+    rv_apos = os.path.join(CAP_DIR, "rv_apos_aprovar.bmp")
+    rv_arm = os.path.join(CAP_DIR, "rv_rejeitar_armado.bmp")
+    rv_oport = os.path.join(CAP_DIR, "rv_filtro_oport.bmp")
+    rv_vazio = os.path.join(CAP_DIR, "rv_vazio.bmp")
+    out = run_cmds(EXE_TRAB, [
+        "orbit_revisao basico", "esperar 100",
+        "trabalho_pag 4", "esperar 250", f"snap {rv_ini}",
+        "ui_teste 8", "esperar 250", f"snap {rv_prazo}",
+        "toque 351 160", "esperar 400", f"snap {rv_apos}",
+        "ui_teste 9", "esperar 250", f"snap {rv_arm}",
+        "ui_teste 9", "esperar 300",
+        "toque 390 113", "esperar 300", f"snap {rv_oport}",
+        "orbit_revisao vazio", "esperar 1300", f"snap {rv_vazio}",
+        "sair",
+    ])
+    assert "ERR snap" not in out, out
+    assert "Falha ao salvar" not in out, out
+    assert diff_ratio(rv_ini, rv_prazo) > 0.05, "Aprovar retorno sem data não abriu 'Para quando?'"
+    assert diff_ratio(rv_ini, rv_apos) > 0.005, "Item aprovado não saiu da lista"
+    assert diff_ratio(rv_apos, rv_arm) > 0.001, "Rejeitar não pediu confirmação"
+    assert diff_ratio(rv_apos, rv_oport) > 0.005, "Filtro Oportunidades não mudou a lista"
+    assert diff_ratio(rv_ini, rv_vazio) > 0.02, "Estado vazio de Revisar não apareceu"
+
+    # Um item de cada tipo: cor do ponto/rótulo e texto do botão principal mudam por categoria.
+    tipos = [os.path.join(CAP_DIR, f"rv_tipo_{i}.bmp") for i in range(7)]
+    cmds = ["orbit_revisao tipos", "esperar 100", "trabalho_pag 4", "esperar 250", f"snap {tipos[0]}"]
+    for t in tipos[1:]:
+        cmds += ["toque 418 323", "esperar 250", f"snap {t}"]
+    out = run_cmds(EXE_TRAB, cmds + ["sair"])
+    assert "ERR snap" not in out, out
+    for i in range(1, 7):
+        assert diff_ratio(tipos[i - 1], tipos[i]) > 0.005, f"Revisar: item {i + 1} de tipos não apareceu"
+    grid_tipos = make_grid(CAP_DIR, [os.path.basename(t) for t in tipos] + ["rv_inicial.bmp"], 4, "rv_tipos.png")
+    print(f"  grade de tipos: {grid_tipos}")
+
+    print("[6/6] Regressão Bug crítico #1: Alarme sobre Trabalho (ocultar -> Parar -> restaurar)...")
     agora = datetime.now()
     al_antes = os.path.join(CAP_DIR, "al_antes.bmp")
     al_toca = os.path.join(CAP_DIR, "al_tocando.bmp")
@@ -178,7 +216,8 @@ def main():
 
     names = [
         "pag_0.bmp", "pag_1.bmp", "pag_2.bmp", "pag_3.bmp",
-        "cfg_2x2.bmp", "msg_opcoes.bmp", "ag_det.bmp", "al_tocando.bmp",
+        "pag_4.bmp", "rv_prazo.bmp", "rv_filtro_oport.bmp", "msg_opcoes.bmp",
+        "ag_det.bmp", "cfg_2x2.bmp", "al_tocando.bmp", "rv_vazio.bmp",
     ]
     grid = make_grid(CAP_DIR, names, 4, "grid_trabalho.png")
     print(f"testar_trabalho: TUDO CERTO! (al_toca diff={d_toca:.3f}, restaurado diff={d_rest:.3f}; grade: {grid})")

@@ -148,6 +148,10 @@ static const char *SIM_RASCUNHO =
 static time_t s_sim_rascunho_t0;
 static int orbit_sim(const char *url, int post, const char *body, char **out)
 {
+    if (post && strstr(url, "/api/device/review/")) {  // Revisar: aprovar/rejeitar/depois
+        if (out) *out = copiar("{\"ok\":true}");
+        return 200;
+    }
     const char *r = strstr(url, "/api/device/messages/");
     if (!r) return 404;
     const char *resp = NULL;

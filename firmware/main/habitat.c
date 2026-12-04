@@ -100,18 +100,42 @@ static void garantir_lock(void)
     if (!s_lock) s_lock = xSemaphoreCreateMutex();
 }
 
+// O resumo chega a cada 5 s e o generatedAt sempre muda; regravar a FAT (e o SD) a cada leitura gasta
+// a flash à toa. Grava quando algum agente muda ou a cada HAB_GRAVAR_MIN_S, para o boot mostrar algo recente.
+#define HAB_GRAVAR_MIN_S 600
+static int64_t s_gravado_us;
+static bool s_gravado;
+
+static bool mesmos_agentes(const hab_resumo_t *x, const hab_resumo_t *y)
+{
+    for (int i = 0; i < HAB_N; i++) {
+        const hab_agente_resumo_t *a = &x->a[i], *b = &y->a[i];
+        if (a->trabalhando != b->trabalhando || a->atencao != b->atencao || a->ganchos != b->ganchos ||
+            a->fim_ok != b->fim_ok || (a->fim_ok && a->fim != b->fim)) return false;
+    }
+    return true;
+}
+
 static void guardar(const hab_resumo_t *r, bool persistir, const char *json)
 {
     garantir_lock();
     time_t agora = time(NULL);
+    int64_t agora_us = esp_timer_get_time();
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    persistir = persistir && (!s_gravado || !s_tem || !mesmos_agentes(&s_resumo, r) ||
+                              agora_us - s_gravado_us >= (int64_t)HAB_GRAVAR_MIN_S * 1000000);
     s_resumo = *r;
     s_tem = true;
     s_ao_vivo = true;
     s_recebido_em = agora >= 1700000000 ? agora : r->gerado;
-    s_recebido_us = esp_timer_get_time();
+    s_recebido_us = agora_us;
     xSemaphoreGive(s_lock);
-    if (persistir && json) persist_save(CACHE, json);
+    if (persistir && json && persist_save(CACHE, json)) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_gravado = true;
+        s_gravado_us = agora_us;
+        xSemaphoreGive(s_lock);
+    }
 }
 
 bool habitat_injetar(const char *json)

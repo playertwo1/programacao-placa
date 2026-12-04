@@ -117,6 +117,10 @@ static const char *TAG = "main";
 static bool s_has_pmu, s_has_audio, s_has_ai, s_has_sd;
 #ifdef CONFIG_APP_DEV_TOOLS
 static ui_preview_mode_t s_preview = UI_PREVIEW_NONE;
+// Prévia do harness (relógio fixo "08:21", data falsa): expira sozinha para a placa não ficar presa nela
+// depois de uma sessão de capturas.
+static int64_t s_preview_us;
+#define PREVIA_MAX_US (120LL * 1000000LL)
 #define MODO_PREVIA(modo) (s_preview == (modo))
 #define LIMPAR_PREVIA() (s_preview = UI_PREVIEW_NONE)
 #else
@@ -888,6 +892,14 @@ static void refresh_ui(lv_timer_t *t)
     if (!s_idle_view) return;
     int64_t now_us = esp_timer_get_time();
     if (t != NULL) {
+#ifdef CONFIG_APP_DEV_TOOLS
+        if (s_preview != UI_PREVIEW_NONE && now_us - s_preview_us > PREVIA_MAX_US) {
+            LIMPAR_PREVIA();
+#ifndef CONFIG_APP_TRABALHO
+            hub_preview_agentes(0);
+#endif
+        }
+#endif
         poll_hold_inputs();
 #ifndef CONFIG_APP_PROGRAMACAO
         poll_alerts_1s(now_us);
@@ -1177,6 +1189,7 @@ static void refresh_ui(lv_timer_t *t)
 void ui_set_preview(ui_preview_mode_t mode)
 {
     s_preview = mode;
+    s_preview_us = esp_timer_get_time();
     refresh_ui(NULL);
 }
 #endif
