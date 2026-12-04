@@ -31,11 +31,11 @@ static bool s_tem;
 static time_t s_recebido_em;
 static int64_t s_recebido_us;
 static char s_url[160], s_chave[96];
-static char s_mdns_ip[16];
+static char s_mdns_ip[16], s_mdns_ssid[33];
 // Rede sem endereço do Orbit salvo: endereço achado pela placa (mDNS/broadcast), só para essa rede.
 static char s_url_auto[64], s_auto_ssid[33];
 // Achou o Orbit num IP novo: grava na rede atual assim que o Orbit responder por ele.
-static bool s_fixar_descoberta;
+static char s_fixar_ssid[33];
 static int s_ultimo_http;
 static char s_erro_acao[48];
 static int64_t s_erro_acao_us;
@@ -112,16 +112,25 @@ static void aplicar_fallback_ip(const char *orig, const char *ip, char *out, siz
         snprintf(out, n, "%s", orig);
         return;
     }
-    const char *p = strchr(orig + 7, ':');
-    if (p) snprintf(out, n, "http://%s%s", ip, p);
-    else snprintf(out, n, "http://%s", ip);
+    const char *host = orig + 7;
+    const char *sufixo = host + strcspn(host, ":/?#");
+    snprintf(out, n, "http://%s%s", ip, sufixo);
+}
+
+// O fallback descoberto em outro Wi-Fi nunca substitui o endereço desta rede.
+static bool fallback_da_rede_locked(void)
+{
+    char ssid[33] = "";
+    if (!s_mdns_ip[0] || !net_connected()) return false;
+    net_ssid(ssid, sizeof ssid);
+    return ssid[0] && !strcmp(ssid, s_mdns_ssid);
 }
 
 void orbit_acesso(char *base, size_t nb, char *chave, size_t nc)
 {
     orbit_lock();
     const char *orig = orbit_url_da_rede_locked();
-    if (orig[0] && s_mdns_ip[0]) aplicar_fallback_ip(orig, s_mdns_ip, base, nb);
+    if (orig[0] && fallback_da_rede_locked()) aplicar_fallback_ip(orig, s_mdns_ip, base, nb);
     else snprintf(base, nb, "%s", orig);
     snprintf(chave, nc, "%s", s_chave);
     orbit_unlock();
@@ -158,7 +167,7 @@ void orbit_saude_obter(orbit_saude_t *saida)
     orbit_lock();
     const char *orig = orbit_url_da_rede_locked();
     saida->configurado = (orig[0] != '\0');
-    if (orig[0] && s_mdns_ip[0]) aplicar_fallback_ip(orig, s_mdns_ip, saida->url, sizeof saida->url);
+    if (orig[0] && fallback_da_rede_locked()) aplicar_fallback_ip(orig, s_mdns_ip, saida->url, sizeof saida->url);
     else snprintf(saida->url, sizeof saida->url, "%s", orig);
     saida->ultimo_http = s_ultimo_http;
     saida->atualizado_em = s_tem ? s_recebido_em : 0;
@@ -869,6 +878,8 @@ void orbit_definir_acesso(const char *url, const char *chave)
     if (url) snprintf(s_url, sizeof s_url, "%s", url);
     if (chave) snprintf(s_chave, sizeof s_chave, "%s", chave);
     s_mdns_ip[0] = 0;
+    s_fixar_ssid[0] = 0;
+    s_url_auto[0] = 0;
     orbit_unlock();
     nvs_handle_t h;
     if (nvs_open("orbit", NVS_READWRITE, &h) == ESP_OK) {
@@ -877,6 +888,26 @@ void orbit_definir_acesso(const char *url, const char *chave)
         nvs_commit(h);
         nvs_close(h);
     }
+}
+
+static bool gravar_perfil_locked(unsigned slot, const char *ssid, const char *url)
+{
+    perfil_rede_t perfis[ORBIT_PERFIS_REDE];
+    memcpy(perfis, s_perfis, sizeof perfis);
+    snprintf(perfis[slot].ssid, sizeof perfis[slot].ssid, "%s", ssid);
+    snprintf(perfis[slot].url, sizeof perfis[slot].url, "%s", url);
+    nvs_handle_t h;
+    bool salvo = false;
+    if (nvs_open("orbit", NVS_READWRITE, &h) == ESP_OK) {
+        salvo = nvs_set_blob(h, "rede_v1", perfis, sizeof perfis) == ESP_OK &&
+                nvs_commit(h) == ESP_OK;
+        nvs_close(h);
+    }
+    if (salvo) {
+        memcpy(s_perfis, perfis, sizeof s_perfis);
+        s_mdns_ip[0] = 0;
+    }
+    return salvo;
 }
 
 bool orbit_definir_perfil_rede(unsigned slot, const char *ssid, const char *url)
@@ -894,20 +925,10 @@ bool orbit_definir_perfil_rede(unsigned slot, const char *ssid, const char *url)
         orbit_unlock();
         return false;
     }
-    perfil_rede_t perfis[ORBIT_PERFIS_REDE];
-    memcpy(perfis, s_perfis, sizeof perfis);
-    snprintf(perfis[slot].ssid, sizeof perfis[slot].ssid, "%s", ssid);
-    snprintf(perfis[slot].url, sizeof perfis[slot].url, "%s", url);
-    nvs_handle_t h;
-    bool salvo = false;
-    if (nvs_open("orbit", NVS_READWRITE, &h) == ESP_OK) {
-        salvo = nvs_set_blob(h, "rede_v1", perfis, sizeof perfis) == ESP_OK &&
-                nvs_commit(h) == ESP_OK;
-        nvs_close(h);
-    }
+    bool salvo = gravar_perfil_locked(slot, ssid, url);
     if (salvo) {
-        memcpy(s_perfis, perfis, sizeof s_perfis);
-        s_mdns_ip[0] = 0;
+        s_fixar_ssid[0] = 0;
+        s_url_auto[0] = 0;
     }
     orbit_unlock();
     return salvo;
@@ -1006,45 +1027,55 @@ static bool mdns_descobrir_orbit(char *ip_out, size_t ip_n)
 }
 #endif
 
-// O IP do PC muda a cada Wi-Fi. Sem endereço salvo para esta rede, procura o Orbit (orbit-pc.local)
-// na porta padrão; no máximo uma busca a cada 30 s.
-static bool procurar_orbit_sem_endereco(void)
+static bool na_rede(const char *ssid)
+{
+    char atual[33] = "";
+    if (!ssid[0] || !net_connected()) return false;
+    net_ssid(atual, sizeof atual);
+    return !strcmp(ssid, atual);
+}
+
+// Sem endereço nesta rede, procura na porta padrão; limita as buscas na mesma rede.
+static bool procurar_orbit_sem_endereco(const char *ssid)
 {
     static int64_t ultima_us;
+    static char ultima_ssid[33];
     int64_t agora = esp_timer_get_time();
-    if (ultima_us && agora - ultima_us < 30000000LL) return false;
+    if (!na_rede(ssid)) return false;
+    if (ultima_us && !strcmp(ultima_ssid, ssid) && agora - ultima_us < 30000000LL) return false;
     ultima_us = agora;
-    char ip[16] = "", ssid[33] = "";
-    if (!mdns_descobrir_orbit(ip, sizeof ip)) return false;
-    net_ssid(ssid, sizeof ssid);
+    snprintf(ultima_ssid, sizeof ultima_ssid, "%s", ssid);
+    char ip[16] = "";
+    if (!mdns_descobrir_orbit(ip, sizeof ip) || !na_rede(ssid)) return false;
     orbit_lock();
     snprintf(s_url_auto, sizeof s_url_auto, "http://%s:%d", ip, ORBIT_PORTA_PADRAO);
     snprintf(s_auto_ssid, sizeof s_auto_ssid, "%s", ssid);
+    snprintf(s_fixar_ssid, sizeof s_fixar_ssid, "%s", ssid);
     orbit_unlock();
-    s_fixar_descoberta = true;
     ESP_LOGI(TAG, "Orbit achado nesta rede: %s", ip);
     return true;
 }
 
-// O Orbit respondeu no endereço achado: grava na rede atual (ou num perfil livre) para o próximo
-// boot já começar certo. Com os dois perfis ocupados por outras redes, fica só na RAM.
-static void fixar_url_descoberta(const char *url)
+// Um resumo válido confirma o candidato, mas só na rede em que ele foi encontrado.
+static void fixar_url_descoberta(const char *ssid, const char *url)
 {
-    s_fixar_descoberta = false;
-    if (!url[0] || !net_connected()) return;
-    char ssid[33] = "";
-    net_ssid(ssid, sizeof ssid);
+    if (!url[0] || !na_rede(ssid)) return;
     orbit_lock();
-    bool perfis = s_perfis[0].ssid[0] || s_perfis[1].ssid[0];
+    if (strcmp(s_fixar_ssid, ssid) || !na_rede(ssid)) {
+        orbit_unlock();
+        return;
+    }
+    s_fixar_ssid[0] = 0;
     int slot = -1;
     for (int i = 0; i < ORBIT_PERFIS_REDE; i++)
-        if (s_perfis[i].ssid[0] && !strcmp(s_perfis[i].ssid, ssid)) slot = i;
+        if (!strcmp(s_perfis[i].ssid, ssid)) slot = i;
     for (int i = 0; slot < 0 && i < ORBIT_PERFIS_REDE; i++)
         if (!s_perfis[i].ssid[0]) slot = i;
+    // Só grava quando o endereço confirmado difere do perfil persistido.
+    bool salvo = slot >= 0 && strcmp(s_perfis[slot].url, url) &&
+                 gravar_perfil_locked((unsigned)slot, ssid, url);
     orbit_unlock();
-    if (!perfis) orbit_definir_acesso(url, NULL);
-    else if (slot < 0 || !ssid[0] || !orbit_definir_perfil_rede((unsigned)slot, ssid, url)) return;
-    ESP_LOGI(TAG, "endereço do Orbit salvo para a rede atual: %s", url);
+    if (salvo) ESP_LOGI(TAG, "endereço do Orbit salvo para a rede atual: %s", url);
 }
 
 static void consultar_tarefas(const char *url, const char *chave, http_sess_t *sess, char *etag, size_t etag_n, bool *paginado)
@@ -1266,25 +1297,28 @@ static void tarefa(void *arg)
     (void)arg;
     http_sess_t *sess = http_sess_open();
     char etag_sum[40] = "", etag_tasks[40] = "", etag_ag[40] = "", etag_msg[40] = "", etag_rev[40] = "";
-    char prev_url[160] = "";
+    char prev_url[160] = "", prev_ssid[33] = "";
     bool tasks_paginado = false;
     int falhas_rede = 0;
     int espera_s = 8;
 
     for (;;) {
-        char url[160], chave[96];
+        char url[160], chave[96], ssid[33] = "";
+        if (net_connected()) net_ssid(ssid, sizeof ssid);
         orbit_acesso(url, sizeof url, chave, sizeof chave);
-        if (!url[0]) {
-            if (chave[0] && net_connected() && procurar_orbit_sem_endereco()) continue;
-            vTaskDelay(pdMS_TO_TICKS(5000));
-            continue;
-        }
-        if (!net_connected()) {
+        if (!na_rede(ssid)) {
             espera_s = descanso_eco_ativo() ? 30 : 8;
             vTaskDelay(pdMS_TO_TICKS(2000));
             continue;
         }
-        if (strcmp(prev_url, url) != 0) {
+        if (!url[0]) {
+            if (chave[0] && procurar_orbit_sem_endereco(ssid)) continue;
+            vTaskDelay(pdMS_TO_TICKS(5000));
+            continue;
+        }
+        if (strcmp(prev_url, url) || strcmp(prev_ssid, ssid)) {
+            snprintf(prev_ssid, sizeof prev_ssid, "%s", ssid);
+            falhas_rede = 0;
             snprintf(prev_url, sizeof prev_url, "%s", url);
             etag_sum[0] = etag_tasks[0] = etag_ag[0] = etag_msg[0] = etag_rev[0] = 0;
             tasks_paginado = false;
@@ -1294,6 +1328,10 @@ static void tarefa(void *arg)
         char *resp = NULL;
         int st = http_request_psram_ex(rota, HTTP_METHOD_GET, chave, NULL, NULL, 0, 8000,
                                        &resp, ORBIT_MAX_BYTES + 1, etag_sum, novo_etag, sizeof novo_etag, sess);
+        if (!na_rede(ssid)) {
+            free(resp);
+            continue;
+        }
         s_ultimo_http = st;
         if (st == 304) {
             orbit_lock();
@@ -1303,7 +1341,6 @@ static void tarefa(void *arg)
             }
             orbit_unlock();
             falhas_rede = 0;
-            if (s_fixar_descoberta) fixar_url_descoberta(url);
             espera_s = descanso_eco_ativo() ? 45 : 8;
         } else if (st == 200 && resp) {
             orbit_resumo_t r;
@@ -1311,7 +1348,7 @@ static void tarefa(void *arg)
                 if (novo_etag[0]) snprintf(etag_sum, sizeof etag_sum, "%s", novo_etag);
                 guardar_resumo(&r, true, resp);
                 falhas_rede = 0;
-                if (s_fixar_descoberta) fixar_url_descoberta(url);
+                fixar_url_descoberta(ssid, url);
                 espera_s = descanso_eco_ativo() ? 45 : 8;
             } else {
                 etag_sum[0] = 0;
@@ -1322,18 +1359,25 @@ static void tarefa(void *arg)
             etag_sum[0] = 0;
             ESP_LOGW(TAG, "consulta falhou (http %d)", st);
             espera_s = descanso_eco_ativo() ? 60 : 12;
-            if (st <= 0) {
+            if (st <= 0 && !strncmp(url, "http://", 7)) {
                 if (++falhas_rede == 1 || (falhas_rede % 3) == 0) {
                     char descoberto[16] = "";
-                    if (mdns_descobrir_orbit(descoberto, sizeof descoberto)) {
+                    bool achou = mdns_descobrir_orbit(descoberto, sizeof descoberto);
+                    if (achou && na_rede(ssid)) {
                         orbit_lock();
-                        snprintf(s_mdns_ip, sizeof s_mdns_ip, "%s", descoberto);
+                        char candidata[sizeof url];
+                        aplicar_fallback_ip(url, descoberto, candidata, sizeof candidata);
+                        if (strcmp(candidata, url)) {
+                            snprintf(s_mdns_ip, sizeof s_mdns_ip, "%s", descoberto);
+                            snprintf(s_mdns_ssid, sizeof s_mdns_ssid, "%s", ssid);
+                            snprintf(s_fixar_ssid, sizeof s_fixar_ssid, "%s", ssid);
+                        }
                         orbit_unlock();
-                        s_fixar_descoberta = true;
                         ESP_LOGI(TAG, "mDNS orbit-pc.local -> %s", descoberto);
                     } else {
                         orbit_lock();
-                        s_mdns_ip[0] = 0;
+                        if (!strcmp(s_mdns_ssid, ssid)) s_mdns_ip[0] = 0;
+                        if (!strcmp(s_fixar_ssid, ssid)) s_fixar_ssid[0] = 0;
                         orbit_unlock();
                     }
                 }
