@@ -28,6 +28,7 @@
 #include "esp_app_desc.h"
 #include "esp_lcd_touch.h"
 #include "esp_lv_adapter_input.h"
+#include "driver/gpio.h"
 
 static const char *TAG = "settings";
 
@@ -106,6 +107,20 @@ static esp_err_t touch_read_rotated(esp_lcd_touch_handle_t tp, esp_lcd_touch_poi
     return ESP_OK;
 }
 
+// O CST9217 mantém INT em nível baixo até alguém ler os dados. O adaptador só lê quando a ISR
+// sinaliza (borda); se uma leitura falha ou a borda se perde, INT fica preso em baixo, nenhuma
+// borda nova chega e o toque morre até reiniciar. Este vigia reaciona a leitura enquanto INT
+// estiver em baixo.
+static lv_indev_t *s_touch_indev;
+
+static void touch_int_vigia(lv_timer_t *t)
+{
+    (void)t;
+    if (s_touch_indev && gpio_get_level(BSP_LCD_TOUCH_INT) == 0) {
+        esp_lv_adapter_touch_notify_interrupt(s_touch_indev);
+    }
+}
+
 static void touch_hook(void)
 {
     if (s_touch_hooked) return;
@@ -116,6 +131,10 @@ static void touch_hook(void)
         err = esp_lv_adapter_set_touch_callbacks(indev, &cbs);
     }
     s_touch_hooked = err == ESP_OK;
+    if (s_touch_hooked) {
+        s_touch_indev = indev;
+        lv_timer_create(touch_int_vigia, 50, NULL);
+    }
     ESP_LOGI(TAG, "toque: custom_touch_read %s", esp_err_to_name(err));
 }
 

@@ -87,6 +87,7 @@ int http_request_psram_ex(const char *url, esp_http_client_method_t method,
         else esp_http_client_delete_header(c, "If-None-Match");
 
         int status = -1;
+        bool sobrou = false;  // corpo não lido até o fim
         if (esp_http_client_open(c, body ? body_len : 0) == ESP_OK) {
             bool wr_ok = true;
             if (body && body_len > 0) {
@@ -113,12 +114,22 @@ int http_request_psram_ex(const char *url, esp_http_client_method_t method,
                         }
                         buf[len] = '\0';
                         *out_buf = buf;
+                        sobrou = len + 1 >= max_buf;
+                    } else {
+                        sobrou = true;
                     }
                 } else {
                     char drain[64];
                     while (esp_http_client_read(c, drain, sizeof drain) > 0) {}
                 }
-                if (!sess) esp_http_client_cleanup(c);
+                // Corpo maior que max_buf (ou sem memória): o resto ficou no socket e corromperia a
+                // próxima resposta da conexão reaproveitada.
+                if (sess && sobrou) {
+                    esp_http_client_cleanup(c);
+                    sess->c = NULL;
+                } else if (!sess) {
+                    esp_http_client_cleanup(c);
+                }
                 return status;
             }
         }
