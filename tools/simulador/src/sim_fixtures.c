@@ -84,17 +84,45 @@ static char *json_agenda_hub(void)
                "{\"time\":\"15:30\",\"title\":\"Reunião ESP32\"},{\"time\":\"18:00\",\"title\":\"Academia\"}]}");
 }
 
+static volatile LONG s_http_seq;
+
 // Rotas /api/device/* do Orbit de verdade: usa o curl do MSYS2 (só no simulador).
 static int http_real(const char *url, int post, const char *bearer, const char *body, char **out)
 {
+    char tmp_path[MAX_PATH] = "";
+    char body_arg[MAX_PATH + 32] = "";
+    if (body) {
+        char tmp_dir[MAX_PATH];
+        DWORD td = GetTempPathA(sizeof tmp_dir, tmp_dir);
+        if (td == 0 || td >= sizeof tmp_dir) snprintf(tmp_dir, sizeof tmp_dir, ".");
+        LONG seq = InterlockedIncrement(&s_http_seq);
+        snprintf(tmp_path, sizeof tmp_path, "%sbento_http_%lu_%ld.json",
+                 tmp_dir, (unsigned long)GetCurrentProcessId(), (long)seq);
+        FILE *f = fopen(tmp_path, "wb");
+        if (!f) return -1;
+        size_t len = strlen(body);
+        size_t wr = len ? fwrite(body, 1, len, f) : 0;
+        fclose(f);
+        if (wr != len) {
+            DeleteFileA(tmp_path);
+            return -1;
+        }
+        snprintf(body_arg, sizeof body_arg, "--data-binary \"@%s\"", tmp_path);
+    }
     char cmd[1024];
-    snprintf(cmd, sizeof cmd, "curl -s -m 4 -X %s -H \"Authorization: Bearer %s\" -H \"Content-Type: application/json\" %s%s%s -i \"%s\"",
-             post ? "POST" : "GET", bearer ? bearer : "", body ? "-d '" : "", body ? body : "", body ? "'" : "", url);
+    snprintf(cmd, sizeof cmd,
+             "curl -s -m 4 -X %s -H \"Authorization: Bearer %s\" -H \"Content-Type: application/json\" %s -i \"%s\"",
+             post ? "POST" : "GET", bearer ? bearer : "", body_arg, url);
     FILE *p = _popen(cmd, "r");
-    if (!p) return -1;
+    if (!p) {
+        if (tmp_path[0]) DeleteFileA(tmp_path);
+        return -1;
+    }
     char *buf = calloc(1, 8192);
-    size_t n = fread(buf, 1, 8191, p);
+    size_t n = buf ? fread(buf, 1, 8191, p) : 0;
     _pclose(p);
+    if (tmp_path[0]) DeleteFileA(tmp_path);
+    if (!buf) return -1;
     buf[n] = 0;
     int st = strncmp(buf, "HTTP/", 5) == 0 ? atoi(buf + 9) : -1;
     char *corpo = strstr(buf, "\n\n");  // _popen em modo texto troca CRLF por LF

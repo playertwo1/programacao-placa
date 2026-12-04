@@ -71,7 +71,14 @@ bool orbit_tarefas_ler_pagina(const char *json, orbit_tarefas_t *acc, bool *tem_
 bool orbit_tarefas_ler(const char *json, orbit_tarefas_t *saida);
 orbit_estado_t orbit_tarefas_obter(orbit_tarefas_t *saida, time_t *recebido_em);
 bool orbit_tarefas_injetar(const char *json);
-// Conclui/adia/cria no Orbit (rede em tarefa própria). A lista local muda já, o Orbit confirma na próxima consulta.
+// Conclui/adia/cria no Orbit (rede em tarefa própria).
+// O resultado é da última ação (concluir/adiar) no Orbit; no máximo uma requisição de edição em voo.
+typedef enum {
+    ORBIT_TAREFA_SEM_ACAO, ORBIT_TAREFA_ENVIANDO, ORBIT_TAREFA_CONFIRMADA,
+    ORBIT_TAREFA_NAO_CONFIRMADA
+} orbit_tarefa_envio_t;
+orbit_tarefa_envio_t orbit_tarefa_envio(void);
+// Concluir/adia só mudam a lista local após HTTP 200 ou 201; timeout não comprova que o Orbit não gravou.
 void orbit_tarefa_concluir(uint32_t id);
 void orbit_tarefa_adiar(uint32_t id, bool amanha, const char *hhmm);
 void orbit_tarefa_criar(const char *titulo, const char *hora_hhmm, bool amanha, const char *alarme_hhmm);
