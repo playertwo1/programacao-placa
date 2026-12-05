@@ -17,6 +17,7 @@ int casa_ui_cena(void);  // 0..7 da cena atual (harness e simulador)
 // Monta a Casa Viva dentro da tela inicial do produto Programação (NAV_DESCANSO).
 void casa_ui_embutir(lv_obj_t *pai);
 void casa_ui_tick(void);
+void casa_ui_definir_intervalo(int ms);  // intervalo mínimo entre quadros animados
 bool casa_ui_atencao_ativa(void);
 void casa_ui_tocar_morador(int i);
 void casa_ui_tocar_janela(void);

@@ -81,12 +81,46 @@ static int32_t touch_clamp(int32_t v)
     return v < 0 ? 0 : (v > n - 1 ? n - 1 : v);
 }
 
+// Diagnóstico do toque (harness "!toque"). Escritos no task do LVGL.
+static volatile bool s_touch_pressionado;
+static volatile uint32_t s_touch_leituras, s_touch_erros, s_touch_vigia_irq, s_touch_acks;
+static volatile int64_t s_touch_ultima_us, s_touch_ultimo_toque_us;
+static volatile esp_err_t s_touch_ultimo_err;
+
+static esp_lcd_touch_handle_t s_tp;
+
+// O CST9217 só gera o próximo quadro (e a próxima borda em INT) depois que o host confirma o atual
+// gravando 0xAB em 0xD000. O driver da Waveshare lê e nunca confirma: às vezes o chip segue mesmo
+// assim, às vezes fica preso no último quadro (em geral o da soltura), INT para e o toque morre até
+// reiniciar. Confirmamos todo quadro válido (ACK 0xAB no byte 6).
+static void touch_ack(esp_lcd_touch_handle_t tp)
+{
+    const uint8_t ack[2] = {0x00, 0xAB};
+    if (esp_lcd_panel_io_tx_param(tp->io, 0xD0, ack, sizeof ack) == ESP_OK) s_touch_acks++;
+}
+
 static esp_err_t touch_read_rotated(esp_lcd_touch_handle_t tp, esp_lcd_touch_point_data_t *pts,
                                     uint8_t *count, uint8_t max_count, void *user_ctx)
 {
     (void)user_ctx;
-    esp_lcd_touch_read_data(tp);
+    s_tp = tp;
+    s_touch_leituras++;
+    s_touch_ultima_us = esp_timer_get_time();
+    esp_err_t lido = esp_lcd_touch_read_data(tp);
     esp_err_t ret = esp_lcd_touch_get_data(tp, pts, count, max_count);
+    if (lido == ESP_OK) {
+        touch_ack(tp);
+    } else {
+        // INVALID_RESPONSE = nenhum quadro pronto (normal sem dedo); ESP_FAIL = I2C. Os pontos do driver
+        // seriam os da leitura anterior: repassá-los deixaria o dedo "preso" na tela.
+        s_touch_erros++;
+        s_touch_ultimo_err = lido;
+        *count = 0;
+        ret = ESP_OK;
+    }
+    if (ret != ESP_OK) *count = 0;
+    s_touch_pressionado = *count > 0;
+    if (*count > 0) s_touch_ultimo_toque_us = s_touch_ultima_us;
     if (ret != ESP_OK) return ret;
 
     const int32_t n = BSP_LCD_H_RES;
@@ -107,18 +141,51 @@ static esp_err_t touch_read_rotated(esp_lcd_touch_handle_t tp, esp_lcd_touch_poi
     return ESP_OK;
 }
 
-// O CST9217 mantém INT em nível baixo até alguém ler os dados. O adaptador só lê quando a ISR
-// sinaliza (borda); se uma leitura falha ou a borda se perde, INT fica preso em baixo, nenhuma
-// borda nova chega e o toque morre até reiniciar. Este vigia reaciona a leitura enquanto INT
-// estiver em baixo.
+// No modo IRQ o adaptador só lê o chip quando a ISR sinaliza uma borda em INT e repete o último
+// estado entre leituras. O vigia força uma leitura enquanto INT estiver em baixo, enquanto o último
+// estado lido for "pressionado" (até ler a soltura) e, por segurança, a cada 2 s sem leitura, para
+// confirmar um quadro que tenha ficado pendente.
 static lv_indev_t *s_touch_indev;
+#define TOUCH_LEITURA_SEGURANCA_US (2 * 1000 * 1000)
 
 static void touch_int_vigia(lv_timer_t *t)
 {
     (void)t;
-    if (s_touch_indev && gpio_get_level(BSP_LCD_TOUCH_INT) == 0) {
+    if (!s_touch_indev) return;
+    bool parado = esp_timer_get_time() - s_touch_ultima_us > TOUCH_LEITURA_SEGURANCA_US;
+    if (parado || s_touch_pressionado || gpio_get_level(BSP_LCD_TOUCH_INT) == 0) {
+        s_touch_vigia_irq++;
         esp_lv_adapter_touch_notify_interrupt(s_touch_indev);
     }
+}
+
+// Leitura crua de 0xD000 (diagnóstico). acao: 0 = só lê, 1 = manda 0xD109 antes, 2 = manda ACK depois.
+void settings_touch_raw(char *out, size_t n, int acao)
+{
+    if (!s_tp) { snprintf(out, n, "sem handle"); return; }
+    esp_err_t e1 = ESP_OK, e2, e3 = ESP_OK;
+    if (acao == 1) { uint8_t v = 0x09; e1 = esp_lcd_panel_io_tx_param(s_tp->io, 0xD1, &v, 1); vTaskDelay(pdMS_TO_TICKS(20)); }
+    uint8_t r = 0x00, d[10] = {0};
+    e2 = esp_lcd_panel_io_tx_param(s_tp->io, 0xD0, &r, 1);
+    vTaskDelay(pdMS_TO_TICKS(2));
+    if (e2 == ESP_OK) e2 = esp_lcd_panel_io_rx_param(s_tp->io, -1, d, sizeof d);
+    if (acao == 2) { uint8_t a[2] = {0x00, 0xAB}; e3 = esp_lcd_panel_io_tx_param(s_tp->io, 0xD0, a, 2); }
+    snprintf(out, n, "e1=%s e2=%s e3=%s int=%d d=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",
+             esp_err_to_name(e1), esp_err_to_name(e2), esp_err_to_name(e3), gpio_get_level(BSP_LCD_TOUCH_INT),
+             d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9]);
+}
+
+void settings_touch_diag(char *out, size_t n)
+{
+    int64_t agora = esp_timer_get_time();
+    snprintf(out, n, "int=%d pressionado=%d acks=%lu leituras=%lu erros=%lu ultimo_err=%s vigia=%lu "
+                     "ultima_leitura_ms=%lld ultimo_toque_ms=%lld indev=%d",
+             gpio_get_level(BSP_LCD_TOUCH_INT), s_touch_pressionado ? 1 : 0, (unsigned long)s_touch_acks,
+             (unsigned long)s_touch_leituras, (unsigned long)s_touch_erros,
+             esp_err_to_name(s_touch_ultimo_err), (unsigned long)s_touch_vigia_irq,
+             s_touch_ultima_us ? (long long)((agora - s_touch_ultima_us) / 1000) : -1LL,
+             s_touch_ultimo_toque_us ? (long long)((agora - s_touch_ultimo_toque_us) / 1000) : -1LL,
+             s_touch_indev ? (int)lv_indev_get_state(s_touch_indev) : -1);
 }
 
 static void touch_hook(void)

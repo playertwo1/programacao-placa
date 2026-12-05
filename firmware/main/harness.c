@@ -35,7 +35,7 @@
 #include "extras.h"
 #include "fonts.h"
 #ifndef CONFIG_APP_TRABALHO
-#include "casa_ui.h"
+#include "habblaud.h"
 #include "habitat.h"
 #include "hub.h"
 #include "historico_agentes.h"
@@ -311,6 +311,14 @@ static void handle_line(const char *line)
                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     } else if (strcmp(line, "snap") == 0) {
         cmd_snap();
+    } else if (strncmp(line, "toque raw", 9) == 0) {
+        char d[200];
+        settings_touch_raw(d, sizeof d, line[9] == ' ' ? atoi(line + 10) : 0);
+        usj_printf("OK toque raw %s\n", d);
+    } else if (strcmp(line, "toque") == 0) {
+        char d[256];
+        settings_touch_diag(d, sizeof d);
+        usj_printf("OK toque %s\n", d);
     } else if (strcmp(line, "lock") == 0) {
         int64_t t0 = esp_timer_get_time();
         if (esp_lv_adapter_lock(3000) == ESP_OK) {
@@ -717,83 +725,29 @@ static void handle_line(const char *line)
         usj_printf("OK orbit url=%s\n", url);
 #endif
 #ifndef CONFIG_APP_TRABALHO
-    } else if (strncmp(line, "habitat set ", 12) == 0) {
-        // "habitat set URL CHAVE": fixa o endereço e a chave do Agent Habitat. A chave não é impressa.
-        const char *args = line + 12;
+    } else if (strncmp(line, "habblaud set ", 13) == 0) {
+        // "habblaud set URL CHAVE": endereço da ponte (tools/habblaud_ponte) e a chave. A chave não é impressa.
+        const char *args = line + 13;
         const char *sp = strchr(args, ' ');
         char url[160] = "", chave[96] = "";
         if (!sp || sp == args) {
-            usj_printf("ERR habitat_set_args\n");
+            usj_printf("ERR habblaud_set_args\n");
         } else {
             size_t n = (size_t)(sp - args);
             if (n >= sizeof(url)) n = sizeof(url) - 1;
             memcpy(url, args, n);
             url[n] = 0;
             strlcpy(chave, sp + 1, sizeof(chave));
-            habitat_definir_acesso(url, chave[0] ? chave : NULL);
-            usj_printf("OK habitat set url=%s (chave omitida)\n", url);
+            habblaud_definir_acesso(url, chave[0] ? chave : NULL);
+            usj_printf("OK habblaud set url=%s (chave omitida)\n", url);
         }
-    } else if (strcmp(line, "habitat url") == 0) {
+    } else if (strcmp(line, "habblaud") == 0) {
         char url[160];
-        habitat_obter_url(url, sizeof(url));
-        usj_printf("OK habitat url=%s\n", url);
-    } else if (strncmp(line, "habitat cena ", 13) == 0) {
-        const char *c = line + 13;
-        if ((c[0] != '0' && c[0] != '1') || (c[1] != '0' && c[1] != '1') ||
-            (c[2] != '0' && c[2] != '1') || c[3] != '\0') {
-            usj_printf("ERR habitat_cena_args\n");
-        } else {
-            time_t agora = time(NULL);
-            if (agora < 1700000000) agora = 1796233320;
-            struct tm g;
-            gmtime_r(&agora, &g);
-            char iso[24], json[384];
-            strftime(iso, sizeof iso, "%Y-%m-%dT%H:%M:%SZ", &g);
-            snprintf(json, sizeof json,
-                     "{\"schema\":1,\"generatedAt\":\"%s\",\"agents\":{"
-                     "\"claude\":{\"working\":%s,\"attention\":false,\"lastDoneAt\":null,\"hooks\":true},"
-                     "\"codex\":{\"working\":%s,\"attention\":false,\"lastDoneAt\":null,\"hooks\":true},"
-                     "\"antigravity\":{\"working\":%s,\"attention\":false,\"lastDoneAt\":null,\"hooks\":true}}}",
-                     iso, c[0] == '1' ? "true" : "false", c[1] == '1' ? "true" : "false",
-                     c[2] == '1' ? "true" : "false");
-            bool ok = habitat_injetar(json);
-            bsp_display_lock(-1);
-            casa_ui_tick();
-            int cena_atual = casa_ui_cena();
-            bsp_display_unlock();
-            char out_s[4];
-            casa_cena_nome(cena_atual, out_s);
-            usj_printf("%s habitat cena=%s casa=%s (%d)\n", ok ? "OK" : "ERR", c, out_s, cena_atual);
-        }
-    } else if (strncmp(line, "casa morador ", 13) == 0) {
-        int ag = -1;
-        char id[24] = "";
-        if (sscanf(line + 13, "%d %23s", &ag, id) == 2 && ag >= 0 && ag < HAB_N) {
-            habitat_definir_morador(ag, id);
-            char gravado[24] = "";
-            habitat_obter_morador(ag, gravado, sizeof gravado);
-            bsp_display_lock(-1);
-            casa_ui_tick();
-            bsp_display_unlock();
-            usj_printf("OK casa morador=%d id=%s\n", ag, gravado);
-        } else {
-            usj_printf("ERR casa_morador_args\n");
-        }
-    } else if (strncmp(line, "casa tema ", 10) == 0) {
-        int tm = atoi(line + 10);
-        habitat_definir_tema(tm);
-        bsp_display_lock(-1);
-        casa_ui_tick();
-        bsp_display_unlock();
-        usj_printf("OK casa tema=%d\n", habitat_obter_tema());
-    } else if (strcmp(line, "casa bench") == 0) {
-        uint32_t fps10 = 0, diram = 0, psram = 0;
-        bsp_display_lock(-1);
-        casa_ui_medir_fps(&fps10, &diram, &psram);
-        bsp_display_unlock();
-        usj_printf("OK casa bench fps=%u.%u diram_livre=%u psram_livre=%u\n",
-                   (unsigned)(fps10 / 10), (unsigned)(fps10 % 10),
-                   (unsigned)diram, (unsigned)psram);
+        habblaud_obter_url(url, sizeof(url));
+        habblaud_saude_t hs;
+        habblaud_saude_obter(&hs);
+        usj_printf("OK habblaud url=%s chave=%d ao_vivo=%d http=%d quadros=%lu\n", url, hs.tem_chave ? 1 : 0,
+                   hs.ao_vivo ? 1 : 0, hs.ultimo_http, (unsigned long)hs.quadros);
 #endif
     } else if (strncmp(line, "wifi set ", 9) == 0) {
         // "wifi set SSID<TAB>SENHA": cadastra e conecta. A senha nunca é impressa nem registrada no log.
@@ -1143,7 +1097,7 @@ static void handle_line(const char *line)
             strcmp(m, "needs_you_private") == 0 || strcmp(m, "needs_you_pc_only") == 0 ||
             strcmp(m, "agentes") == 0 || strcmp(m, "agenda") == 0 || strcmp(m, "agent_turn") == 0 || strcmp(m, "agent_approve") == 0 ||
             strcmp(m, "pair") == 0 || strcmp(m, "notif") == 0 ||
-            strcmp(m, "settings") == 0 || strcmp(m, "saude") == 0 || strcmp(m, "galeria") == 0) {
+            strcmp(m, "settings") == 0 || strcmp(m, "saude") == 0) {
             bsp_display_lock(-1);
             fechar_telas_de_previa();
             if (strcmp(m, "sd_info") == 0) sdcard_ui_open();
@@ -1161,9 +1115,7 @@ static void handle_line(const char *line)
             else if (strcmp(m, "agent_approve") == 0) hub_agent_ui_preview(true, true);
             else if (strcmp(m, "pair") == 0) hub_pair_ui_open();
 #endif
-#ifdef CONFIG_APP_PROGRAMACAO
-            else if (strcmp(m, "galeria") == 0) casa_ui_galeria_abrir();
-#elif !defined(CONFIG_APP_TRABALHO)
+#if !defined(CONFIG_APP_TRABALHO) && !defined(CONFIG_APP_PROGRAMACAO)
             else if (strcmp(m, "agenda") == 0) agenda_ui_open();
 #endif
             else if (strcmp(m, "notif") == 0) notif_ui_set_preview();

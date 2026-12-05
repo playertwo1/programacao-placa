@@ -44,6 +44,10 @@ static bool s_embutida;
 static int64_t s_ultimo_tick_ms;
 static casa_artes_estado_t s_ultimo_est;
 static bool s_quadro_estatico_ok;
+static int s_anim_ms = 100;  // intervalo mínimo entre quadros animados
+static int64_t s_ultimo_quadro_ms;
+
+void casa_ui_definir_intervalo(int ms) { s_anim_ms = ms < 50 ? 50 : ms; }
 static lv_obj_t *s_gal_painel;
 
 static int lerp(int a, int b, int64_t t, int64_t dur)
@@ -321,7 +325,9 @@ void casa_ui_tick(void)
                 break;
             }
         }
-        if (animando || !s_quadro_estatico_ok || memcmp(&est, &s_ultimo_est, sizeof est) != 0) {
+        bool mudou = !s_quadro_estatico_ok || memcmp(&est, &s_ultimo_est, sizeof est) != 0;
+        if (mudou || (animando && agora - s_ultimo_quadro_ms >= s_anim_ms)) {
+            s_ultimo_quadro_ms = agora;
             if (casa_artes_desenhar(&est, agora)) {
                 lv_obj_invalidate(s_img);
                 s_ultimo_est = est;

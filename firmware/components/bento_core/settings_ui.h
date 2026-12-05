@@ -1,4 +1,5 @@
 #pragma once
+#include <stddef.h>
 #include <stdbool.h>
 
 #ifdef __cplusplus
@@ -24,6 +25,10 @@ int settings_get_brightness(void);
 settings_charger_pos_t settings_get_charger_pos(void);
 void settings_set_charger_pos(settings_charger_pos_t pos);
 void settings_apply_rotation(void);
+
+// Estado do toque para diagnostico (harness "!toque").
+void settings_touch_diag(char *out, size_t n);
+void settings_touch_raw(char *out, size_t n, int acao);
 
 #ifdef __cplusplus
 }

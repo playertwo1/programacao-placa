@@ -41,7 +41,7 @@ static inline bool agenda_poll_due(int64_t t, char *s, size_t n, int64_t *o) { (
 #include "hub.h"
 #include "habitat.h"
 #include "mqtt_link.h"
-#include "casa_ui.h"
+#include "habblaud.h"
 #else
 static inline void hub_init(void) {}
 static inline void hub_tick_lvgl(void) {}
@@ -52,9 +52,7 @@ static inline bool hub_animacao_ativa(void) { return false; }
 static inline bool hub_contar_trabalhando(unsigned c[3]) { (void)c; return false; }
 static inline lv_obj_t *hub_faixa_agentes(lv_obj_t *p, int x, int y, int w) { (void)p; (void)x; (void)y; (void)w; return NULL; }
 static inline void hub_atualizar_faixa(lv_obj_t *f) { (void)f; }
-static inline void casa_ui_tick(void) {}
-static inline bool casa_ui_atencao_ativa(void) { return false; }
-static inline void casa_ui_embutir(lv_obj_t *p) { (void)p; }
+static inline void habblaud_ui_tick(void) {}
 #endif
 #ifndef CONFIG_APP_PROGRAMACAO
 #include "orbit.h"
@@ -905,7 +903,7 @@ static void refresh_ui(lv_timer_t *t)
         poll_alerts_1s(now_us);
 #endif
         hub_tick_lvgl();
-        casa_ui_tick();
+        habblaud_ui_tick();
         notif_ui_tick_lvgl();
     }
 #if !defined(CONFIG_APP_TRABALHO) && !defined(CONFIG_APP_PROGRAMACAO)
@@ -1004,7 +1002,7 @@ static void refresh_ui(lv_timer_t *t)
 #endif
         // d02: pedido pendente (P2 ou Habitat) acende a dica da esquerda em ambar.
         static int8_t s_hint_amber = -1;
-        int8_t amber = (hub_pedido_pendente() || casa_ui_atencao_ativa()) ? 1 : 0;
+        int8_t amber = hub_pedido_pendente() ? 1 : 0;
         if (amber != s_hint_amber) {
             s_hint_amber = amber;
             lv_obj_set_style_bg_color(s_hint_l, lv_color_hex(amber ? COL_AMBER : COL_MUTED), 0);
@@ -1235,7 +1233,7 @@ static void build_idle_view(lv_obj_t *scr)
     s_date = NULL;
     s_weather_lbl = NULL;
 
-    casa_ui_embutir(s_idle_view);
+    habblaud_ui_embutir(s_idle_view);
 #else
     lv_obj_set_size(s_wifi_btn, 128, 80);
     lv_obj_set_pos(s_wifi_btn, 0, 0);
@@ -1808,7 +1806,7 @@ void app_main(void)
     orbit_iniciar();
 #endif
 #ifndef CONFIG_APP_TRABALHO
-    habitat_iniciar();  // cache-habitat (desatualizado até chegar resumo novo)
+    habblaud_iniciar();  // escritório do Habblaud: o PC desenha, a placa exibe
 #endif
 #if !defined(CONFIG_APP_TRABALHO) && !defined(CONFIG_APP_PROGRAMACAO)
     s_has_ai = ai_start();  // Trabalho e Programação não têm voz (D7)

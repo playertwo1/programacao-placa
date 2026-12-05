@@ -16,7 +16,6 @@
 #include "orbit.h"
 #include "trabalho_ui.h"
 #else
-#include "casa_ui.h"
 #include "habitat.h"
 #include "historico_agentes.h"
 #include "hub.h"
@@ -28,8 +27,6 @@ static void fechar_antes(void)
 #ifndef CONFIG_APP_TRABALHO
     hub_jobs_fechar();
     hist_ag_fechar();
-    casa_ui_galeria_fechar();
-    if (casa_ui_is_open()) casa_ui_close();
     if (hub_usage_ui_is_open()) hub_usage_ui_close();
     if (hub_agent_ui_is_open()) hub_agent_ui_close();
     if (hub_pair_ui_is_open()) hub_pair_ui_close();
@@ -202,15 +199,6 @@ static void saude_linhas(char *sub, size_t ns, char t[3][48], char d[3][96], uin
         }
     }
 }
-static int tema_casa(int novo_tema)
-{
-    if (novo_tema >= 0 && novo_tema <= 3) {
-        habitat_definir_tema(novo_tema);
-        casa_ui_tick();
-    }
-    return habitat_obter_tema();
-}
-static void abrir_galeria_casa(void) { casa_ui_galeria_abrir(); }
 #endif
 
 #ifdef CONFIG_APP_TRABALHO
@@ -298,8 +286,6 @@ static const produto_ganchos_t k_ganchos = {
 #endif
 #ifdef CONFIG_APP_PROGRAMACAO
     .saude = saude_linhas,
-    .tema_casa = tema_casa,
-    .abrir_galeria_casa = abrir_galeria_casa,
 #elif defined(CONFIG_APP_TRABALHO)
     .saude = trabalho_saude_linhas,
 #endif
