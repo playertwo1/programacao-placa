@@ -48,9 +48,7 @@ static lv_obj_t *s_vol_lbl = NULL;
 static lv_obj_t *s_bri_lbl = NULL;
 static lv_obj_t *s_con_panel = NULL;
 static lv_obj_t *s_sobre_panel = NULL;
-static lv_obj_t *s_tema_panel = NULL;
 static lv_obj_t *s_troca_panel = NULL;
-static lv_obj_t *s_tema_btns[4] = {0};
 static lv_timer_t *s_con_timer = NULL;
 static lv_timer_t *s_sobre_timer = NULL;
 static lv_obj_t *s_con_lbl[7] = {0};   // [0] resumo; [1..3] títulos; [4..6] detalhes
@@ -95,8 +93,12 @@ static esp_lcd_touch_handle_t s_tp;
 // reiniciar. Confirmamos todo quadro válido (ACK 0xAB no byte 6).
 static void touch_ack(esp_lcd_touch_handle_t tp)
 {
+#ifdef SIMULADOR
+    (void)tp;
+#else
     const uint8_t ack[2] = {0x00, 0xAB};
     if (esp_lcd_panel_io_tx_param(tp->io, 0xD0, ack, sizeof ack) == ESP_OK) s_touch_acks++;
+#endif
 }
 
 static esp_err_t touch_read_rotated(esp_lcd_touch_handle_t tp, esp_lcd_touch_point_data_t *pts,
@@ -148,6 +150,7 @@ static esp_err_t touch_read_rotated(esp_lcd_touch_handle_t tp, esp_lcd_touch_poi
 static lv_indev_t *s_touch_indev;
 #define TOUCH_LEITURA_SEGURANCA_US (2 * 1000 * 1000)
 
+#ifndef SIMULADOR  // o simulador não tem o chip de toque nem o pino INT
 static void touch_int_vigia(lv_timer_t *t)
 {
     (void)t;
@@ -187,6 +190,10 @@ void settings_touch_diag(char *out, size_t n)
              s_touch_ultimo_toque_us ? (long long)((agora - s_touch_ultimo_toque_us) / 1000) : -1LL,
              s_touch_indev ? (int)lv_indev_get_state(s_touch_indev) : -1);
 }
+#else
+void settings_touch_raw(char *out, size_t n, int acao) { (void)acao; snprintf(out, n, "simulador"); }
+void settings_touch_diag(char *out, size_t n) { snprintf(out, n, "simulador"); }
+#endif
 
 static void touch_hook(void)
 {
@@ -200,7 +207,9 @@ static void touch_hook(void)
     s_touch_hooked = err == ESP_OK;
     if (s_touch_hooked) {
         s_touch_indev = indev;
+#ifndef SIMULADOR
         lv_timer_create(touch_int_vigia, 50, NULL);
+#endif
     }
     ESP_LOGI(TAG, "toque: custom_touch_read %s", esp_err_to_name(err));
 }
@@ -325,7 +334,6 @@ static void cat_voltar(void);
 #endif
 static void con_voltar(void);
 static void sobre_voltar(void);
-static void tema_voltar(void);
 static void troca_voltar(void);
 static void on_sd(lv_event_t *e);
 
@@ -786,56 +794,6 @@ static void open_sobre_panel(void)
     nav_push_back(sobre_voltar);
 }
 
-// ---------- Tema da Casa Viva (Programação) ----------
-
-static void close_tema_panel(void)
-{
-    nav_pop_back(tema_voltar);
-    if (s_tema_panel) lv_obj_delete(s_tema_panel);
-    s_tema_panel = NULL;
-    memset(s_tema_btns, 0, sizeof s_tema_btns);
-}
-
-static void tema_voltar(void) { close_tema_panel(); }
-
-static void atualizar_tema_botoes(void)
-{
-    int cur = produto()->tema_casa ? produto()->tema_casa(-1) : 0;
-    for (int i = 0; i < 4; i++) {
-        if (!s_tema_btns[i]) continue;
-        bool sel = (i == cur);
-        lv_obj_set_style_border_color(s_tema_btns[i], lv_color_hex(sel ? COL_AMBER : COL_DIVIDER), 0);
-        lv_obj_t *lbl = lv_obj_get_child(s_tema_btns[i], 0);
-        if (lbl) lv_obj_set_style_text_color(lbl, lv_color_hex(sel ? COL_AMBER : COL_IVORY), 0);
-    }
-}
-
-static void on_tema_click(lv_event_t *e)
-{
-    if (nav_gesture_consumed()) return;
-    int idx = (int)(intptr_t)lv_event_get_user_data(e);
-    if (produto()->tema_casa) produto()->tema_casa(idx);
-    atualizar_tema_botoes();
-    audio_beep();
-}
-
-static void open_tema_panel(void)
-{
-    close_tema_panel();
-    s_tema_panel = nova_tela("Tema da Casa", "Cenário da Casa Viva", NULL);
-    static const char *const k_temas[4] = {
-        "Cozy Cottage v2", "Cozy Cottage", "Jardim Japonês", "Vila Fantasia"
-    };
-    for (int i = 0; i < 4; i++) {
-        lv_obj_t *b = ui_button(s_tema_panel, 432, 72, 14, COL_SURFACE, COL_DIVIDER, 1,
-                                &font_inter_24, COL_IVORY, k_temas[i], on_tema_click, (void *)(intptr_t)i);
-        lv_obj_set_pos(b, 24, 130 + i * 82);
-        s_tema_btns[i] = b;
-    }
-    atualizar_tema_botoes();
-    nav_push_back(tema_voltar);
-}
-
 // ---------- Troca de firmware (F4.1) ----------
 
 static void close_troca_panel(void)
@@ -928,18 +886,15 @@ static void open_troca_panel(troca_alvo_t alvo)
 static void on_wifi(lv_event_t *e) { (void)e; if (nav_gesture_consumed()) return; if (produto()->abrir_wifi) produto()->abrir_wifi(); }
 static void on_con(lv_event_t *e) { (void)e; if (nav_gesture_consumed()) return; open_con_panel(); }
 static void on_pair(lv_event_t *e) { (void)e; if (nav_gesture_consumed()) return; if (produto()->parear) produto()->parear(); }
+#if !defined(CONFIG_APP_PROGRAMACAO) && !defined(CONFIG_APP_TRABALHO)
 static void on_char(lv_event_t *e)
 {
     (void)e;
     if (nav_gesture_consumed()) return;
-#ifdef CONFIG_APP_PROGRAMACAO
-    if (produto()->abrir_galeria_casa) produto()->abrir_galeria_casa();
-    else open_tema_panel();
-#else
     settings_ui_close();
     bento_showcase_open(&font_inter_24, &font_inter_20);
-#endif
 }
+#endif
 static void on_av(lv_event_t *e) { (void)e; if (nav_gesture_consumed()) return; open_av_panel(); }
 #if !defined(CONFIG_APP_PROGRAMACAO) && !defined(CONFIG_APP_TRABALHO)
 static void on_tasks(lv_event_t *e)
@@ -991,7 +946,7 @@ void settings_ui_open(void)
 #ifdef CONFIG_APP_PROGRAMACAO
     add_grid_btn(s_panel, 0, 0, "Wi-Fi e Portal", &font_inter_24, on_wifi);
     add_grid_btn(s_panel, 1, 0, "Saúde", &font_inter_24, on_con);
-    add_grid_btn(s_panel, 0, 1, "Habitat e Agentes", &font_inter_20, on_char);
+    add_grid_btn(s_panel, 0, 1, "Armazenamento", &font_inter_20, on_sd);
     add_grid_btn(s_panel, 1, 1, "Som e Tela", &font_inter_24, on_av);
     add_grid_btn(s_panel, 0, 2, "Pareamento", &font_inter_24, on_pair);
     add_grid_btn(s_panel, 1, 2, "Sobre", &font_inter_24, on_sobre);
@@ -1043,7 +998,6 @@ void settings_ui_close(void)
     close_av_panel();
     close_con_panel();
     close_sobre_panel();
-    close_tema_panel();
     close_troca_panel();
     nav_pop_back(settings_voltar);
     if (s_panel) lv_obj_delete(s_panel);
@@ -1059,5 +1013,5 @@ bool settings_ui_is_open(void)
            s_som_panel != NULL || s_cat_panel != NULL ||
 #endif
            s_con_panel != NULL ||
-           s_sobre_panel != NULL || s_tema_panel != NULL || s_troca_panel != NULL;
+           s_sobre_panel != NULL || s_troca_panel != NULL;
 }

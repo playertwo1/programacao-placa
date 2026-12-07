@@ -71,7 +71,7 @@ static char *load_file(const char *name, size_t max_len);
 static void recuperar_fat_sem_espaco(const char *label)
 {
     static const char *const nomes[] = {
-        "tasks", "alarms", "memory", "cache-orbit", "cache-habitat", "max-tracker",
+        "tasks", "alarms", "memory", "cache-orbit", "max-tracker",
     };
     enum { N_ARQS = sizeof(nomes) / sizeof(nomes[0]) };
     char *copias[N_ARQS] = {0};

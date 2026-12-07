@@ -236,6 +236,7 @@ int http_request_psram_ex(const char *url, esp_http_client_method_t m, const cha
 {
     (void)if_none_match; (void)sess;
     if (out_etag && out_etag_n) out_etag[0] = '\0';
+    if (out) *out = NULL;
     return http_request_psram(url, m, bearer, ctype, body, body_len, timeout_ms, out, max);
 }
 

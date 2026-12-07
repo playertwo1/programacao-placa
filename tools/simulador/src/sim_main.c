@@ -15,8 +15,6 @@
 #ifndef CONFIG_APP_TRABALHO
 #include "historico_agentes.h"
 #include "hub.h"
-#include "habitat.h"
-#include "casa_ui.h"
 #else
 static inline void hub_preview_agentes(int n) { (void)n; }
 static inline void hub_needs_you_preview(int n) { (void)n; }
@@ -105,6 +103,7 @@ static unsigned s_agentes = 0;
 static unsigned s_needs = 0;
 static unsigned s_orbit = 0;
 
+#ifndef CONFIG_APP_PROGRAMACAO
 // Fixtures do contrato orbit.summary (tools/fixtures/orbit_summary/). 0 = nunca recebeu.
 static const char *const k_orbit_fixtures[] = {
     "completo", "espera", "dia-vazio", "espera-zero", "parcial-sem-radar", "saude-com-falha",
@@ -174,6 +173,7 @@ static void orbit_mensagem_carregar(const char *nome)
     printf("%s orbit_msg %s\n", orbit_mensagem_injetar(json) ? "OK" : "ERR", nome);
     fflush(stdout);
 }
+#endif
 
 static void ajuda(void)
 {
@@ -429,65 +429,6 @@ static int orbit_teste(void)
 }
 #endif
 
-#ifndef CONFIG_APP_TRABALHO
-// Casa Viva: leitor do habitat.summary contra as fixtures e máquina de estados com um dia sintético.
-static int habitat_teste(void)
-{
-    static const char *const pastas[2] = {"../../tools/fixtures/habitat_summary", "../../tools/fixtures/habitat_summary/invalidos"};
-    int falhas = 0;
-    for (int v = 0; v < 2; v++) {
-        char padrao[260];
-        snprintf(padrao, sizeof padrao, "%s/*.json", pastas[v]);
-        WIN32_FIND_DATAA fd;
-        HANDLE h = FindFirstFileA(padrao, &fd);
-        if (h == INVALID_HANDLE_VALUE) { printf("ERR pasta %s\n", pastas[v]); return 1; }
-        do {
-            char caminho[300], json[2048];
-            snprintf(caminho, sizeof caminho, "%s/%s", pastas[v], fd.cFileName);
-            FILE *f = fopen(caminho, "rb");
-            if (!f) { falhas++; continue; }
-            size_t n = fread(json, 1, sizeof json - 1, f);
-            fclose(f);
-            json[n] = 0;
-            hab_resumo_t r;
-            bool aceito = habitat_ler(json, &r);
-            bool certo = v == 0 ? aceito : !aceito;
-            printf("%s %s %s\n", certo ? "OK  " : "FALHA", v == 0 ? "valido  " : "invalido", fd.cFileName);
-            falhas += !certo;
-        } while (FindNextFileA(h, &fd));
-        FindClose(h);
-    }
-    // Máquina: casa -> saindo -> trabalhando -> comemorando -> voltando -> casa; ausente não muda nada.
-    casa_morador_t m = {0};
-    struct { int64_t t; int trab; casa_fase_t esperado; } passos[] = {
-        {0, 0, CASA_EM_CASA}, {100, 1, CASA_SAINDO}, {1700, 1, CASA_TRABALHANDO}, {5000, HAB_AUSENTE, CASA_TRABALHANDO},
-        {6000, 0, CASA_COMEMORANDO}, {9100, 0, CASA_VOLTANDO}, {10700, 0, CASA_EM_CASA}};
-    for (unsigned i = 0; i < sizeof passos / sizeof passos[0]; i++) {
-        casa_passo(&m, passos[i].trab, HAB_AUSENTE, passos[i].t);
-        bool certo = m.fase == passos[i].esperado;
-        printf("%s casa t=%lld fase=%d esperado=%d\n", certo ? "OK  " : "FALHA", (long long)passos[i].t, m.fase, passos[i].esperado);
-        falhas += !certo;
-    }
-    casa_morador_t tres[HAB_N] = {{CASA_TRABALHANDO, 0, false}, {CASA_EM_CASA, 0, false}, {CASA_SAINDO, 0, false}};
-    char nome[4];
-    casa_cena_nome(casa_cena(tres), nome);
-    bool certo = !strcmp(nome, "101");
-    printf("%s cena %s (esperado 101)\n", certo ? "OK  " : "FALHA", nome);
-    falhas += !certo;
-    // Deduplicação de 60 s do histórico vindo do Habitat por provedor
-    uint32_t ts0 = 1733160000u;
-    bool d1 = hist_ag_registrar_habitat(0, ts0);
-    bool d2 = !hist_ag_registrar_habitat(0, ts0 + 30);
-    bool d3 = hist_ag_registrar_habitat(0, ts0 + 65);
-    bool d4 = hist_ag_registrar_habitat(1, ts0 + 10);
-    printf("%s dedup_60s (%d,%d,%d,%d)\n", (d1 && d2 && d3 && d4) ? "OK  " : "FALHA", d1, d2, d3, d4);
-    falhas += !(d1 && d2 && d3 && d4);
-    printf("%s\n", falhas ? "habitat_teste: FALHOU" : "habitat_teste: tudo certo");
-    fflush(stdout);
-    return falhas;
-}
-#endif
-
 // Linhas na entrada padrão: "tecla X", "snap arquivo.bmp", "esperar ms", "sair".
 static void *console_thread(void *arg)
 {
@@ -550,90 +491,6 @@ static void *console_thread(void *arg)
 #ifndef CONFIG_APP_PROGRAMACAO
         } else if (!strncmp(l, "orbit_concluir ", 15)) {
             orbit_tarefa_concluir((uint32_t)atoi(l + 15));
-#endif
-#ifndef CONFIG_APP_TRABALHO
-        } else if (!strcmp(l, "habitat_teste")) {
-            habitat_teste();
-        } else if (!strncmp(l, "habitat ", 8)) {  // "habitat nome-da-fixture": injeta o resumo (sem .json)
-            char caminho[300], json[2048], nm[100];
-            snprintf(nm, sizeof nm, "%s", l + 8);
-            nm[strcspn(nm, "\r\n")] = 0;
-            snprintf(caminho, sizeof caminho, "../../tools/fixtures/habitat_summary/%s.json", nm);
-            FILE *f = fopen(caminho, "rb");
-            if (f) {
-                size_t n = fread(json, 1, sizeof json - 1, f);
-                fclose(f);
-                json[n] = 0;
-                // a hora do resumo vira "agora" para ele valer como atual
-                time_t agora = time(NULL);
-                struct tm g;
-                gmtime_s(&g, &agora);
-                char iso[24];
-                strftime(iso, sizeof iso, "%Y-%m-%dT%H:%M:%SZ", &g);
-                char *p = strstr(json, "2026-12-02T17:42:00Z");
-                if (p) memcpy(p, iso, 20);
-                printf("%s habitat %s\n", habitat_injetar(json) ? "OK" : "ERR", nm);
-            } else printf("ERR fixture %s\n", nm);
-            fflush(stdout);
-        } else if (!strncmp(l, "habitat_cena ", 13)) {  // "habitat_cena 000..111": injeta resumo dos 3 agentes e verifica estado
-            const char *c = l + 13;
-            if ((c[0] == '0' || c[0] == '1') && (c[1] == '0' || c[1] == '1') && (c[2] == '0' || c[2] == '1')) {
-                time_t agora = time(NULL);
-                struct tm g;
-                gmtime_s(&g, &agora);
-                char iso[24], json[384];
-                strftime(iso, sizeof iso, "%Y-%m-%dT%H:%M:%SZ", &g);
-                snprintf(json, sizeof json,
-                         "{\"schema\":1,\"generatedAt\":\"%s\",\"agents\":{"
-                         "\"claude\":{\"working\":%s,\"attention\":false,\"lastDoneAt\":null,\"hooks\":true},"
-                         "\"codex\":{\"working\":%s,\"attention\":false,\"lastDoneAt\":null,\"hooks\":true},"
-                         "\"antigravity\":{\"working\":%s,\"attention\":false,\"lastDoneAt\":null,\"hooks\":true}}}",
-                         iso, c[0] == '1' ? "true" : "false", c[1] == '1' ? "true" : "false",
-                         c[2] == '1' ? "true" : "false");
-                bool ok = habitat_injetar(json);
-                pthread_mutex_lock(&s_lv_lock);
-                casa_ui_tick();
-                int cena_atual = casa_ui_cena();
-                pthread_mutex_unlock(&s_lv_lock);
-                char out_s[4];
-                casa_cena_nome(cena_atual, out_s);
-                printf("%s habitat_cena req=%c%c%c casa=%s (%d)\n", ok ? "OK" : "ERR", c[0], c[1], c[2], out_s, cena_atual);
-            } else {
-                printf("ERR habitat_cena_args\n");
-            }
-            fflush(stdout);
-        } else if (!strcmp(l, "casa_cena")) {
-            pthread_mutex_lock(&s_lv_lock);
-            int cena_atual = casa_ui_cena();
-            pthread_mutex_unlock(&s_lv_lock);
-            char out_s[4];
-            casa_cena_nome(cena_atual, out_s);
-            printf("OK casa_cena %s (%d)\n", out_s, cena_atual);
-            fflush(stdout);
-        } else if (!strcmp(l, "casa")) {
-            pthread_mutex_lock(&s_lv_lock);
-            if (casa_ui_is_open()) casa_ui_close(); else casa_ui_open();
-            pthread_mutex_unlock(&s_lv_lock);
-        } else if (!strncmp(l, "casa_tocar ", 11)) {
-            pthread_mutex_lock(&s_lv_lock);
-            if (!strcmp(l + 11, "janela")) casa_ui_tocar_janela();
-            else if (!strcmp(l + 11, "status")) settings_conexoes_open();
-            else casa_ui_tocar_morador(atoi(l + 11));
-            pthread_mutex_unlock(&s_lv_lock);
-        } else if (!strncmp(l, "casa_tema ", 10)) {
-            habitat_definir_tema(atoi(l + 10));
-            pthread_mutex_lock(&s_lv_lock);
-            casa_ui_tick();
-            pthread_mutex_unlock(&s_lv_lock);
-        } else if (!strcmp(l, "casa_bench")) {
-            uint32_t fps10 = 0, diram = 0, psram = 0;
-            pthread_mutex_lock(&s_lv_lock);
-            casa_ui_medir_fps(&fps10, &diram, &psram);
-            pthread_mutex_unlock(&s_lv_lock);
-            printf("OK casa_bench fps=%u.%u diram_livre=%u psram_livre=%u\n",
-                   (unsigned)(fps10 / 10), (unsigned)(fps10 % 10),
-                   (unsigned)diram, (unsigned)psram);
-            fflush(stdout);
 #endif
 #ifndef CONFIG_APP_PROGRAMACAO
         } else if (!strncmp(l, "orbit_msg ", 10)) {  // "orbit_msg nome-da-fixture": última mensagem sem resposta
@@ -796,8 +653,6 @@ int main(void)
     }
 #endif
 #ifndef CONFIG_APP_TRABALHO
-    const char *hu = getenv("HABITAT_SIM_URL"), *hk = getenv("HABITAT_SIM_KEY");
-    if (hu && hk) habitat_definir_acesso(hu, hk);
     if (!getenv("SIM_SEM_USO")) {
         hub_set_urls("http://pc-sim:8737/api/tokens", "http://pc-sim:8787", "http://relay-sim", "chave-sim");
     }

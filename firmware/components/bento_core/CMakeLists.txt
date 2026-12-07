@@ -1,6 +1,6 @@
 # Núcleo comum dos dois firmwares (F0.1): tela e toque (BSP/LVGL), ui_common, relógio e rede, alarmes, tarefas,
 # agenda, persistência, microSD, bateria, navegação, Configurações, descanso e áudio (bipe).
-# Não conhece Habitat, Orbit, portal nem Wi-Fi do produto: o main registra o que o núcleo precisa (produto.h).
+# Não conhece Clawd, Orbit, portal nem Wi-Fi do produto: o main registra o que o núcleo precisa (produto.h).
 set(fontes_core "ui_common.c" "audio.c" "battery.c" "net.c" "tasks_ui.c" "alarms.c" "sdcard_store.c" "notif_ui.c"
                 "settings_ui.c" "persist.c" "http_util.c" "util.c" "crypto_box.c" "nav.c"
                 "descanso_eco.c" "produto.c" "troca.c"

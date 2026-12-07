@@ -1,0 +1,9 @@
+{
+  "name": "clawd-placa",
+  "private": true,
+  "description": "Gera os quadros do Clawd para o firmware Programação (ver gerar.mjs)",
+  "type": "module",
+  "dependencies": {
+    "playwright-core": "1.65.1"
+  }
+}

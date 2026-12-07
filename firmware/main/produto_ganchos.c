@@ -16,7 +16,6 @@
 #include "orbit.h"
 #include "trabalho_ui.h"
 #else
-#include "habitat.h"
 #include "historico_agentes.h"
 #include "hub.h"
 #include "mqtt_link.h"
@@ -69,24 +68,11 @@ static void conexoes(char *broker, size_t nb, char *titulo, size_t nt, char *det
 
 static bool contar_trabalhando(unsigned contagem[3])
 {
-    if (hub_contar_trabalhando(contagem)) return true;
-    hab_resumo_t r;
-    if (habitat_obter(&r, NULL) == ORBIT_ATUAL) {
-        for (int i = 0; i < HAB_N; i++) contagem[i] = r.a[i].trabalhando == 1 ? 1u : 0u;
-        return true;
-    }
-    return false;
+    return hub_contar_trabalhando(contagem);
 }
 #endif
 
 #ifdef CONFIG_APP_PROGRAMACAO
-static const char *gancho_txt(int8_t v)
-{
-    if (v == 1) return "OK";
-    if (v == 0) return "Deslig.";
-    return "Indisp.";
-}
-
 static void fmt_hhmm(time_t ts, char out[8])
 {
     struct tm tm_;
@@ -95,11 +81,10 @@ static void fmt_hhmm(time_t ts, char out[8])
 }
 static void saude_linhas(char *sub, size_t ns, char t[3][48], char d[3][96], uint32_t cor_t[3])
 {
-    hab_resumo_t hr = {0};
-    time_t hab_em = 0;
-    orbit_estado_t he = habitat_obter(&hr, &hab_em);
-    hab_saude_t hs = {0};
-    habitat_saude_obter(&hs);
+    unsigned c[3] = {0};
+    bool tem_agentes = hub_contar_trabalhando(c);
+    unsigned trab = c[0] + c[1] + c[2];
+    bool pedido = hub_pedido_pendente();
 
     static hub_usage_t uso;
     bool tem_uso = hub_usage_snapshot(&uso);
@@ -110,66 +95,37 @@ static void saude_linhas(char *sub, size_t ns, char t[3][48], char d[3][96], uin
 
     bool wifi_ok = net_connected();
     if (!wifi_ok) snprintf(sub, ns, "Sem Wi-Fi · Dados locais");
-    else if (he == ORBIT_ATUAL && uso_on) snprintf(sub, ns, "PC conectado · Habitat e Lumen OK");
-    else if (he == ORBIT_ATUAL) snprintf(sub, ns, "PC conectado · Só Habitat");
-    else if (uso_on) snprintf(sub, ns, "PC conectado · Só Lumen");
+    else if (uso_on && tem_agentes) snprintf(sub, ns, "PC conectado · Lumen e agentes OK");
+    else if (uso_on) snprintf(sub, ns, "PC conectado · Só uso do Lumen");
     else snprintf(sub, ns, "Sem ligação atual com o PC");
 
-    char hm[8] = "--:--";
-    if (hab_em > 0) fmt_hhmm(hab_em, hm);
-
-    // Linha 1: Habitat (HTTP)
-    if (he == ORBIT_ATUAL) {
-        snprintf(t[0], 48, "Habitat · Atualizado %s", hm);
-        cor_t[0] = COL_IVORY;
-        if (hs.ultimo_http == 200) snprintf(d[0], 96, "Rede local · HTTP 200");
-        else snprintf(d[0], 96, "Leitura ativa · %s", hm);
-    } else if (he == ORBIT_DESATUALIZADO) {
-        snprintf(t[0], 48, "Habitat · Desatualizado às %s", hm);
-        cor_t[0] = COL_AMBER;
-        if (hs.ultimo_http == 503) snprintf(d[0], 96, "App fechado (HTTP 503) · Última %s", hm);
-        else if (hs.ultimo_http && hs.ultimo_http != 200) snprintf(d[0], 96, "HTTP %d · Última às %s", hs.ultimo_http, hm);
-        else snprintf(d[0], 96, "Leitura antiga (%s) · Sem animação", hm);
-    } else {
-        snprintf(t[0], 48, "Habitat · Indisponível");
+    // Linha 1: agentes (o que move o Clawd)
+    if (!tem_agentes) {
+        snprintf(t[0], 48, "Agentes · Sem dados");
         cor_t[0] = COL_MUTED;
-        if (!hs.configurado) snprintf(d[0], 96, "URL não configurada");
-        else if (hs.ultimo_http == 503) snprintf(d[0], 96, "App do Habitat fechado (HTTP 503)");
-        else if (hs.ultimo_http == 401 || hs.ultimo_http == 403) snprintf(d[0], 96, "Chave recusada (HTTP %d)", hs.ultimo_http);
-        else if (hs.ultimo_http != 0) snprintf(d[0], 96, "Sem resposta (HTTP %d)", hs.ultimo_http);
-        else snprintf(d[0], 96, "Aguardando primeira leitura");
+        snprintf(d[0], 96, "O Clawd dorme até o Lumen mandar o status");
+    } else if (pedido) {
+        snprintf(t[0], 48, "Agentes · Pedido pendente");
+        cor_t[0] = COL_AMBER;
+        snprintf(d[0], 96, "Claude %u · Codex %u · Antigravity %u", c[0], c[1], c[2]);
+    } else {
+        snprintf(t[0], 48, trab ? "Agentes · %u trabalhando" : "Agentes · Nenhum trabalhando", trab);
+        cor_t[0] = COL_IVORY;
+        snprintf(d[0], 96, "Claude %u · Codex %u · Antigravity %u", c[0], c[1], c[2]);
     }
 
-    // Linha 2: Ganchos (dado antigo nunca aparece como atual)
-    if (he == ORBIT_NUNCA) {
-        snprintf(t[1], 48, "Ganchos · Indisponível");
-        cor_t[1] = COL_MUTED;
-        snprintf(d[1], 96, "Aguardando resumo do Habitat");
-    } else if (he == ORBIT_DESATUALIZADO) {
-        snprintf(t[1], 48, "Ganchos · Desatualizado");
-        cor_t[1] = COL_AMBER;
-        snprintf(d[1], 96, "Última leitura às %s (não atual)", hm);
+    // Linha 2: Wi-Fi
+    if (wifi_ok) {
+        char ssid[33] = "", ip[24] = "";
+        net_ssid(ssid, sizeof ssid);
+        net_ip(ip, sizeof ip);
+        snprintf(t[1], 48, "Wi-Fi · %.34s", ssid[0] ? ssid : "Conectado");
+        cor_t[1] = COL_IVORY;
+        snprintf(d[1], 96, ip[0] ? "IP %.24s" : "Conectado", ip);
     } else {
-        int ok = 0, falha = 0;
-        for (int i = 0; i < HAB_N; i++) {
-            if (hr.a[i].ganchos == 1) ok++;
-            else if (hr.a[i].ganchos == 0) falha++;
-        }
-        if (falha > 0) {
-            snprintf(t[1], 48, "Ganchos · Com falha");
-            cor_t[1] = COL_RED;
-        } else if (ok == HAB_N) {
-            snprintf(t[1], 48, "Ganchos · Todos OK");
-            cor_t[1] = COL_IVORY;
-        } else if (ok > 0) {
-            snprintf(t[1], 48, "Ganchos · Parcial");
-            cor_t[1] = COL_AMBER;
-        } else {
-            snprintf(t[1], 48, "Ganchos · Indisponível");
-            cor_t[1] = COL_MUTED;
-        }
-        snprintf(d[1], 96, "Claude: %s · Codex: %s · AG: %s",
-                 gancho_txt(hr.a[0].ganchos), gancho_txt(hr.a[1].ganchos), gancho_txt(hr.a[2].ganchos));
+        snprintf(t[1], 48, "Wi-Fi · Desconectado");
+        cor_t[1] = COL_AMBER;
+        snprintf(d[1], 96, "Abra Redes Wi-Fi para conectar");
     }
 
     // Linha 3: Lumen / MQTT

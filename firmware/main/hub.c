@@ -29,7 +29,6 @@
 // - Agenda do dia via Relay (V9.4/V9.5)
 #include "ui_common.h"
 #include "hub.h"
-#include "habitat.h"
 #include "historico_agentes.h"
 #include "bento_ui.h"
 #include "descanso_eco.h"
@@ -114,6 +113,9 @@ typedef struct {
     double seq;
     unsigned total;
     status_job_t jobs[STATUS_JOBS_MAX];
+    // O Lumen só manda 4 jobs por provedor e põe "waiting" antigo na frente de "working":
+    // active_count é a contagem real de sessões ativas.
+    uint8_t ativos[AGENTES];
 } status_agentes_t;
 
 #define HIST_SEMANAS 20
@@ -646,8 +648,10 @@ static bool parse_status_agentes(const char *json, status_agentes_t *saida)
         static const char *const provedores[AGENTES] = {"claude", "codex", "antigravity"};
         *saida = (status_agentes_t){.recebido_us = esp_timer_get_time(), .seq = seq->valuedouble};
         for (unsigned p = 0; p < AGENTES; p++) {
-            const cJSON *jobs = cJSON_GetObjectItemCaseSensitive(
-                cJSON_GetObjectItemCaseSensitive(agentes, provedores[p]), "jobs");
+            const cJSON *prov = cJSON_GetObjectItemCaseSensitive(agentes, provedores[p]);
+            double ativos = cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(prov, "active_count"));
+            if (ativos > 0) saida->ativos[p] = ativos > 99 ? 99 : (uint8_t)ativos;
+            const cJSON *jobs = cJSON_GetObjectItemCaseSensitive(prov, "jobs");
             if (!cJSON_IsArray(jobs)) continue;
             const cJSON *item;
             unsigned i = 0;
@@ -745,7 +749,7 @@ static bool consultar_status_agentes(void)
 
     derive_url_from_usage(base, "/api/agent-status", url, sizeof(url));
     char *resp = NULL;
-    int http = http_request_psram(url, HTTP_METHOD_GET, NULL, NULL, NULL, 0, 900, &resp, HTTP_SMALL_MAX);
+    int http = http_request_psram(url, HTTP_METHOD_GET, NULL, NULL, NULL, 0, 3000, &resp, HTTP_SMALL_MAX);
     status_agentes_t status;
     bool ok = http == 200 && resp && parse_status_agentes(resp, &status);
     if (ok) encerro_primeiro_snapshot_ok();
@@ -1506,6 +1510,9 @@ bool hub_contar_trabalhando(unsigned contagem[3])
             if (job->estado == 1 && job->provedor < AGENTES && idade + job->idade_ms <= STATUS_VALIDADE_MS)
                 contagem[job->provedor]++;
         }
+        if (idade <= STATUS_VALIDADE_MS)
+            for (unsigned p = 0; p < AGENTES; p++)
+                if (status->ativos[p] > contagem[p]) contagem[p] = status->ativos[p];
     }
     xSemaphoreGive(s_lock);
     return disponivel;
@@ -1672,12 +1679,6 @@ static uint32_t assinatura_agentes(const agentes_vista_t *v)
     char t[48];
     snprintf(t, sizeof(t), "f%d", s_ag_filtro);
     h = hash_texto(h, t);
-    hab_resumo_t hr = {0};
-    orbit_estado_t he = habitat_obter(&hr, NULL);
-    snprintf(t, sizeof(t), "h%d:%d,%d,%d,%d,%d,%d", (int)he,
-             (int)hr.a[0].trabalhando, (int)hr.a[1].trabalhando, (int)hr.a[2].trabalhando,
-             (int)hr.a[0].atencao, (int)hr.a[1].atencao, (int)hr.a[2].atencao);
-    h = hash_texto(h, t);
     h = hash_texto(h, v->antigo ? "a" : "n");
     h = hash_texto(h, texto_fonte(v));
     if (v->pedido) {
@@ -1814,11 +1815,7 @@ static void abrir_historico_agentes(lv_event_t *e)
 {
     (void)e;
     if (nav_gesture_consumed()) return;
-#ifdef CONFIG_APP_PROGRAMACAO
-    nav_goto(NAV_HISTORICO);
-#else
     hist_ag_abrir();
-#endif
 }
 
 
@@ -1875,38 +1872,6 @@ static void ao_limpar_filtro(lv_event_t *e)
     renderizar_agentes();
 }
 
-static void ao_pedido_habitat(lv_event_t *e)
-{
-    if (nav_gesture_consumed()) return;
-    int prov = (int)(intptr_t)lv_event_get_user_data(e);
-    hub_needs_you_habitat(prov);
-}
-
-static void cartao_pedido_habitat(lv_obj_t *lista, int prov)
-{
-    lv_obj_t *w = envoltorio_linha(lista, 104);
-    lv_obj_t *c = cartao_base(w, 0, 96, HUB_ATTN_BG, HUB_ATTN_BORDA, ao_pedido_habitat, (void *)(intptr_t)prov);
-    lv_obj_set_ext_click_area(c, 0);
-    char tit[40];
-    snprintf(tit, sizeof(tit), "%s · Precisa de você", NOME_AGENTE[prov < AGENTES ? prov : 0]);
-    lv_obj_set_pos(ui_label(c, &font_inter_24, COL_AMBER, tit), 16, 12);
-    rotulo_dots(c, &font_inter_20, COL_IVORY, "Responda no PC", 16, 54, 370);
-    lv_obj_t *ch = ui_label(c, &font_inter_20, COL_AMBER, LV_SYMBOL_RIGHT);
-    lv_obj_align(ch, LV_ALIGN_TOP_RIGHT, -14, 54);
-}
-
-static void cartao_habitat_ativo(lv_obj_t *lista, int prov)
-{
-    lv_obj_t *w = envoltorio_linha(lista, 80);
-    lv_obj_t *c = cartao_base(w, 2, 74, COL_SURFACE, COL_DIVIDER, ao_limpar_filtro, NULL);
-    lv_obj_set_clickable(c, false);
-    lv_obj_set_pos(ui_label(c, &font_inter_24, COL_IVORY, "Sessão ativa no PC"), 12, 6);
-    lv_obj_set_pos(ui_label(c, &font_inter_20, COR_AGENTE[prov < AGENTES ? prov : 0],
-                            NOME_AGENTE[prov < AGENTES ? prov : 0]), 12, 41);
-    lv_obj_t *st = ui_label(c, &font_inter_20, COL_AMBER, LV_SYMBOL_PLAY " Trabalhando");
-    lv_obj_align(st, LV_ALIGN_TOP_RIGHT, -14, 41);
-}
-
 static void renderizar_agentes(void)
 {
     int rolagem = s_lista_agentes ? lv_obj_get_scroll_y(s_lista_agentes) : 0;
@@ -1915,38 +1880,14 @@ static void renderizar_agentes(void)
     const agentes_vista_t *v = &s_vista;
     int filtro = (s_ag_filtro >= 0 && s_ag_filtro < AGENTES) ? s_ag_filtro : -1;
 
-    hab_resumo_t hr = {0};
-    orbit_estado_t he = habitat_obter(&hr, NULL);
-    bool hab_ok = (he == ORBIT_ATUAL);
-
     unsigned jobs_vis = 0;
     for (unsigned i = 0; i < v->total; i++) {
         if (filtro < 0 || v->jobs[i].provedor == (uint8_t)filtro) jobs_vis++;
     }
     bool pedido_vis = v->pedido && (filtro < 0 || (v->ped.codex ? 1 : 0) == filtro);
-    int hab_aten_prov = -1;
-    if (!pedido_vis && hab_ok) {
-        if (filtro >= 0) {
-            if (hr.a[filtro].atencao == 1) hab_aten_prov = filtro;
-        } else {
-            for (int p = 0; p < AGENTES; p++) {
-                if (hr.a[p].atencao == 1) { hab_aten_prov = p; break; }
-            }
-        }
-    }
-    bool hab_trab_extra = false;
-    if (hab_ok) {
-        if (filtro >= 0) {
-            hab_trab_extra = (hr.a[filtro].trabalhando == 1 && jobs_vis == 0);
-        } else if (jobs_vis == 0) {
-            for (int p = 0; p < AGENTES; p++) hab_trab_extra |= (hr.a[p].trabalhando == 1);
-        }
-    }
-
     char resumo[96];
     if (filtro >= 0) {
-        snprintf(resumo, sizeof(resumo), "Filtrado · %s",
-                 hab_ok ? "Habitat conectado" : texto_fonte(v));
+        snprintf(resumo, sizeof(resumo), "Filtrado · %s", texto_fonte(v));
     } else {
         resumo_agentes(v, resumo, sizeof(resumo));
     }
@@ -1965,12 +1906,12 @@ static void renderizar_agentes(void)
         if (filtro < 0 || ultimas_todas[k].provedor == (uint8_t)filtro) ultimas[num_ultimas++] = ultimas_todas[k];
     }
 
-    if (!jobs_vis && !pedido_vis && hab_aten_prov < 0 && !hab_trab_extra && num_ultimas == 0) {
+    if (!jobs_vis && !pedido_vis && num_ultimas == 0) {
         // O rosto procedural do Bento é um singleton na raiz; aqui só texto.
         lv_obj_t *t = ui_label(s_painel_agentes, &font_inter_24, COL_IVORY, "Nenhum agente agora");
         lv_obj_align(t, LV_ALIGN_TOP_MID, 0, filtro >= 0 ? 210 : 248);
         lv_obj_t *s = ui_label(s_painel_agentes, &font_inter_20, COL_MUTED,
-                               (v->fonte == FONTE_NENHUMA && !hab_ok)
+                               v->fonte == FONTE_NENHUMA
                                    ? "Sem conexão com o PC"
                                    : "Eles aparecem aqui quando começarem");
         lv_obj_align(s, LV_ALIGN_TOP_MID, 0, filtro >= 0 ? 250 : 290);
@@ -1997,14 +1938,8 @@ static void renderizar_agentes(void)
             lv_obj_set_pos(bf, 0, 0);
         }
         if (pedido_vis) cartao_pedido(lista, v);
-        else if (hab_aten_prov >= 0) cartao_pedido_habitat(lista, hab_aten_prov);
         for (unsigned i = 0; i < v->total; i++) {
             if (filtro < 0 || v->jobs[i].provedor == (uint8_t)filtro) linha_job(lista, &v->jobs[i], i, v->antigo);
-        }
-        if (hab_trab_extra) {
-            for (int p = 0; p < AGENTES; p++) {
-                if ((filtro < 0 || filtro == p) && hr.a[p].trabalhando == 1) cartao_habitat_ativo(lista, p);
-            }
         }
 
         if (num_ultimas > 0) {
@@ -2765,8 +2700,6 @@ static decisao_t s_decisao_ui;     // decisão escolhida nesta tela
 
 static lv_obj_t *s_barra_hold;     // progresso de segurar para aprovar
 static int64_t s_hold_inicio_us;   // 0 = botao solto
-static bool s_hab_needs_you;
-static int s_hab_needs_prov;
 
 static void aplicar_decisao(decisao_t decisao)
 {
@@ -3038,47 +2971,6 @@ void hub_agent_ui_preview(bool approval, bool dangerous)
 }
 #endif
 
-static void ao_ver_agente_habitat(lv_event_t *e)
-{
-    (void)e;
-    int prov = s_hab_needs_prov;
-    hub_agent_ui_close();
-    hub_agentes_ui_open_filtrado(prov);
-}
-
-void hub_needs_you_habitat(int provedor)
-{
-    if (s_agent_panel && !s_hab_needs_you) {
-        lv_obj_move_foreground(s_agent_panel);
-        return;
-    }
-    if (provedor < 0 || provedor >= AGENTES) provedor = 0;
-    s_hab_needs_you = true;
-    s_hab_needs_prov = provedor;
-    if (!s_agent_panel) {
-        s_agent_panel = ui_panel_fullscreen(lv_layer_top());
-        lv_obj_set_scrollable(s_agent_panel, false);
-        lv_obj_set_clickable(s_agent_panel, true);
-        if (!s_p2_bloq) {
-            s_p2_bloq = true;
-            nav_block(true);
-        }
-    }
-    lv_obj_clean(s_agent_panel);
-    s_anel_pedido = NULL;
-    s_rotulo_prazo = NULL;
-    s_barra_hold = NULL;
-    s_hold_inicio_us = 0;
-
-    uint32_t cor = COR_AGENTE[provedor];
-    lv_obj_set_pos(ui_label(s_agent_panel, &font_inter_24, cor, NOME_AGENTE[provedor]), 24, 30);
-    lv_obj_set_pos(ui_label(s_agent_panel, &font_inter_36, COL_IVORY, "Precisa de você"), 24, 78);
-    ui_divider(s_agent_panel, 24, 130, 432);
-    texto_corpo("Há um pedido pendente no PC.\nResponda direto no computador.", 160);
-    botao_pedido("Ver agente", 24, 286, 432, SEM_DECISAO, cor, ao_ver_agente_habitat);
-    botao_pedido("Fechar", 24, 376, 432, SEM_DECISAO, COL_IVORY, fechar_vencido);
-}
-
 // Libera o bloqueio de gestos exatamente uma vez, por qualquer caminho de fechamento.
 void hub_agent_ui_close(void)
 {
@@ -3088,7 +2980,6 @@ void hub_agent_ui_close(void)
     s_rotulo_prazo = NULL;
     s_barra_hold = NULL;
     s_hold_inicio_us = 0;
-    s_hab_needs_you = false;
     if (s_p2_bloq) {
         s_p2_bloq = false;
         nav_block(false);
@@ -3135,14 +3026,6 @@ static void atualizar_pedido(void)
         abrir_pedido(pedido, false, CHAMAR);
     }
     if (!s_agent_panel) return;
-    if (s_hab_needs_you) {
-        if (lv_obj_get_child(lv_layer_top(), -1) != s_agent_panel) lv_obj_move_foreground(s_agent_panel);
-        hab_resumo_t hr;
-        if (habitat_obter(&hr, NULL) == ORBIT_ATUAL && hr.a[s_hab_needs_prov].atencao == 0) {
-            hub_agent_ui_close();
-        }
-        return;
-    }
     atualizar_hold();
     // O P2 fica acima de qualquer coisa aberta (sem fechar nada por baixo).
     if (lv_obj_get_child(lv_layer_top(), -1) != s_agent_panel) lv_obj_move_foreground(s_agent_panel);
@@ -3296,45 +3179,13 @@ void hub_pair_ui_open(void)
             lv_obj_align(dica, LV_ALIGN_TOP_MID, 0, 336);
         }
         free(pj);
-#ifdef CONFIG_APP_PROGRAMACAO
-        char hurl[160] = "";
-        habitat_obter_url(hurl, sizeof hurl);
-        char hmsg[192];
-        if (hurl[0]) snprintf(hmsg, sizeof hmsg, "Habitat LAN: %.120s", hurl);
-        else snprintf(hmsg, sizeof hmsg, "Habitat LAN: configure em Wi-Fi > Celular");
-        lv_obj_t *hl = ui_label(s_pair_panel, &font_inter_20, hurl[0] ? COL_IVORY : COL_MUTED, hmsg);
-        lv_obj_set_width(hl, 432);
-        lv_label_set_long_mode(hl, LV_LABEL_LONG_MODE_DOTS);
-        lv_obj_set_style_text_align(hl, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_align(hl, LV_ALIGN_TOP_MID, 0, 364);
-#endif
     } else {
-#ifdef CONFIG_APP_PROGRAMACAO
-        char hurl[160] = "";
-        habitat_obter_url(hurl, sizeof hurl);
-        lv_obj_t *ht = ui_label(s_pair_panel, &font_inter_24, COL_IVORY, "Agent Habitat (LAN)");
-        lv_obj_align(ht, LV_ALIGN_TOP_MID, 0, 146);
-        lv_obj_t *hv = ui_label(s_pair_panel, &font_inter_20, hurl[0] ? COL_AMBER : COL_MUTED,
-                                hurl[0] ? hurl : "Configure URL e chave em Wi-Fi > Celular");
-        lv_obj_set_width(hv, 420);
-        lv_label_set_long_mode(hv, LV_LABEL_LONG_MODE_WRAP);
-        lv_obj_set_style_text_align(hv, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_align(hv, LV_ALIGN_TOP_MID, 0, 184);
-
-        lv_obj_t *h = ui_label(s_pair_panel, &font_inter_20, COL_MUTED,
-                               "Lumen/Uso: configure o broker em Wi-Fi > Celular");
-        lv_obj_set_width(h, 400);
-        lv_label_set_long_mode(h, LV_LABEL_LONG_MODE_WRAP);
-        lv_obj_set_style_text_align(h, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_align(h, LV_ALIGN_TOP_MID, 0, 268);
-#else
         lv_obj_t *h = ui_label(s_pair_panel, &font_inter_24, COL_MUTED,
                                "Configure o broker no portal em Wi-Fi > Celular");
         lv_obj_set_width(h, 400);
         lv_label_set_long_mode(h, LV_LABEL_LONG_MODE_WRAP);
         lv_obj_set_style_text_align(h, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_align(h, LV_ALIGN_TOP_MID, 0, 200);
-#endif
     }
     s_pair_timer = lv_timer_create(on_pair_tick, 1000, NULL);
 

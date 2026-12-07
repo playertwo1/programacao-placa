@@ -41,8 +41,6 @@ static bool garantir_lock(void)
     return s_lock != NULL;
 }
 static EXT_RAM_BSS_ATTR snapshot_t s_cache;
-static EXT_RAM_BSS_ATTR hist_registro_t s_hab_itens[16];
-static uint8_t s_hab_total;
 static char s_identidade[65];
 static bool s_online, s_gravado, s_fonte_ausente;
 static unsigned s_revisao;
@@ -50,8 +48,6 @@ static lv_obj_t *s_painel, *s_lista, *s_status, *s_atualizado;
 static unsigned s_render_revisao;
 static int64_t s_render_minuto;
 static EXT_RAM_BSS_ATTR snapshot_t s_render;
-static EXT_RAM_BSS_ATTR hist_registro_t s_hab_render[16];
-static uint8_t s_hab_render_n;
 #ifdef CONFIG_APP_DEV_TOOLS
 static EXT_RAM_BSS_ATTR snapshot_t s_previa;
 #endif
@@ -266,41 +262,6 @@ void hist_ag_presenca(bool online)
     xSemaphoreGive(s_lock);
 }
 
-static bool tem_proximo(const hist_registro_t *arr, unsigned n, uint8_t provedor, uint32_t fim_ts)
-{
-    for (unsigned i = 0; i < n; i++) {
-        if (arr[i].provedor != provedor) continue;
-        int64_t diff = (int64_t)fim_ts - (int64_t)arr[i].fim;
-        if (diff < 0) diff = -diff;
-        if (diff <= 60) return true;
-    }
-    return false;
-}
-
-bool hist_ag_registrar_habitat(uint8_t provedor, uint32_t fim_ts)
-{
-    if (!garantir_lock() || provedor > 2 || fim_ts < DATA_MINIMA) return false;
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (tem_proximo(s_cache.itens, s_cache.total, provedor, fim_ts) ||
-        tem_proximo(s_hab_itens, s_hab_total, provedor, fim_ts)) {
-        xSemaphoreGive(s_lock);
-        return false;
-    }
-    if (s_hab_total == 16) s_hab_total = 15;
-    if (s_hab_total > 0) memmove(&s_hab_itens[1], &s_hab_itens[0], s_hab_total * sizeof(s_hab_itens[0]));
-    hist_registro_t *r = &s_hab_itens[0];
-    memset(r, 0, sizeof(*r));
-    r->fim = fim_ts;
-    r->provedor = provedor;
-    r->estado = 0;
-    snprintf(r->id, sizeof(r->id), "hab%010lu%u", (unsigned long)fim_ts, (unsigned)provedor);
-    snprintf(r->resumo, sizeof(r->resumo), "Concluído (Habitat)");
-    s_hab_total++;
-    s_revisao++;
-    xSemaphoreGive(s_lock);
-    return true;
-}
-
 static void escrever_hora(char *buf, size_t len, uint32_t ts, const char *fmt)
 {
     time_t t = ts;
@@ -440,11 +401,7 @@ static void ao_clique_item_historico(lv_event_t *e)
 {
     if (nav_gesture_consumed()) return;
     uintptr_t idx = (uintptr_t)lv_event_get_user_data(e);
-    if (idx < s_render.total) {
-        hist_ag_abrir_detalhe(&s_render.itens[idx]);
-    } else if (idx >= 100 && (idx - 100) < s_hab_render_n) {
-        hist_ag_abrir_detalhe(&s_hab_render[idx - 100]);
-    }
+    if (idx < s_render.total) hist_ag_abrir_detalhe(&s_render.itens[idx]);
 }
 
 static void linha_registro(const hist_registro_t *r, unsigned idx)
@@ -485,44 +442,23 @@ static void renderizar(time_t agora, bool online)
         lv_label_set_text(s_status, "Aguardando relógio sincronizar");
         return;
     }
-    if (!s_render.gerado && s_hab_total == 0) {
+    if (!s_render.gerado) {
         lv_label_set_text(s_status, mqtt_link_connected() ? "Histórico indisponível neste Lumen" : "Aguardando conexão");
         return;
     }
-    if (s_render.gerado) {
-        char hora[25], label[76];
-        escrever_hora(hora, sizeof(hora), s_render.gerado, "%d/%m · %H:%M");
-        snprintf(label, sizeof(label), "Última atualização: %s", hora);
-        lv_label_set_text(s_atualizado, label);
-    } else {
-        lv_label_set_text(s_atualizado, "Registrado via Habitat");
-    }
+    char hora[25], label[76];
+    escrever_hora(hora, sizeof(hora), s_render.gerado, "%d/%m · %H:%M");
+    snprintf(label, sizeof(label), "Última atualização: %s", hora);
+    lv_label_set_text(s_atualizado, label);
 
     bool tem_sd = sdcard_is_mounted();
     unsigned limite_exibicao = tem_sd ? CAPACIDADE : 10;
     unsigned visiveis = 0;
-    if (s_render.gerado) {
-        for (unsigned i = 0; i < s_render.total; i++) {
-            const hist_registro_t *r = &s_render.itens[i];
-            if (na_janela(r->fim, agora)) {
-                if (visiveis < limite_exibicao) linha_registro(r, i);
-                visiveis++;
-            }
-        }
-        for (unsigned i = 0; i < s_hab_render_n; i++) {
-            const hist_registro_t *r = &s_hab_render[i];
-            if (na_janela(r->fim, agora) && !tem_proximo(s_render.itens, s_render.total, r->provedor, r->fim)) {
-                if (visiveis < limite_exibicao) linha_registro(r, 100 + i);
-                visiveis++;
-            }
-        }
-    } else {
-        for (unsigned i = 0; i < s_hab_render_n; i++) {
-            const hist_registro_t *r = &s_hab_render[i];
-            if (na_janela(r->fim, agora)) {
-                if (visiveis < limite_exibicao) linha_registro(r, 100 + i);
-                visiveis++;
-            }
+    for (unsigned i = 0; i < s_render.total; i++) {
+        const hist_registro_t *r = &s_render.itens[i];
+        if (na_janela(r->fim, agora)) {
+            if (visiveis < limite_exibicao) linha_registro(r, i);
+            visiveis++;
         }
     }
 
@@ -564,8 +500,6 @@ void hist_ag_tick(void)
 #endif
         {
             s_render = s_cache;
-            memcpy(s_hab_render, s_hab_itens, s_hab_total * sizeof(s_hab_itens[0]));
-            s_hab_render_n = s_hab_total;
             online = s_online && conectado;
         }
         xSemaphoreGive(s_lock);
@@ -578,14 +512,12 @@ void hist_ag_tick(void)
     renderizar(agora, online);
 }
 
-static bool s_pagina_nav;
 
 void hist_ag_fechar(void)
 {
     descartar_detalhe();
     if (!s_painel) return;
-    if (!s_pagina_nav) nav_pop_back(hist_ag_fechar);
-    s_pagina_nav = false;
+    nav_pop_back(hist_ag_fechar);
     lv_obj_delete(s_painel);
     s_painel = s_lista = s_status = s_atualizado = NULL;
 #ifdef CONFIG_APP_DEV_TOOLS
@@ -593,11 +525,10 @@ void hist_ag_fechar(void)
 #endif
 }
 
-static void construir_painel(bool como_pagina)
+void hist_ag_abrir(void)
 {
     if (s_painel) return;
     descartar_detalhe();
-    s_pagina_nav = como_pagina;
     s_painel = ui_panel_fullscreen(lv_layer_top());
     lv_obj_set_clickable(s_painel, true);
     lv_obj_set_scrollable(s_painel, false);
@@ -610,30 +541,15 @@ static void construir_painel(bool como_pagina)
     s_lista = lv_obj_create(s_painel);
     lv_obj_remove_style_all(s_lista);
     lv_obj_set_pos(s_lista, 24, 151);
-    lv_obj_set_size(s_lista, 432, como_pagina ? 286 : 303);
+    lv_obj_set_size(s_lista, 432, 303);
     lv_obj_set_scroll_dir(s_lista, LV_DIR_VER);
     lv_obj_set_flex_flow(s_lista, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(s_lista, 8, 0);
-    if (como_pagina) {
-#ifdef CONFIG_APP_PROGRAMACAO
-        nav_dots_create(s_painel, NAV_HISTORICO, false);
-#endif
-    } else {
-        nav_push_back(hist_ag_fechar);
-    }
+    nav_push_back(hist_ag_fechar);
     s_render_minuto = -1;
     hist_ag_tick();
 }
 
-void hist_ag_abrir(void)
-{
-    construir_painel(false);
-}
-
-void hist_ag_abrir_pagina(void)
-{
-    construir_painel(true);
-}
 
 unsigned hist_ag_ultimas_encerradas(hist_registro_t *dst, unsigned max_itens)
 {
@@ -651,12 +567,6 @@ unsigned hist_ag_ultimas_encerradas(hist_registro_t *dst, unsigned max_itens)
     for (unsigned i = 0; i < src->total && temp_n < CAPACIDADE; i++) {
         if (!agora || na_janela(src->itens[i].fim, agora)) {
             temp[temp_n++] = src->itens[i];
-        }
-    }
-    for (unsigned i = 0; i < s_hab_total && temp_n < CAPACIDADE; i++) {
-        if ((!agora || na_janela(s_hab_itens[i].fim, agora)) &&
-            !tem_proximo(src->itens, src->total, s_hab_itens[i].provedor, s_hab_itens[i].fim)) {
-            temp[temp_n++] = s_hab_itens[i];
         }
     }
     xSemaphoreGive(s_lock);
@@ -720,11 +630,6 @@ void hist_ag_previa(void)
     };
     strlcpy(s_previa.itens[2].id, "000000000000000000000003", sizeof(s_previa.itens[2].id));
 
-#ifdef CONFIG_APP_PROGRAMACAO
-    if (nav_current() == NAV_HISTORICO) hist_ag_abrir_pagina();
-    else nav_goto(NAV_HISTORICO);
-#else
     hist_ag_abrir();
-#endif
 }
 #endif

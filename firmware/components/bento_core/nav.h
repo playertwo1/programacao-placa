@@ -21,8 +21,7 @@ extern "C" {
 typedef enum {
     NAV_USO = 0,
     NAV_AGENTES,
-    NAV_DESCANSO,
-    NAV_HISTORICO,
+    NAV_DESCANSO,  // Clawd, ponta direita da faixa
     NAV_PAGINAS
 } nav_page_t;
 #else

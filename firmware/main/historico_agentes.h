@@ -23,10 +23,8 @@ void hist_ag_trocar_chave(const char *key);
 bool hist_ag_receber(const char *key, const char *envelope);
 void hist_ag_presenca(bool online);
 void hist_ag_abrir(void);
-void hist_ag_abrir_pagina(void);
 void hist_ag_fechar(void);
 void hist_ag_tick(void);
-bool hist_ag_registrar_habitat(uint8_t provedor, uint32_t fim_ts);
 
 // Consulta as últimas sessões encerradas para a tela de Agentes
 // Retorna quantidade preenchida (até max_itens, limitado a 10)

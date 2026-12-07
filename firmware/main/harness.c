@@ -35,8 +35,6 @@
 #include "extras.h"
 #include "fonts.h"
 #ifndef CONFIG_APP_TRABALHO
-#include "habblaud.h"
-#include "habitat.h"
 #include "hub.h"
 #include "historico_agentes.h"
 #include "mqtt_link.h"
@@ -723,31 +721,6 @@ static void handle_line(const char *line)
         char url[160];
         orbit_obter_url(url, sizeof(url));
         usj_printf("OK orbit url=%s\n", url);
-#endif
-#ifndef CONFIG_APP_TRABALHO
-    } else if (strncmp(line, "habblaud set ", 13) == 0) {
-        // "habblaud set URL CHAVE": endereço da ponte (tools/habblaud_ponte) e a chave. A chave não é impressa.
-        const char *args = line + 13;
-        const char *sp = strchr(args, ' ');
-        char url[160] = "", chave[96] = "";
-        if (!sp || sp == args) {
-            usj_printf("ERR habblaud_set_args\n");
-        } else {
-            size_t n = (size_t)(sp - args);
-            if (n >= sizeof(url)) n = sizeof(url) - 1;
-            memcpy(url, args, n);
-            url[n] = 0;
-            strlcpy(chave, sp + 1, sizeof(chave));
-            habblaud_definir_acesso(url, chave[0] ? chave : NULL);
-            usj_printf("OK habblaud set url=%s (chave omitida)\n", url);
-        }
-    } else if (strcmp(line, "habblaud") == 0) {
-        char url[160];
-        habblaud_obter_url(url, sizeof(url));
-        habblaud_saude_t hs;
-        habblaud_saude_obter(&hs);
-        usj_printf("OK habblaud url=%s chave=%d ao_vivo=%d http=%d quadros=%lu\n", url, hs.tem_chave ? 1 : 0,
-                   hs.ao_vivo ? 1 : 0, hs.ultimo_http, (unsigned long)hs.quadros);
 #endif
     } else if (strncmp(line, "wifi set ", 9) == 0) {
         // "wifi set SSID<TAB>SENHA": cadastra e conecta. A senha nunca é impressa nem registrada no log.

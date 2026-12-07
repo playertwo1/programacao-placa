@@ -24,7 +24,7 @@ set(CORE_C ui_common.c nav.c settings_ui.c tasks_ui.c alarms.c descanso_eco.c no
 set(MAIN_C main.c extras.c memory.c wifi_ui.c produto_ganchos.c)
 if(NOT "${PRODUTO}" STREQUAL "trabalho")
     list(APPEND CORE_C agenda_ui.c)
-    list(APPEND MAIN_C hub.c habitat.c casa_ui.c casa_artes.c casa_artes_dados.c historico_agentes.c)
+    list(APPEND MAIN_C hub.c clawd.c clawd_quadros.c historico_agentes.c)
 endif()
 if(NOT "${PRODUTO}" STREQUAL "programacao")
     list(APPEND MAIN_C orbit.c orbit_json.c orbit_resp.c trabalho_ui.c trabalho_msg.c trabalho_agenda.c trabalho_revisar.c)
@@ -46,6 +46,7 @@ target_include_directories(simulador PRIVATE
     ${RAIZ}/firmware/managed_components/espressif__cjson/cJSON)
 # O app_main do firmware vira firmware_app_main; o main() é do simulador.
 set_source_files_properties(${FW}/main.c PROPERTIES COMPILE_DEFINITIONS "app_main=firmware_app_main")
+target_compile_definitions(simulador PRIVATE SIMULADOR=1)
 target_compile_options(simulador PRIVATE -include ${CMAKE_CURRENT_LIST_DIR}/compat/sdkconfig.h
     -Wno-unused-function -Wno-unused-variable -Wno-format-truncation -Wno-stringop-truncation)
 # -DPRODUTO=trabalho ou programacao compila o main.c como o respectivo alvo do firmware (F0.2).

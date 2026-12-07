@@ -26,11 +26,11 @@ menu "Produto"
             assistente de IA não sobe. A tela Trabalho vira o início.
 
     config APP_PROGRAMACAO
-        bool "Produto Programação (Agent Habitat): Casa Viva na tela inicial e sem voz"
+        bool "Produto Programação: Clawd na tela inicial e sem voz"
         default n
         help
             Ligado pelo alvo programacao (sdkconfig.programacao). Sem voz (D7): o
-            assistente de IA não sobe. A Casa Viva substitui o Descanso.
+            assistente de IA não sobe. O Clawd substitui o Descanso.
 
 endmenu
 

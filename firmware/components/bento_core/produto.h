@@ -1,5 +1,5 @@
 #pragma once
-// Ganchos do produto (F0.1). O núcleo (bento_core) não conhece Habitat, Orbit, portal nem Wi-Fi do produto:
+// Ganchos do produto (F0.1). O núcleo (bento_core) não conhece Clawd, Orbit, portal nem Wi-Fi do produto:
 // quem monta o firmware (main) registra aqui o que o núcleo precisa chamar. Gancho não registrado = nada acontece.
 #include <stdbool.h>
 #include <stddef.h>
@@ -19,10 +19,6 @@ typedef struct {
                      char *mensagens, size_t nm);
     // Tela Saúde (programação): se preenchido, substitui o conteúdo de Conexões.
     void (*saude)(char *sub, size_t ns, char t[3][48], char d[3][96], uint32_t cor_t[3]);
-    // Tema da Casa Viva (programação): novo_tema < 0 apenas consulta 0..3; >= 0 salva e aplica.
-    int (*tema_casa)(int novo_tema);
-    // Seletor visual de Habitat e Habitantes (programação).
-    void (*abrir_galeria_casa)(void);
     void (*cidade)(char *saida, size_t n);
     bool (*contar_trabalhando)(unsigned contagem[3]);
     bool (*alarme_tocando)(void);  // F4.2: true enquanto um alarme ou lembrete está tocando

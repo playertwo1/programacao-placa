@@ -39,9 +39,8 @@ static inline bool agenda_poll_due(int64_t t, char *s, size_t n, int64_t *o) { (
 #ifndef CONFIG_APP_TRABALHO
 #include "historico_agentes.h"
 #include "hub.h"
-#include "habitat.h"
 #include "mqtt_link.h"
-#include "habblaud.h"
+#include "clawd.h"
 #else
 static inline void hub_init(void) {}
 static inline void hub_tick_lvgl(void) {}
@@ -52,7 +51,6 @@ static inline bool hub_animacao_ativa(void) { return false; }
 static inline bool hub_contar_trabalhando(unsigned c[3]) { (void)c; return false; }
 static inline lv_obj_t *hub_faixa_agentes(lv_obj_t *p, int x, int y, int w) { (void)p; (void)x; (void)y; (void)w; return NULL; }
 static inline void hub_atualizar_faixa(lv_obj_t *f) { (void)f; }
-static inline void habblaud_ui_tick(void) {}
 #endif
 #ifndef CONFIG_APP_PROGRAMACAO
 #include "orbit.h"
@@ -155,6 +153,13 @@ static bool s_chat_expanded = false;
 static bool s_chat_dirty = true;
 static bool s_chat_manual_open = false;
 static lv_obj_t *s_dots, *s_hint_l, *s_hint_r;
+#ifdef CONFIG_APP_PROGRAMACAO
+// O Clawd ocupa a tela toda: a barra do topo, as dicas e os pontos só aparecem por alguns
+// segundos depois de um toque (ou enquanto houver pedido pendente).
+#define BARRA_VISIVEL_US (5LL * 1000 * 1000)
+static lv_obj_t *s_barra;
+static int64_t s_barra_ate_us;
+#endif
 static bool s_face_hold_active = false;
 static int64_t s_face_hold_start_us = 0;
 static lv_point_t s_face_hold_pt;
@@ -502,6 +507,16 @@ static void on_task_added_close(lv_event_t *e)
     (void)e;
     s_dismissed = true;
     LIMPAR_PREVIA();
+    refresh_ui(NULL);
+}
+#endif
+
+#ifdef CONFIG_APP_PROGRAMACAO
+static void on_sala_toque(lv_event_t *e)
+{
+    (void)e;
+    if (nav_gesture_consumed()) return;
+    s_barra_ate_us = esp_timer_get_time() + BARRA_VISIVEL_US;
     refresh_ui(NULL);
 }
 #endif
@@ -903,7 +918,6 @@ static void refresh_ui(lv_timer_t *t)
         poll_alerts_1s(now_us);
 #endif
         hub_tick_lvgl();
-        habblaud_ui_tick();
         notif_ui_tick_lvgl();
     }
 #if !defined(CONFIG_APP_TRABALHO) && !defined(CONFIG_APP_PROGRAMACAO)
@@ -983,9 +997,17 @@ static void refresh_ui(lv_timer_t *t)
 #else
     set_visible(s_face, !economico && !is_err && !is_task && !is_rem);
 #endif
+#ifdef CONFIG_APP_PROGRAMACAO
+    bool barra = esp_timer_get_time() < s_barra_ate_us || hub_pedido_pendente();
+    set_visible(s_barra, barra);
+    set_visible(s_hint_l, is_idle && !economico && barra);
+    set_visible(s_hint_r, false);  // nada à direita do Clawd
+    set_visible(s_dots, is_idle && !economico && barra);
+#else
     set_visible(s_hint_l, is_idle && !economico);
     set_visible(s_hint_r, is_idle && !economico);
     set_visible(s_dots, is_idle && !economico);
+#endif
 #ifndef CONFIG_APP_PROGRAMACAO
     set_visible(s_act_back_btn, is_act);
     set_visible(s_act_mic_btn, is_act && s_has_audio && s_has_ai);
@@ -1000,7 +1022,7 @@ static void refresh_ui(lv_timer_t *t)
         bento_face_set_compact(false);
         lv_obj_set_pos(s_face, 0, 180);
 #endif
-        // d02: pedido pendente (P2 ou Habitat) acende a dica da esquerda em ambar.
+        // d02: pedido pendente (P2) acende a dica da esquerda em ambar.
         static int8_t s_hint_amber = -1;
         int8_t amber = hub_pedido_pendente() ? 1 : 0;
         if (amber != s_hint_amber) {
@@ -1233,7 +1255,21 @@ static void build_idle_view(lv_obj_t *scr)
     s_date = NULL;
     s_weather_lbl = NULL;
 
-    habblaud_ui_embutir(s_idle_view);
+    // A barra do topo vira um grupo que some sozinho; um toque fora do Clawd a mostra de novo.
+    s_barra = lv_obj_create(s_idle_view);
+    lv_obj_remove_style_all(s_barra);
+    lv_obj_set_size(s_barra, 480, 60);
+    lv_obj_set_pos(s_barra, 0, 0);
+    lv_obj_set_style_bg_color(s_barra, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s_barra, LV_OPA_60, 0);
+    lv_obj_set_scrollable(s_barra, false);
+    lv_obj_t *itens[] = {s_wifi_btn, s_batt, s_agentes_contagem_faixa, s_clock};
+    for (unsigned i = 0; i < sizeof itens / sizeof itens[0]; i++) lv_obj_set_parent(itens[i], s_barra);
+    lv_obj_set_hidden(s_barra, true);
+    lv_obj_add_flag(s_idle_view, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_idle_view, on_sala_toque, LV_EVENT_CLICKED, NULL);
+
+    clawd_ui_embutir(s_idle_view);
 #else
     lv_obj_set_size(s_wifi_btn, 128, 80);
     lv_obj_set_pos(s_wifi_btn, 0, 0);
@@ -1615,8 +1651,6 @@ static void build_ui(void)
     nav_register_page(NAV_AGENTES, &k_agentes);
 #endif
 #ifdef CONFIG_APP_PROGRAMACAO
-    static const nav_page_ops_t k_historico = {hist_ag_abrir_pagina, hist_ag_fechar};
-    nav_register_page(NAV_HISTORICO, &k_historico);
 #elif !defined(CONFIG_APP_TRABALHO)
     static const nav_page_ops_t k_tarefas = {tasks_ui_open, tasks_ui_close};
     static const nav_page_ops_t k_alarmes = {alarms_ui_open, alarms_ui_close};
@@ -1806,7 +1840,7 @@ void app_main(void)
     orbit_iniciar();
 #endif
 #ifndef CONFIG_APP_TRABALHO
-    habblaud_iniciar();  // escritório do Habblaud: o PC desenha, a placa exibe
+    clawd_iniciar();  // Clawd na tela inicial, reagindo aos agentes do Lumen
 #endif
 #if !defined(CONFIG_APP_TRABALHO) && !defined(CONFIG_APP_PROGRAMACAO)
     s_has_ai = ai_start();  // Trabalho e Programação não têm voz (D7)
