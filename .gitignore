@@ -23,3 +23,8 @@ tools/tts_test/*.mp3
 
 # Dados de runtime do simulador local
 sim-data/
+
+# Build do app System Tray (.NET)
+tools/tray/bin/
+tools/tray/obj/
+tools/tray/dist/

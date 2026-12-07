@@ -20,6 +20,11 @@ import urllib.request
 import uuid
 
 from agent_scanner import LocalAgentScanner
+from openusage_client import (
+    get_openusage_status,
+    parse_openusage_snapshot,
+    read_openusage_quotas,
+)
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8737
@@ -54,8 +59,13 @@ ALLOWED_USAGE_KEYS = (
     "codexSessionResetMin",
     "codexWeekPct",
     "codexWeekResetMin",
+    "antigravitySessionPct",
+    "antigravitySessionResetMin",
+    "antigravityWeekPct",
+    "antigravityWeekResetMin",
     "claudeStale",
     "codexStale",
+    "antigravityStale",
     "updatedAt",
 )
 
@@ -353,16 +363,20 @@ def read_tokens(
     credentials_path: Path | None = None,
     now: float | None = None,
     use_claude_cache: bool = True,
+    use_openusage: bool = True,
 ) -> dict[str, object]:
-    """Return VibePulse-compatible token usage snapshot."""
+    """Return VibePulse-compatible token usage snapshot (with local OpenUsage integration)."""
     now_ts = time.time() if now is None else float(now)
+    ou = read_openusage_quotas(now=now_ts, use_cache=use_claude_cache) if use_openusage else {}
+
     claude = read_claude_quota(
         credentials_path=credentials_path,
         now=now_ts,
         use_cache=use_claude_cache,
     )
     codex = read_codex_quota(sessions_dir=sessions_dir, now=now_ts)
-    return {
+
+    merged: dict[str, object] = {
         "claudeSessionPct": claude["claudeSessionPct"],
         "claudeSessionResetMin": claude["claudeSessionResetMin"],
         "claudeWeekPct": claude["claudeWeekPct"],
@@ -371,10 +385,42 @@ def read_tokens(
         "codexSessionResetMin": codex["codexSessionResetMin"],
         "codexWeekPct": codex["codexWeekPct"],
         "codexWeekResetMin": codex["codexWeekResetMin"],
+        "antigravitySessionPct": None,
+        "antigravitySessionResetMin": None,
+        "antigravityWeekPct": None,
+        "antigravityWeekResetMin": None,
         "claudeStale": bool(claude["claudeStale"]),
         "codexStale": bool(codex["codexStale"]),
+        "antigravityStale": True,
         "updatedAt": int(now_ts),
     }
+
+    # OpenUsage local tem prioridade quando conectado e com leitura valida (incluindo Antigravity)
+    if ou:
+        if ou.get("antigravitySessionPct") is not None or ou.get("antigravityWeekPct") is not None:
+            for k in (
+                "antigravitySessionPct",
+                "antigravitySessionResetMin",
+                "antigravityWeekPct",
+                "antigravityWeekResetMin",
+                "antigravityStale",
+            ):
+                if k in ou:
+                    merged[k] = ou[k]
+        if (ou.get("claudeSessionPct") is not None or ou.get("claudeWeekPct") is not None) and (
+            not ou.get("claudeStale") or merged["claudeStale"]
+        ):
+            for k in ("claudeSessionPct", "claudeSessionResetMin", "claudeWeekPct", "claudeWeekResetMin", "claudeStale"):
+                if k in ou:
+                    merged[k] = ou[k]
+        if (ou.get("codexSessionPct") is not None or ou.get("codexWeekPct") is not None) and (
+            not ou.get("codexStale") or merged["codexStale"]
+        ):
+            for k in ("codexSessionPct", "codexSessionResetMin", "codexWeekPct", "codexWeekResetMin", "codexStale"):
+                if k in ou:
+                    merged[k] = ou[k]
+
+    return merged
 
 
 def build_usage_payload(tokens: dict) -> dict[str, object]:
@@ -594,7 +640,14 @@ def make_handler(
             path = parsed.path
 
             if path in ("/api/ping", "/v1/ping"):
-                self._send_json(200, {"ok": True, "service": "lumen-bridge"})
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "service": "lumen-bridge",
+                        "openusage": get_openusage_status(),
+                    },
+                )
                 return
 
             if path == "/api/agent-status":
@@ -906,6 +959,43 @@ def run_self_test() -> int:
         assert st_v2["agents"]["antigravity"]["active_count"] == 1, st_v2
         assert st_v2["agents"]["antigravity"]["jobs"][0]["project"] == "programacao-placa", st_v2
         print("5) /api/agent-status v2 scanner OK")
+
+        # 6) OpenUsage SnapshotV1 parser test (multi-account best margin + Antigravity)
+        future_iso = datetime.fromtimestamp(now_s + 3600, tz=timezone.utc).isoformat()
+        snap_v1 = {
+            "schemaVersion": 1,
+            "accounts": [
+                {
+                    "accountId": "acc-claude-1",
+                    "provider": "claude",
+                    "limits": [
+                        {"metricId": "session", "usedPercent": 80.0, "resetsAt": future_iso, "status": "ok"},
+                        {"metricId": "weekly", "usedPercent": 95.0, "resetsAt": future_iso, "status": "ok"},
+                    ],
+                },
+                {
+                    "accountId": "acc-claude-2",
+                    "provider": "claude",
+                    "limits": [
+                        {"metricId": "session", "usedPercent": 15.0, "resetsAt": future_iso, "status": "ok"},
+                        {"metricId": "weekly", "usedPercent": 30.0, "resetsAt": future_iso, "status": "ok"},
+                    ],
+                },
+                {
+                    "accountId": "acc-agy-1",
+                    "provider": "antigravity",
+                    "limits": [
+                        {"metricId": "gemini-5h", "usedPercent": 22.0, "resetsAt": future_iso, "status": "ok"},
+                        {"metricId": "gemini-weekly", "usedPercent": 41.0, "resetsAt": future_iso, "status": "ok"},
+                    ],
+                },
+            ],
+        }
+        ou_parsed = parse_openusage_snapshot(snap_v1, now_ts=float(now_s))
+        assert ou_parsed["claudeSessionPct"] == 15 and ou_parsed["claudeWeekPct"] == 30, ou_parsed
+        assert ou_parsed["antigravitySessionPct"] == 22 and ou_parsed["antigravityWeekPct"] == 41, ou_parsed
+        assert ou_parsed["antigravitySessionResetMin"] == 60 and ou_parsed["antigravityStale"] is False, ou_parsed
+        print("6) OpenUsage SnapshotV1 parser OK")
 
     print("SELF-TEST OK")
     return 0
