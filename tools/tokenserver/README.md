@@ -45,6 +45,8 @@ Sem `--once`, publica periodicamente a cada 300 s.
 
 | Método e rota | Descrição |
 |---|---|
+| `GET /api/agent-status` | Status v2 dos agentes locais (`claude`, `codex`, `antigravity`) detectados automaticamente via `agent_scanner.py`. |
+| `GET /v1/ping` / `GET /api/ping` | Healthcheck LAN para a placa manter o modo conectado sem backoff. |
 | `GET /api/tokens` | Cota Claude e Codex (`5h` e `7d`, minutos até reset, flags `...Stale` e `updatedAt`). |
 | `GET /api/agents` | Estado de vez (`yourTurn`, `turnSeq`, `agent`, `project`, `pendingApproval`, `updatedAt`). |
 | `POST /api/agents/event` | Recebe eventos `stop`, `notify`, `permission` ou `clear`. |

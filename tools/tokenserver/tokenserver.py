@@ -19,6 +19,8 @@ import urllib.parse
 import urllib.request
 import uuid
 
+from agent_scanner import LocalAgentScanner
+
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8737
 CLAUDE_CACHE_TTL_SEC = 240
@@ -548,7 +550,10 @@ def make_handler(
     agent_state: AgentState,
     sessions_dir: Path | None = None,
     credentials_path: Path | None = None,
+    scanner: LocalAgentScanner | None = None,
 ) -> type[BaseHTTPRequestHandler]:
+    active_scanner = scanner or LocalAgentScanner(codex_sessions_dir=sessions_dir)
+
     class TokenServerHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -587,6 +592,14 @@ def make_handler(
         def do_GET(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
+
+            if path in ("/api/ping", "/v1/ping"):
+                self._send_json(200, {"ok": True, "service": "lumen-bridge"})
+                return
+
+            if path == "/api/agent-status":
+                self._send_json(200, active_scanner.get_agent_status_v2())
+                return
 
             if path == "/api/tokens":
                 data = read_tokens(
@@ -852,6 +865,47 @@ def run_self_test() -> int:
         # 4) Real local read_tokens() printing ONLY numeric/boolean/None fields
         real_safe = build_usage_payload(read_tokens())
         print("4) Real read_tokens() sanitized output:", json.dumps(real_safe))
+
+        # 5) /api/agent-status v2 scanner test
+        claude_dir = tmp / "claude_projects" / "C--Users-test-projetos-meu-app"
+        claude_dir.mkdir(parents=True)
+        (claude_dir / "sess-claude-1.jsonl").write_text(
+            json.dumps({
+                "type": "assistant",
+                "cwd": r"C:\Users\test\projetos\meu-app",
+                "message": {
+                    "role": "assistant",
+                    "model": "claude-opus-5-5",
+                    "content": [{"type": "tool_use", "name": "Bash"}],
+                },
+            }) + "\n",
+            encoding="utf-8",
+        )
+        t3_dir = tmp / "t3_providers" / "antigravity" / "inst1" / "antigravity-acp" / "brain" / "conv-agy-1" / ".system_generated" / "logs"
+        t3_dir.mkdir(parents=True)
+        (t3_dir / "transcript.jsonl").write_text(
+            json.dumps({
+                "type": "PLANNER_RESPONSE",
+                "model": "gemini-4-neon-medium",
+                "toolCalls": [{"name": "edit_file"}],
+                "workspace": r"C:\Users\test\projetos\programacao-placa",
+            }) + "\n",
+            encoding="utf-8",
+        )
+        test_scanner = LocalAgentScanner(
+            claude_projects_dir=tmp / "claude_projects",
+            codex_sessions_dir=tmp / "codex_sessions",
+            t3_providers_dir=tmp / "t3_providers",
+        )
+        st_v2 = test_scanner.get_agent_status_v2(use_cache=False)
+        assert st_v2["v"] == 2 and st_v2["seq"] >= 1, st_v2
+        assert st_v2["agents"]["claude"]["active_count"] == 1, st_v2
+        assert st_v2["agents"]["claude"]["jobs"][0]["project"] == "meu-app", st_v2
+        assert st_v2["agents"]["claude"]["jobs"][0]["model"] == "opus", st_v2
+        assert st_v2["agents"]["claude"]["jobs"][0]["activity"] == "bash", st_v2
+        assert st_v2["agents"]["antigravity"]["active_count"] == 1, st_v2
+        assert st_v2["agents"]["antigravity"]["jobs"][0]["project"] == "programacao-placa", st_v2
+        print("5) /api/agent-status v2 scanner OK")
 
     print("SELF-TEST OK")
     return 0
