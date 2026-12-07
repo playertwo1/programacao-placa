@@ -1,7 +1,0 @@
-{"schema":1,"generatedAt":"2026-12-03T15:00:00Z","total":5,"counts":{"agenda":2,"opportunity":2,"other":1},"items":[
-{"source":"suggestion","id":901,"group":"agenda","category":"agenda","label":"Retorno","approveLabel":"Agendar","title":"Enviar as taxas da maquininha e confirmar a entrega do cartão na agência","client":"Padaria Exemplo","detail":"Sem data prevista","confidence":98,"canApprove":true,"canReject":true},
-{"source":"suggestion","id":902,"group":"agenda","category":"agenda","label":"Retorno","approveLabel":"Agendar","title":"Dar posição sobre a linha de crédito","client":"Oficina Modelo","detail":"Previsto para 2026-12-05","confidence":88,"dueOn":"2026-12-05","canApprove":true,"canReject":true},
-{"source":"suggestion","id":903,"group":"opportunity","category":"opportunity","label":"Oportunidade","approveLabel":"Criar oport.","title":"Capital de giro para reforma da loja","client":"Mercado Fictício","detail":"Etapa lead · R$ 95.000","confidence":96,"canApprove":true,"canReject":true},
-{"source":"suggestion","id":904,"group":"opportunity","category":"opportunity","label":"Oportunidade","approveLabel":"Criar oport.","title":"Cobrança por boleto","client":"Estúdio Teste","detail":"Etapa lead","confidence":91,"canApprove":true,"canReject":true},
-{"source":"fact_suggestion","id":905,"group":"other","category":"fact","label":"Fato do cliente","title":"Prefere contato por telefone","client":"Padaria Exemplo","confidence":80,"canApprove":false,"canReject":false}
-],"truncated":false}

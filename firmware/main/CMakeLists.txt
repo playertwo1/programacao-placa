@@ -1,16 +1,8 @@
 set(fontes_app "main.c" "wifi_ui.c" "memory.c" "weather.c" "portal.c" "extras.c"
-               "lv_mem_psram.c" "produto_ganchos.c")
+               "lv_mem_psram.c" "produto_ganchos.c"
+               "hub.c" "mqtt_link.c" "clawd.c" "clawd_quadros.c" "historico_agentes.c")
 if(CONFIG_APP_DEV_TOOLS)
     list(APPEND fontes_app "harness.c")
-endif()
-if(NOT CONFIG_APP_TRABALHO)
-    list(APPEND fontes_app "hub.c" "mqtt_link.c" "clawd.c" "clawd_quadros.c" "historico_agentes.c")
-endif()
-if(NOT CONFIG_APP_PROGRAMACAO)
-    list(APPEND fontes_app "orbit.c" "orbit_json.c" "orbit_resp.c" "trabalho_ui.c" "trabalho_msg.c" "trabalho_agenda.c" "trabalho_revisar.c")
-endif()
-if(NOT CONFIG_APP_TRABALHO AND NOT CONFIG_APP_PROGRAMACAO)
-    list(APPEND fontes_app "ai.c")
 endif()
 
 idf_component_register(

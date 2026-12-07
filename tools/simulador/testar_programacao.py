@@ -75,12 +75,10 @@ CLAWD = (18, 70, 462, 430)
 
 
 def test_unit_and_default():
-    print("[1/3] Auto-testes C (f1_f4_teste no programacao, orbit_teste no padrão)...")
+    print("[1/3] Auto-testes C (f1_f4_teste no programacao)...")
     out_p = run_cmds(EXE_PROG, ["f1_f4_teste", "esperar 250", "sair"])
     assert "f1_f4_teste: tudo certo" in out_p, out_p
-    out_d = run_cmds(EXE_DEF, ["orbit_teste", "esperar 250", "sair"])
-    assert "orbit_teste: tudo certo" in out_d, out_d
-    print("   OK: simulador programacao e padrao")
+    print("   OK: simulador programacao")
 
 
 def test_sala_e_navegacao():

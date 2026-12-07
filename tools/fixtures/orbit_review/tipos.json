@@ -1,9 +1,0 @@
-{"schema":1,"generatedAt":"2026-12-03T15:00:00Z","total":7,"counts":{"agenda":1,"opportunity":1,"other":5},"items":[
-{"source":"suggestion","id":911,"group":"agenda","category":"agenda","label":"Retorno","approveLabel":"Agendar","title":"Ligar para confirmar a visita","client":"Padaria Exemplo","detail":"Previsto para 2026-12-05","confidence":93,"dueOn":"2026-12-05","canApprove":true,"canReject":true},
-{"source":"suggestion","id":912,"group":"opportunity","category":"opportunity","label":"Oportunidade","approveLabel":"Criar oport.","title":"Consórcio de veículo","client":"Oficina Modelo","detail":"Etapa lead","confidence":90,"canApprove":true,"canReject":true},
-{"source":"fact_suggestion","id":913,"group":"other","category":"fact","label":"Fato do cliente","title":"Abre às 6h e fecha às 14h","client":"Padaria Exemplo","confidence":82,"canApprove":false,"canReject":false},
-{"source":"relation_suggestion","id":914,"group":"other","category":"relation","label":"Relação","title":"Sócia da Oficina Modelo","client":"Mercado Fictício","confidence":77,"canApprove":false,"canReject":false},
-{"source":"suggestion","id":915,"group":"other","category":"summary","label":"Resumo","approveLabel":"Salvar resumo","title":"Cliente quer reduzir as taxas antes do Natal","client":"Estúdio Teste","confidence":85,"canApprove":true,"canReject":true},
-{"source":"suggestion","id":916,"group":"other","category":"obsidian","label":"Nota Obsidian","title":"Atualizar nota da reunião de carteira","confidence":70,"canApprove":false,"canReject":true},
-{"source":"suggestion","id":917,"group":"other","category":"fact","label":"Fato do cliente","approveLabel":"Salvar no cliente","title":"Prefere receber por WhatsApp","client":"Oficina Modelo","confidence":88,"canApprove":true,"canReject":true}
-],"truncated":false}

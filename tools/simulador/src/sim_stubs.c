@@ -5,7 +5,6 @@
 #include <sys/stat.h>
 #include <direct.h>
 #include "audio.h"
-#include "ai.h"
 #include "battery.h"
 #include "crypto_box.h"
 #include "esp_app_desc.h"
@@ -132,15 +131,7 @@ void sdcard_ui_open(void) {}
 void sdcard_ui_close(void) {}
 bool sdcard_ui_is_open(void) { return false; }
 
-// ---- IA e áudio: desligados (a placa real fala; o simulador só mostra) ----
-bool ai_start(void) { return false; }
-bool ai_ask(const int16_t *p, int s, int r) { (void)p; (void)s; (void)r; return false; }
-bool ai_ask_text(const char *p) { (void)p; return false; }
-ai_state_t ai_state(void) { return AI_OFF; }
-void ai_texts(char *h, size_t hl, char *a, size_t al) { if (hl) h[0] = 0; if (al) a[0] = 0; }
-int ai_timings_get(ai_timing_t *o, int m) { (void)o; (void)m; return 0; }
-bool ai_last_added_task(char *o, size_t l) { (void)o; (void)l; return false; }
-bool ai_memory_busy(void) { return false; }
+// ---- áudio: desligado no simulador ----
 
 static int s_vol = 90, s_cat_som[AUDIO_CAT_COUNT], s_cat_vol[AUDIO_CAT_COUNT] = {90, 90, 90};
 bool audio_start(void) { return true; }

@@ -3,12 +3,9 @@
 # Não conhece Clawd, Orbit, portal nem Wi-Fi do produto: o main registra o que o núcleo precisa (produto.h).
 set(fontes_core "ui_common.c" "audio.c" "battery.c" "net.c" "tasks_ui.c" "alarms.c" "sdcard_store.c" "notif_ui.c"
                 "settings_ui.c" "persist.c" "http_util.c" "util.c" "crypto_box.c" "nav.c"
-                "descanso_eco.c" "produto.c" "troca.c"
+                "descanso_eco.c" "produto.c" "troca.c" "agenda_ui.c"
                 "fonts/font_inter_20.c" "fonts/font_inter_24.c" "fonts/font_inter_36.c" "fonts/font_inter_80.c"
                 "bento/bento_ui.cpp")
-if(NOT CONFIG_APP_TRABALHO)
-    list(APPEND fontes_core "agenda_ui.c")
-endif()
 
 idf_component_register(
     SRCS ${fontes_core}

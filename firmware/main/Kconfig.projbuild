@@ -12,25 +12,17 @@ endmenu
 menu "Produto"
 
     config APP_PRODUTO
-        string "Identificador do produto (programacao ou trabalho)"
+        string "Identificador do produto (programacao)"
         default "programacao"
         help
-            Dois firmwares na mesma placa (docs/roadmap/DOIS-FIRMWARES.md). O
-            identificador é conferido antes de uma troca de firmware (F4.2).
-
-    config APP_TRABALHO
-        bool "Produto Trabalho (Orbit): abre a tela Trabalho e desliga a conversa por voz"
-        default n
-        help
-            Ligado só pelo alvo trabalho (sdkconfig.trabalho). Sem voz (D7): o
-            assistente de IA não sobe. A tela Trabalho vira o início.
+            Identificador do firmware Programação (Clawd) gravado na placa.
 
     config APP_PROGRAMACAO
         bool "Produto Programação: Clawd na tela inicial e sem voz"
-        default n
+        default y
         help
-            Ligado pelo alvo programacao (sdkconfig.programacao). Sem voz (D7): o
-            assistente de IA não sobe. O Clawd substitui o Descanso.
+            Produto Programação (Clawd). Sem voz: o assistente de IA não sobe.
+            O Clawd substitui o Descanso.
 
 endmenu
 

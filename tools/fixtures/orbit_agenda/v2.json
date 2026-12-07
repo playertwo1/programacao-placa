@@ -1,6 +1,0 @@
-{"schema":2,"generatedAt":"2026-12-03T15:00:00Z","timezone":"America/Sao_Paulo","day":"2026-12-03","calendarOk":true,"total":4,"items":[
-{"kind":"followup","id":58,"title":"Receber cliente na agência para conversar sobre valores","client":"Padaria Exemplo","time":null,"allDay":false,"on":"2026-11-28","overdue":true},
-{"kind":"calendar","id":"ev-9","title":"Reunião de carteira","time":"14:00","allDay":false},
-{"kind":"followup","id":71,"title":"Abrir conta PJ","client":"Oficina Modelo","time":"10:00","allDay":false,"alarmTime":"09:50","on":"2026-12-04"},
-{"kind":"followup","id":72,"title":"Ligar sobre Pronampe","time":null,"allDay":false,"on":"2026-12-08"}
-],"truncated":false}
