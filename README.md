@@ -9,7 +9,7 @@ Firmware **Programação** para a Waveshare ESP32-S3-Touch-AMOLED-2.16, acompanh
 > [!IMPORTANT]
 > **Instalar o app da bandeja**
 >
-> [Baixar instalador para Windows (.exe)](https://github.com/playertwo1/programacao-placa/releases/latest/download/ProgramacaoPlaca-Setup.exe) · [Ver todas as versões](https://github.com/playertwo1/programacao-placa/releases)
+> [Baixar instalador para Windows (.exe)](https://github.com/playertwo1/programacao-placa/releases/download/v1.0.0/ProgramacaoPlaca-Setup.exe) · [Ver todas as versões](https://github.com/playertwo1/programacao-placa/releases)
 >
 > Requisito no PC: **Python 3.12** instalado. O app de bandeja inclui o runtime do .NET.
 >
