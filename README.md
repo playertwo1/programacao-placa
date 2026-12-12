@@ -9,15 +9,11 @@ Firmware **Programação** para a Waveshare ESP32-S3-Touch-AMOLED-2.16, acompanh
 > [!IMPORTANT]
 > **Instalar o app da bandeja**
 >
-> [Abrir o instalador](tools/tray/instalar.ps1) · No PowerShell, na pasta do repositório:
+> [Baixar instalador para Windows (.exe)](https://github.com/playertwo1/programacao-placa/releases/latest/download/ProgramacaoPlaca-Setup.exe) · [Ver todas as versões](https://github.com/playertwo1/programacao-placa/releases)
 >
-> ```powershell
-> powershell -ExecutionPolicy Bypass -File tools\tray\instalar.ps1
-> ```
+> Requisito no PC: **Python 3.12** instalado. O app de bandeja inclui o runtime do .NET.
 >
-> Requisitos no PC: **.NET 10 SDK** e **Python 3.12** instalados.
->
-> O instalador compila o executável, copia o app e os scripts do tokenserver para `%LOCALAPPDATA%\ProgramacaoPlaca`, registra o início com o Windows, cria o atalho **Programação Placa** no Menu Iniciar e inicia o app.
+> O instalador configura o app para iniciar com o Windows, cria o atalho **Programação Placa** no Menu Iniciar e inicia o servidor local.
 
 ## Visão geral
 

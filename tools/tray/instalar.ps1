@@ -8,13 +8,43 @@ $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repo = (Resolve-Path (Join-Path $dir "..\..")).Path
 $dest = Join-Path $env:LOCALAPPDATA "ProgramacaoPlaca"
 $exe = Join-Path $dest "ProgramacaoPlacaTray.exe"
+$prebuiltExe = Join-Path $dir "ProgramacaoPlacaTray.exe"
 
-Write-Output "Compilando..."
-Push-Location $dir
-try {
-    dotnet publish ProgramacaoPlacaTray.csproj -c Release -r win-x64 --no-self-contained -o dist | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw "dotnet publish falhou" }
-} finally { Pop-Location }
+$pythonCandidates = @()
+foreach ($pathEntry in ($env:PATH -split [IO.Path]::PathSeparator)) {
+    if ($pathEntry -and $pathEntry -notmatch "WindowsApps") {
+        $pythonCandidates += Join-Path $pathEntry.Trim('"') "python.exe"
+    }
+}
+$pythonRoot = Join-Path $env:LOCALAPPDATA "Programs\Python"
+if (Test-Path -LiteralPath $pythonRoot) {
+    $pythonCandidates += Get-ChildItem -LiteralPath $pythonRoot -Directory -Filter "Python312" |
+        ForEach-Object { Join-Path $_.FullName "python.exe" }
+}
+$python312 = $pythonCandidates | Where-Object { Test-Path -LiteralPath $_ } |
+    Where-Object { (& $_ -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')") -eq "3.12" } |
+    Select-Object -First 1
+if (-not $python312) {
+    Add-Type -AssemblyName PresentationFramework
+    [System.Windows.MessageBox]::Show(
+        "Instale o Python 3.12 e execute este instalador novamente.",
+        "Python 3.12 necessário", "OK", "Warning"
+    ) | Out-Null
+    throw "Python 3.12 não foi encontrado."
+}
+
+if (-not (Test-Path -LiteralPath $prebuiltExe)) {
+    $prebuiltExe = Join-Path $dir "dist\ProgramacaoPlacaTray.exe"
+}
+if (-not (Test-Path -LiteralPath $prebuiltExe)) {
+    Write-Output "Compilando..."
+    Push-Location $dir
+    try {
+        dotnet publish ProgramacaoPlacaTray.csproj -c Release -r win-x64 --self-contained true -o dist | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "dotnet publish falhou" }
+    } finally { Pop-Location }
+    $prebuiltExe = Join-Path $dir "dist\ProgramacaoPlacaTray.exe"
+}
 
 Write-Output "Parando instância antiga..."
 Get-Process ProgramacaoPlacaTray -ErrorAction SilentlyContinue |
@@ -30,7 +60,7 @@ $ts = Join-Path $dest "tools\tokenserver"
 New-Item -ItemType Directory -Force $ts | Out-Null
 for ($tentativa = 0; ; $tentativa++) {
     try {
-        Copy-Item (Join-Path $dir "dist\ProgramacaoPlacaTray.exe") $exe -Force -ErrorAction Stop
+        Copy-Item $prebuiltExe $exe -Force -ErrorAction Stop
         break
     } catch [System.IO.IOException] {
         if ($tentativa -ge 30) { throw }
