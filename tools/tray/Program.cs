@@ -48,7 +48,17 @@ internal sealed class TrayAppContext : ApplicationContext
     private readonly string _repoRoot;
     private readonly string _scriptPath;
     private Process? _serverProcess;
+    private StreamWriter? _serverLog;
+    private bool _userStopped;
+    private int _consecutiveFailures;
+    private bool _refreshing;
+    private long _startupDeadline;
+    private DateTime _nextRestartAllowed = DateTime.MinValue;
     private string _lastSummary = "Iniciando servidor...";
+
+    private static readonly string DataDir = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ProgramacaoPlaca");
+    private static readonly string LogPath = Path.Combine(DataDir, "logs", "tokenserver.log");
 
     public TrayAppContext()
     {
@@ -58,7 +68,7 @@ internal sealed class TrayAppContext : ApplicationContext
 
         (_repoRoot, _scriptPath) = ResolvePaths();
 
-        _http = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
+        _http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
 
         _itemStatus = new ToolStripMenuItem("● Iniciando servidor...") { Enabled = false };
         _itemAgentes = new ToolStripMenuItem("Agentes: aguardando...") { Enabled = false };
@@ -69,7 +79,8 @@ internal sealed class TrayAppContext : ApplicationContext
 
         var itemOpenAgents = new ToolStripMenuItem("Ver /api/agent-status", null, (_, _) => OpenUrl($"http://127.0.0.1:{ServerPort}/api/agent-status"));
         var itemOpenTokens = new ToolStripMenuItem("Ver /api/tokens", null, (_, _) => OpenUrl($"http://127.0.0.1:{ServerPort}/api/tokens"));
-        var itemOpenFolder = new ToolStripMenuItem("Abrir pasta do projeto", null, (_, _) => OpenUrl(_repoRoot));
+        var itemOpenFolder = new ToolStripMenuItem("Abrir pasta do servidor", null, (_, _) => OpenUrl(_repoRoot));
+        var itemOpenLog = new ToolStripMenuItem("Abrir log do servidor", null, (_, _) => OpenUrl(LogPath));
 
         _itemAutoStart = new ToolStripMenuItem("Iniciar com o Windows")
         {
@@ -77,6 +88,11 @@ internal sealed class TrayAppContext : ApplicationContext
             Checked = IsAutoStartEnabled()
         };
         _itemAutoStart.Click += (_, _) => SetAutoStart(_itemAutoStart.Checked);
+        if (_itemAutoStart.Checked)
+        {
+            // Mantém o registro apontando para o exe atual (corrige caminhos antigos).
+            SetAutoStart(true);
+        }
 
         var itemExit = new ToolStripMenuItem("Sair", null, (_, _) => ExitApp());
 
@@ -91,6 +107,7 @@ internal sealed class TrayAppContext : ApplicationContext
         menu.Items.Add(itemOpenAgents);
         menu.Items.Add(itemOpenTokens);
         menu.Items.Add(itemOpenFolder);
+        menu.Items.Add(itemOpenLog);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(_itemAutoStart);
         menu.Items.Add(itemExit);
@@ -170,8 +187,39 @@ internal sealed class TrayAppContext : ApplicationContext
         return "127.0.0.1";
     }
 
+    private static string? ResolvePython()
+    {
+        var candidates = new List<string>();
+        var path = Environment.GetEnvironmentVariable("PATH") ?? "";
+        foreach (var d in path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (d.Contains("WindowsApps", StringComparison.OrdinalIgnoreCase)) continue; // alias da Store
+            candidates.Add(Path.Combine(d.Trim('"'), "python.exe"));
+        }
+        foreach (var root in new[]
+        {
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Python"),
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles)
+        })
+        {
+            try
+            {
+                if (!Directory.Exists(root)) continue;
+                foreach (var d in Directory.GetDirectories(root, "Python3*").OrderByDescending(x => x))
+                {
+                    candidates.Add(Path.Combine(d, "python.exe"));
+                }
+            }
+            catch
+            {
+            }
+        }
+        return candidates.FirstOrDefault(File.Exists);
+    }
+
     private void StartServer()
     {
+        _userStopped = false;
         if (_serverProcess is not null && !_serverProcess.HasExited)
         {
             return;
@@ -181,19 +229,47 @@ internal sealed class TrayAppContext : ApplicationContext
             UpdateUiOffline("tokenserver.py não encontrado");
             return;
         }
+        var python = ResolvePython();
+        if (python is null)
+        {
+            UpdateUiOffline("Python não encontrado");
+            return;
+        }
 
         try
         {
+            Directory.CreateDirectory(Path.GetDirectoryName(LogPath)!);
+            if (File.Exists(LogPath) && new FileInfo(LogPath).Length > 2_000_000)
+            {
+                File.Move(LogPath, LogPath + ".old", true);
+            }
+            _serverLog?.Dispose();
+            _serverLog = new StreamWriter(new FileStream(LogPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite)) { AutoFlush = true };
+            _serverLog.WriteLine($"--- {DateTime.Now:yyyy-MM-dd HH:mm:ss} iniciando {python} {_scriptPath}");
+
             var psi = new ProcessStartInfo
             {
-                FileName = "python",
-                Arguments = $"\"{_scriptPath}\" --host 0.0.0.0 --port {ServerPort}",
+                FileName = python,
+                Arguments = $"-u \"{_scriptPath}\" --host 0.0.0.0 --port {ServerPort}",
                 WorkingDirectory = Path.GetDirectoryName(_scriptPath) ?? _repoRoot,
                 UseShellExecute = false,
                 CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
                 WindowStyle = ProcessWindowStyle.Hidden
             };
-            _serverProcess = Process.Start(psi);
+            psi.Environment["PYTHONIOENCODING"] = "utf-8";
+            var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
+            var log = _serverLog;
+            proc.OutputDataReceived += (_, e) => WriteLog(log, e.Data);
+            proc.ErrorDataReceived += (_, e) => WriteLog(log, e.Data);
+            proc.Exited += (_, _) => WriteLog(log, $"--- {DateTime.Now:yyyy-MM-dd HH:mm:ss} servidor saiu (código {SafeExitCode(proc)})");
+            proc.Start();
+            proc.BeginOutputReadLine();
+            proc.BeginErrorReadLine();
+            _serverProcess = proc;
+            _consecutiveFailures = 0;
+            _startupDeadline = Environment.TickCount64 + 120_000;
             _itemStartStop.Text = "Parar servidor";
         }
         catch (Exception ex)
@@ -202,8 +278,26 @@ internal sealed class TrayAppContext : ApplicationContext
         }
     }
 
+    private static void WriteLog(StreamWriter? log, string? line)
+    {
+        if (log is null || line is null) return;
+        try
+        {
+            lock (log) log.WriteLine(line);
+        }
+        catch
+        {
+        }
+    }
+
+    private static string SafeExitCode(Process p)
+    {
+        try { return p.ExitCode.ToString(); } catch { return "?"; }
+    }
+
     private void StopServer()
     {
+        _userStopped = true;
         try
         {
             if (_serverProcess is not null && !_serverProcess.HasExited)
@@ -246,10 +340,19 @@ internal sealed class TrayAppContext : ApplicationContext
 
     private async Task RefreshStatusAsync()
     {
+        if (_refreshing || _userStopped) return;
+        _refreshing = true;
+        var current = _serverProcess;
+        bool online = false;
         try
         {
             var pingJson = await _http.GetStringAsync($"http://127.0.0.1:{ServerPort}/api/ping");
+            if (_userStopped || current != _serverProcess) return;
+            online = true;
+            _startupDeadline = 0;
+            _consecutiveFailures = 0;
             var agentsJson = await _http.GetStringAsync($"http://127.0.0.1:{ServerPort}/api/agent-status");
+            if (_userStopped || current != _serverProcess) return;
 
             bool ouConnected = false;
             int ouAccounts = 0;
@@ -287,10 +390,47 @@ internal sealed class TrayAppContext : ApplicationContext
             _notifyIcon.Text = tip.Length > 63 ? tip[..63] : tip;
             _lastSummary = $"LAN {lanIp}:{ServerPort}\n{_itemAgentes.Text}\n{_itemOpenUsage.Text}";
         }
-        catch
+        catch (Exception ex)
         {
+            if (_userStopped || current != _serverProcess) return;
+            if (online)
+            {
+                _notifyIcon.Icon = _iconOn;
+                _itemStatus.Text = "Servidor ativo · dados indisponíveis";
+                _itemAgentes.Text = "Agentes: aguardando atualização";
+                _notifyIcon.Text = "Placa Programação · aguardando dados";
+                return;
+            }
             UpdateUiOffline("Sem resposta na porta 8737");
+            Watchdog(ex.GetType().Name);
         }
+        finally
+        {
+            _refreshing = false;
+        }
+    }
+
+    // Reinicia o servidor se ele caiu ou travou (exceto se o usuário parou).
+    private void Watchdog(string reason)
+    {
+        if (_userStopped) return;
+        bool dead = _serverProcess is null || _serverProcess.HasExited;
+        // Dê tempo ao Python para abrir a porta durante uma partida lenta.
+        if (!dead && Environment.TickCount64 < _startupDeadline) return;
+        _consecutiveFailures++;
+        if (!dead && _consecutiveFailures < 5) return;
+        if (DateTime.Now < _nextRestartAllowed) return;
+        _nextRestartAllowed = DateTime.Now.AddSeconds(10);
+        if (!dead)
+        {
+            if (_serverLog != null) WriteLog(_serverLog, $"--- {DateTime.Now:yyyy-MM-dd HH:mm:ss} reinício após 5 falhas de ping ({reason})");
+            try { _serverProcess!.Kill(entireProcessTree: true); _serverProcess.WaitForExit(2000); } catch { }
+        }
+        _serverProcess?.Dispose();
+        _serverProcess = null;
+        _consecutiveFailures = 0;
+        StartServer();
+        _userStopped = false;
     }
 
     private static int GetActiveCount(JsonElement agents, string provider)
@@ -369,6 +509,7 @@ internal sealed class TrayAppContext : ApplicationContext
         _notifyIcon.Visible = false;
         _notifyIcon.Dispose();
         _http.Dispose();
+        _serverLog?.Dispose();
         ExitThread();
     }
 }
