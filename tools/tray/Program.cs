@@ -263,14 +263,28 @@ internal sealed class TrayAppContext : ApplicationContext
 
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(LogPath)!);
-            if (File.Exists(LogPath) && new FileInfo(LogPath).Length > 2_000_000)
+            CloseServerLog();
+            try
             {
-                File.Move(LogPath, LogPath + ".old", true);
+                Directory.CreateDirectory(Path.GetDirectoryName(LogPath)!);
+                if (File.Exists(LogPath) && new FileInfo(LogPath).Length > 2_000_000)
+                {
+                    File.Move(LogPath, LogPath + ".old", true);
+                }
             }
-            _serverLog?.Dispose();
-            _serverLog = new StreamWriter(new FileStream(LogPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite)) { AutoFlush = true };
-            _serverLog.WriteLine($"--- {DateTime.Now:yyyy-MM-dd HH:mm:ss} iniciando {python} {_scriptPath}");
+            catch
+            {
+            }
+
+            try
+            {
+                _serverLog = new StreamWriter(new FileStream(LogPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete)) { AutoFlush = true };
+                WriteLog(_serverLog, $"--- {DateTime.Now:yyyy-MM-dd HH:mm:ss} iniciando {python} {_scriptPath}");
+            }
+            catch
+            {
+                CloseServerLog();
+            }
 
             var psi = new ProcessStartInfo
             {
@@ -302,7 +316,21 @@ internal sealed class TrayAppContext : ApplicationContext
         }
         catch (Exception ex)
         {
+            CloseServerLog();
             UpdateUiOffline($"Falha ao iniciar: {ex.Message}");
+        }
+    }
+
+    private void CloseServerLog()
+    {
+        var log = Interlocked.Exchange(ref _serverLog, null);
+        if (log is null) return;
+        try
+        {
+            lock (log) log.Dispose();
+        }
+        catch
+        {
         }
     }
 
@@ -341,6 +369,7 @@ internal sealed class TrayAppContext : ApplicationContext
         {
             _serverProcess?.Dispose();
             _serverProcess = null;
+            CloseServerLog();
         }
         _externalServerActive = false;
         _itemStartStop.Text = "Iniciar servidor";
@@ -504,6 +533,7 @@ internal sealed class TrayAppContext : ApplicationContext
         }
         _serverProcess?.Dispose();
         _serverProcess = null;
+        CloseServerLog();
         _consecutiveFailures = 0;
         StartServer();
         _userStopped = false;
@@ -620,7 +650,7 @@ internal sealed class TrayAppContext : ApplicationContext
         _notifyIcon.Visible = false;
         _notifyIcon.Dispose();
         _http.Dispose();
-        _serverLog?.Dispose();
+        CloseServerLog();
         ExitThread();
     }
 }
