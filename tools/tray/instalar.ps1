@@ -46,6 +46,16 @@ if (-not (Test-Path -LiteralPath $prebuiltExe)) {
     $prebuiltExe = Join-Path $dir "dist\ProgramacaoPlacaTray.exe"
 }
 
+$taskName = "ProgramacaoPlacaTray"
+Write-Output "Removendo tarefa agendada antiga (se existir)..."
+try {
+    if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
+        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+    }
+} catch {
+    Write-Warning "Não foi possível remover a tarefa agendada antiga '$taskName': $($_.Exception.Message)"
+}
+
 Write-Output "Parando instância antiga..."
 Get-Process ProgramacaoPlacaTray -ErrorAction SilentlyContinue |
     Where-Object { $_.Path -eq $exe } | Stop-Process -Force
@@ -84,19 +94,6 @@ $s.TargetPath = $exe
 $s.WorkingDirectory = $dest
 $s.Save()
 
-Write-Output "Registrando tarefa agendada (abre no login e reabre se fechar)..."
-$taskName = "ProgramacaoPlacaTray"
-$action = New-ScheduledTaskAction -Execute $exe -WorkingDirectory $dest
-$logon = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-$watch = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-    -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero)
-$settings.Priority = 5  # Prioridade normal para o app e o Python.
-$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
-Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($logon, $watch) `
-    -Settings $settings -Principal $principal -Force | Out-Null
-
 Write-Output "Iniciando..."
-# Pelo Agendador, para o app não ficar preso ao terminal que rodou o instalador.
-Start-ScheduledTask -TaskName $taskName
+Start-Process -FilePath $exe -WorkingDirectory $dest
 Write-Output "Instalado: $exe"

@@ -39,6 +39,7 @@ internal sealed class TrayAppContext : ApplicationContext
     private readonly ToolStripMenuItem _itemStatus;
     private readonly ToolStripMenuItem _itemAgentes;
     private readonly ToolStripMenuItem _itemOpenUsage;
+    private readonly ToolStripMenuItem _itemRestart;
     private readonly ToolStripMenuItem _itemStartStop;
     private readonly ToolStripMenuItem _itemAutoStart;
 
@@ -50,6 +51,7 @@ internal sealed class TrayAppContext : ApplicationContext
     private Process? _serverProcess;
     private StreamWriter? _serverLog;
     private bool _userStopped;
+    private bool _externalServerActive;
     private int _consecutiveFailures;
     private bool _refreshing;
     private long _startupDeadline;
@@ -74,7 +76,7 @@ internal sealed class TrayAppContext : ApplicationContext
         _itemAgentes = new ToolStripMenuItem("Agentes: aguardando...") { Enabled = false };
         _itemOpenUsage = new ToolStripMenuItem("OpenUsage: verificando...") { Enabled = false };
 
-        var itemRestart = new ToolStripMenuItem("Reiniciar servidor", null, (_, _) => RestartServer());
+        _itemRestart = new ToolStripMenuItem("Reiniciar servidor", null, (_, _) => RestartServer());
         _itemStartStop = new ToolStripMenuItem("Parar servidor", null, (_, _) => ToggleServer());
 
         var itemOpenAgents = new ToolStripMenuItem("Ver /api/agent-status", null, (_, _) => OpenUrl($"http://127.0.0.1:{ServerPort}/api/agent-status"));
@@ -101,7 +103,7 @@ internal sealed class TrayAppContext : ApplicationContext
         menu.Items.Add(_itemAgentes);
         menu.Items.Add(_itemOpenUsage);
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(itemRestart);
+        menu.Items.Add(_itemRestart);
         menu.Items.Add(_itemStartStop);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(itemOpenAgents);
@@ -156,8 +158,27 @@ internal sealed class TrayAppContext : ApplicationContext
             dir = dir.Parent;
         }
 
-        const string fallbackRoot = @"C:\Users\notefael\projetos\programacao-placa";
-        return (fallbackRoot, Path.Combine(fallbackRoot, "tools", "tokenserver", "tokenserver.py"));
+        var installedCandidate = Path.Combine(DataDir, "tools", "tokenserver", "tokenserver.py");
+        if (File.Exists(installedCandidate))
+        {
+            return (DataDir, installedCandidate);
+        }
+
+        var fallbackDir = Directory.Exists(DataDir) ? DataDir : AppContext.BaseDirectory;
+        return (fallbackDir, string.Empty);
+    }
+
+    private static bool IsPortListening(int port)
+    {
+        try
+        {
+            var listeners = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners();
+            return listeners.Any(ep => ep.Port == port);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static string GetLanIp()
@@ -224,9 +245,13 @@ internal sealed class TrayAppContext : ApplicationContext
         {
             return;
         }
-        if (!File.Exists(_scriptPath))
+        if (IsPortListening(ServerPort))
         {
-            UpdateUiOffline("tokenserver.py não encontrado");
+            return;
+        }
+        if (string.IsNullOrWhiteSpace(_scriptPath) || !File.Exists(_scriptPath))
+        {
+            UpdateUiOffline("tokenserver.py não encontrado (reinstale o app)");
             return;
         }
         var python = ResolvePython();
@@ -268,9 +293,12 @@ internal sealed class TrayAppContext : ApplicationContext
             proc.BeginOutputReadLine();
             proc.BeginErrorReadLine();
             _serverProcess = proc;
+            _externalServerActive = false;
             _consecutiveFailures = 0;
             _startupDeadline = Environment.TickCount64 + 120_000;
             _itemStartStop.Text = "Parar servidor";
+            _itemStartStop.Enabled = true;
+            _itemRestart.Enabled = true;
         }
         catch (Exception ex)
         {
@@ -314,12 +342,19 @@ internal sealed class TrayAppContext : ApplicationContext
             _serverProcess?.Dispose();
             _serverProcess = null;
         }
+        _externalServerActive = false;
         _itemStartStop.Text = "Iniciar servidor";
+        _itemStartStop.Enabled = true;
+        _itemRestart.Enabled = true;
         UpdateUiOffline("Servidor parado");
     }
 
     private void RestartServer()
     {
+        if (_externalServerActive)
+        {
+            return;
+        }
         StopServer();
         StartServer();
         _ = RefreshStatusAsync();
@@ -327,6 +362,10 @@ internal sealed class TrayAppContext : ApplicationContext
 
     private void ToggleServer()
     {
+        if (_externalServerActive)
+        {
+            return;
+        }
         if (_serverProcess is not null && !_serverProcess.HasExited)
         {
             StopServer();
@@ -351,17 +390,24 @@ internal sealed class TrayAppContext : ApplicationContext
             online = true;
             _startupDeadline = 0;
             _consecutiveFailures = 0;
+            bool isManagedRunning = _serverProcess is not null && !_serverProcess.HasExited;
+            _externalServerActive = !isManagedRunning;
             var agentsJson = await _http.GetStringAsync($"http://127.0.0.1:{ServerPort}/api/agent-status");
             if (_userStopped || current != _serverProcess) return;
 
             bool ouConnected = false;
             int ouAccounts = 0;
+            string? ouError = null;
             using (var pingDoc = JsonDocument.Parse(pingJson))
             {
                 if (pingDoc.RootElement.TryGetProperty("openusage", out var ou))
                 {
                     ouConnected = ou.TryGetProperty("connected", out var c) && c.GetBoolean();
                     ouAccounts = ou.TryGetProperty("accounts", out var a) && a.TryGetInt32(out var n) ? n : 0;
+                    if (ou.TryGetProperty("error", out var err) && err.ValueKind == JsonValueKind.String)
+                    {
+                        ouError = err.GetString();
+                    }
                 }
             }
 
@@ -379,12 +425,26 @@ internal sealed class TrayAppContext : ApplicationContext
             int total = claude + codex + agy;
             string lanIp = GetLanIp();
             _notifyIcon.Icon = _iconOn;
-            _itemStartStop.Text = (_serverProcess is not null && !_serverProcess.HasExited) ? "Parar servidor" : "Reiniciar servidor";
-            _itemStatus.Text = $"● Ativo · LAN {lanIp}:{ServerPort}";
+            if (isManagedRunning)
+            {
+                _itemStartStop.Text = "Parar servidor";
+                _itemStartStop.Enabled = true;
+                _itemRestart.Enabled = true;
+                _itemStatus.Text = $"● Ativo · LAN {lanIp}:{ServerPort}";
+            }
+            else
+            {
+                _itemStartStop.Text = "Servidor externo ativo";
+                _itemStartStop.Enabled = false;
+                _itemRestart.Enabled = false;
+                _itemStatus.Text = $"● Ativo (externo) · LAN {lanIp}:{ServerPort}";
+            }
             _itemAgentes.Text = $"Agentes: {total} ativo(s) (Claude {claude} · Codex {codex} · Agy {agy})";
             _itemOpenUsage.Text = ouConnected
                 ? $"OpenUsage: conectado ({ouAccounts} contas)"
-                : "OpenUsage: fechado (fallback ativo)";
+                : string.Equals(ouError, "not_checked", StringComparison.Ordinal)
+                    ? "OpenUsage: verificando..."
+                    : "OpenUsage: fechado (fallback ativo)";
 
             string tip = $"Placa Programação · Ativo ({total} agente(s))";
             _notifyIcon.Text = tip.Length > 63 ? tip[..63] : tip;
@@ -396,9 +456,25 @@ internal sealed class TrayAppContext : ApplicationContext
             if (online)
             {
                 _notifyIcon.Icon = _iconOn;
-                _itemStatus.Text = "Servidor ativo · dados indisponíveis";
+                if (_externalServerActive)
+                {
+                    _itemStartStop.Text = "Servidor externo ativo";
+                    _itemStartStop.Enabled = false;
+                    _itemRestart.Enabled = false;
+                    _itemStatus.Text = "● Ativo (externo) · dados indisponíveis";
+                }
+                else
+                {
+                    _itemStatus.Text = "Servidor ativo · dados indisponíveis";
+                }
                 _itemAgentes.Text = "Agentes: aguardando atualização";
                 _notifyIcon.Text = "Placa Programação · aguardando dados";
+                return;
+            }
+            _externalServerActive = false;
+            if (string.IsNullOrWhiteSpace(_scriptPath) || !File.Exists(_scriptPath))
+            {
+                UpdateUiOffline("tokenserver.py não encontrado (reinstale o app)");
                 return;
             }
             UpdateUiOffline("Sem resposta na porta 8737");
@@ -446,6 +522,11 @@ internal sealed class TrayAppContext : ApplicationContext
 
     private void UpdateUiOffline(string reason)
     {
+        _externalServerActive = false;
+        bool isManagedRunning = _serverProcess is not null && !_serverProcess.HasExited;
+        _itemStartStop.Text = isManagedRunning ? "Parar servidor" : "Iniciar servidor";
+        _itemStartStop.Enabled = true;
+        _itemRestart.Enabled = true;
         _notifyIcon.Icon = _iconOff;
         _itemStatus.Text = $"● Offline · {reason}";
         _itemAgentes.Text = "Agentes: —";
@@ -454,14 +535,44 @@ internal sealed class TrayAppContext : ApplicationContext
         _lastSummary = reason;
     }
 
-    private static void OpenUrl(string target)
+    private void OpenUrl(string target)
     {
+        if (string.IsNullOrWhiteSpace(target))
+        {
+            _notifyIcon.ShowBalloonTip(
+                4000,
+                "Não foi possível abrir",
+                "O caminho ou endereço configurado está vazio.",
+                ToolTipIcon.Warning);
+            return;
+        }
+
+        bool isWebUrl = Uri.TryCreate(target, UriKind.Absolute, out var uri)
+            && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
+        if (!isWebUrl && !File.Exists(target) && !Directory.Exists(target))
+        {
+            _notifyIcon.ShowBalloonTip(
+                4000,
+                "Não foi possível abrir",
+                $"O arquivo ou pasta não foi encontrado:\n{target}",
+                ToolTipIcon.Warning);
+            return;
+        }
+
         try
         {
             Process.Start(new ProcessStartInfo(target) { UseShellExecute = true });
         }
-        catch
+        catch (Exception ex)
         {
+            string motivo = string.IsNullOrWhiteSpace(ex.Message)
+                ? "verifique se o destino existe ou se há um aplicativo associado."
+                : ex.Message;
+            _notifyIcon.ShowBalloonTip(
+                4000,
+                "Não foi possível abrir",
+                $"Falha ao abrir {target}: {motivo}",
+                ToolTipIcon.Warning);
         }
     }
 
