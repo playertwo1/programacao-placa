@@ -1224,8 +1224,9 @@ static void build_idle_view(lv_obj_t *scr)
     s_wifi_btn = lv_button_create(s_idle_view);
     lv_obj_remove_style_all(s_wifi_btn);
 #ifdef CONFIG_APP_PROGRAMACAO
-    lv_obj_set_size(s_wifi_btn, 128, 60);
+    lv_obj_set_size(s_wifi_btn, 112, 60);
     lv_obj_set_pos(s_wifi_btn, 0, 0);
+    lv_obj_set_ext_click_area(s_wifi_btn, 10);
     lv_obj_add_event_cb(s_wifi_btn, on_wifi, LV_EVENT_CLICKED, NULL);
     s_wifi = ui_label(s_wifi_btn, &font_inter_20, COL_MUTED, NULL);
     lv_obj_set_pos(s_wifi, 24, 16);
@@ -1235,11 +1236,19 @@ static void build_idle_view(lv_obj_t *scr)
 
     s_agentes_contagem_faixa = lv_obj_create(s_idle_view);
     lv_obj_remove_style_all(s_agentes_contagem_faixa);
-    lv_obj_set_size(s_agentes_contagem_faixa, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_size(s_agentes_contagem_faixa, 112, 60);
+    lv_obj_set_style_bg_color(s_agentes_contagem_faixa, lv_color_hex(COL_SURFACE), 0);
+    lv_obj_set_style_bg_opa(s_agentes_contagem_faixa, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_agentes_contagem_faixa, 1, 0);
+    lv_obj_set_style_border_color(s_agentes_contagem_faixa, lv_color_hex(COL_DIVIDER), 0);
+    lv_obj_set_style_radius(s_agentes_contagem_faixa, 16, 0);
+    lv_obj_set_scrollable(s_agentes_contagem_faixa, false);
     lv_obj_set_flex_flow(s_agentes_contagem_faixa, LV_FLEX_FLOW_ROW);
-    lv_obj_set_style_pad_column(s_agentes_contagem_faixa, 8, 0);
-    lv_obj_align(s_agentes_contagem_faixa, LV_ALIGN_TOP_RIGHT, -96, 16);
+    lv_obj_set_flex_align(s_agentes_contagem_faixa, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(s_agentes_contagem_faixa, 10, 0);
+    lv_obj_align(s_agentes_contagem_faixa, LV_ALIGN_TOP_RIGHT, -104, 0);
     lv_obj_add_flag(s_agentes_contagem_faixa, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(s_agentes_contagem_faixa, 10);
     lv_obj_add_event_cb(s_agentes_contagem_faixa, on_agentes_tap, LV_EVENT_CLICKED, NULL);
 
     static const uint32_t cores_marca[3] = {0xD97757, 0xA855F7, 0x3FB950};
@@ -1249,23 +1258,30 @@ static void build_idle_view(lv_obj_t *scr)
     lv_obj_set_hidden(s_agentes_contagem_faixa, true);
 
     s_clock = ui_label(s_idle_view, &font_inter_24, COL_IVORY, NULL);
-    lv_obj_set_size(s_clock, 180, 28);
+    lv_obj_set_size(s_clock, 112, 28);
     lv_obj_set_style_text_align(s_clock, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_pos(s_clock, 150, 14);
+    lv_obj_set_pos(s_clock, 134, 16);
     s_date = NULL;
     s_weather_lbl = NULL;
 
-    // A barra do topo vira um grupo que some sozinho; um toque fora do Clawd a mostra de novo.
+    // A barra do topo aparece por 5 s ao ligar e some sozinha; um toque na tela a mostra de novo.
+    // Altura 70 px transparente para que a área de toque estendida (+10 px) dos alvos de 60 px funcione até y=69.
     s_barra = lv_obj_create(s_idle_view);
     lv_obj_remove_style_all(s_barra);
-    lv_obj_set_size(s_barra, 480, 60);
+    lv_obj_set_size(s_barra, 480, 70);
     lv_obj_set_pos(s_barra, 0, 0);
-    lv_obj_set_style_bg_color(s_barra, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(s_barra, LV_OPA_60, 0);
     lv_obj_set_scrollable(s_barra, false);
+    lv_obj_t *barra_fundo = lv_obj_create(s_barra);
+    lv_obj_remove_style_all(barra_fundo);
+    lv_obj_set_size(barra_fundo, 480, 60);
+    lv_obj_set_pos(barra_fundo, 0, 0);
+    lv_obj_set_style_bg_color(barra_fundo, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(barra_fundo, LV_OPA_60, 0);
+    lv_obj_set_scrollable(barra_fundo, false);
     lv_obj_t *itens[] = {s_wifi_btn, s_batt, s_agentes_contagem_faixa, s_clock};
     for (unsigned i = 0; i < sizeof itens / sizeof itens[0]; i++) lv_obj_set_parent(itens[i], s_barra);
-    lv_obj_set_hidden(s_barra, true);
+    s_barra_ate_us = esp_timer_get_time() + BARRA_VISIVEL_US;
+    lv_obj_set_hidden(s_barra, false);
     lv_obj_add_flag(s_idle_view, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_idle_view, on_sala_toque, LV_EVENT_CLICKED, NULL);
 

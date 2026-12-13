@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include "lvgl.h"
 
 #ifdef __cplusplus
@@ -32,6 +33,9 @@ lv_obj_t *ui_button(lv_obj_t *pai, int largura, int altura, int raio,
                     uint32_t fundo, uint32_t borda, int espessura,
                     const lv_font_t *fonte, uint32_t cor, const char *texto,
                     lv_event_cb_t evento, void *dados);
+lv_obj_t *ui_back_button(lv_obj_t *pai);
+lv_obj_t *ui_header(lv_obj_t *pai, const char *titulo, const char *subtitulo,
+                    uint32_t cor_subtitulo, bool com_voltar);
 void ui_close_all_overlays(void);
 
 #ifdef __cplusplus

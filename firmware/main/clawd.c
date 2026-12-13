@@ -206,6 +206,7 @@ void clawd_ui_embutir(lv_obj_t *pai)
     lv_obj_align(s_img, LV_ALIGN_CENTER, 0, 10);
     lv_obj_move_to_index(s_img, 0);  // atrás da barra do topo
     lv_obj_set_clickable(s_img, true);
+    lv_obj_add_flag(s_img, LV_OBJ_FLAG_EVENT_BUBBLE);
     lv_obj_add_event_cb(s_img, ao_tocar, LV_EVENT_CLICKED, NULL);
     lv_timer_create(passo, PASSO_MS, NULL);
 }

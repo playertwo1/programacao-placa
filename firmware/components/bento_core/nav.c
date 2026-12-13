@@ -86,6 +86,14 @@ void nav_pop_back(nav_back_fn fn)
     }
 }
 
+bool nav_back(void)
+{
+    if (s_stack_n <= 0) return false;
+    nav_back_fn fn = s_stack[--s_stack_n];
+    if (fn) fn();
+    return true;
+}
+
 void nav_reset(void)
 {
     s_cur = NAV_DESCANSO;
@@ -177,8 +185,7 @@ static bool dispatch(gesto_t g)
         // Vertical fica com a rolagem das listas do detalhe.
         if (g == G_DOWN) return false;
         if (g == G_RIGHT) {
-            nav_back_fn fn = s_stack[--s_stack_n];
-            if (fn) fn();
+            nav_back();
         }
         return true;
     }

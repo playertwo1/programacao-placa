@@ -322,10 +322,7 @@ static lv_obj_t *rotulo_dots(lv_obj_t *pai, const lv_font_t *fonte, uint32_t cor
 
 static lv_obj_t *cabecalho_v2(lv_obj_t *pai, const char *titulo, const char *sub, uint32_t cor_sub)
 {
-    rotulo_dots(pai, &font_inter_36, COL_IVORY, titulo, 24, 31, 432);
-    lv_obj_t *s = rotulo_dots(pai, &font_inter_20, cor_sub, sub, 24, 81, 432);
-    ui_divider(pai, 24, 114, 432);
-    return s;
+    return ui_header(pai, titulo, sub, cor_sub, nav_in_detail());
 }
 
 void hist_ag_abrir_detalhe(const hist_registro_t *reg)
@@ -532,11 +529,11 @@ void hist_ag_abrir(void)
     s_painel = ui_panel_fullscreen(lv_layer_top());
     lv_obj_set_clickable(s_painel, true);
     lv_obj_set_scrollable(s_painel, false);
-    lv_obj_set_pos(ui_label(s_painel, &font_inter_36, COL_IVORY, "Histórico de agentes"), 24, 27);
-    s_status = ui_label(s_painel, &font_inter_20, COL_IVORY, "");
-    lv_obj_set_pos(s_status, 24, 79);
-    s_atualizado = ui_label(s_painel, &font_inter_20, COL_MUTED, "");
-    lv_obj_set_pos(s_atualizado, 24, 107);
+    nav_push_back(hist_ag_fechar);
+    ui_back_button(s_painel);
+    rotulo_dots(s_painel, &font_inter_36, COL_IVORY, "Histórico", 100, 27, 356);
+    s_status = rotulo_dots(s_painel, &font_inter_20, COL_IVORY, "", 100, 79, 356);
+    s_atualizado = rotulo_dots(s_painel, &font_inter_20, COL_MUTED, "", 100, 107, 356);
     ui_divider(s_painel, 24, 139, 432);
     s_lista = lv_obj_create(s_painel);
     lv_obj_remove_style_all(s_lista);
@@ -545,7 +542,6 @@ void hist_ag_abrir(void)
     lv_obj_set_scroll_dir(s_lista, LV_DIR_VER);
     lv_obj_set_flex_flow(s_lista, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(s_lista, 8, 0);
-    nav_push_back(hist_ag_fechar);
     s_render_minuto = -1;
     hist_ag_tick();
 }

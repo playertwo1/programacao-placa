@@ -61,6 +61,50 @@ lv_obj_t *ui_button(lv_obj_t *pai, int largura, int altura, int raio,
     return botao;
 }
 
+static void on_header_back(lv_event_t *e)
+{
+    (void)e;
+    if (nav_gesture_consumed()) return;
+    nav_back();
+}
+
+lv_obj_t *ui_back_button(lv_obj_t *pai)
+{
+    lv_obj_t *btn = ui_button(pai, 64, 64, 14, COL_SURFACE, COL_DIVIDER, 1,
+                              &font_inter_24, COL_IVORY, LV_SYMBOL_LEFT,
+                              on_header_back, NULL);
+    lv_obj_set_pos(btn, 24, 32);
+    lv_obj_set_ext_click_area(btn, 8);
+    return btn;
+}
+
+lv_obj_t *ui_header(lv_obj_t *pai, const char *titulo, const char *subtitulo,
+                    uint32_t cor_subtitulo, bool com_voltar)
+{
+    int x = 24;
+    int largura = 432;
+    if (com_voltar) {
+        ui_back_button(pai);
+        x = 100;
+        largura = 356;
+    }
+
+    lv_obj_t *t = ui_label(pai, &font_inter_36, COL_IVORY, titulo);
+    lv_obj_set_width(t, largura);
+    lv_label_set_long_mode(t, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_height(t, lv_font_get_line_height(&font_inter_36));
+    lv_obj_set_pos(t, x, 31);
+
+    lv_obj_t *s = ui_label(pai, &font_inter_20, cor_subtitulo, subtitulo);
+    lv_obj_set_width(s, largura);
+    lv_label_set_long_mode(s, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_height(s, lv_font_get_line_height(&font_inter_20));
+    lv_obj_set_pos(s, x, 81);
+
+    ui_divider(pai, 24, 114, 432);
+    return s;
+}
+
 
 void ui_close_all_overlays(void)
 {

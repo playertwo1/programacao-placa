@@ -44,14 +44,10 @@ void wifi_ui_close(void)
     s_view = VIEW_HOME;
 }
 
-// Cabeçalho comum: título 36 px, resumo 20 px e divisor em y=114.
+// Cabeçalho comum: botão voltar, título 36 px, resumo 20 px e divisor em y=114.
 static void cabecalho(const char *titulo, const char *resumo)
 {
-    lv_obj_t *t = ui_label(s_panel, &font_inter_36, COL_IVORY, titulo);
-    lv_obj_set_pos(t, 24, 31);
-    s_status = ui_label(s_panel, &font_inter_20, COL_MUTED, resumo);
-    lv_obj_set_pos(s_status, 24, 81);
-    ui_divider(s_panel, 24, 114, 432);
+    s_status = ui_header(s_panel, titulo, resumo, COL_MUTED, nav_in_detail());
 }
 
 static void linha_info(int y, const char *titulo, const char *texto)
@@ -72,8 +68,8 @@ static void nav_voltar(void)
         return;
     }
     if (portal_active()) portal_stop();
-    build_home_view();
     nav_push_back(nav_voltar);
+    build_home_view();
 }
 
 static void entrar_subtela(void)
