@@ -187,6 +187,7 @@ static unsigned s_toques;
 static time_t s_inicio_alerta;
 
 static volatile hub_bridge_mode_t s_bridge_mode = HUB_BRIDGE_ALONE;
+static volatile bool s_bridge_seen_ok = false;
 static SemaphoreHandle_t s_lock = NULL;
 static persist_debounce_t s_save_db;
 
@@ -1209,8 +1210,8 @@ static void hub_task(void *arg)
         bool mqtt = mqtt_assumiu();
         if (!mqtt && now >= proximo_status_us) {
             bool ok = consultar_status_agentes();
-            // sem bridge_url nao ha transicao de LAN que zere o backoff: teto de 60 s
-            int teto = s_bridge_url[0] ? 600 : 60;
+            // sem bridge_url ou antes da ponte responder uma vez: teto de 60 s
+            int teto = (s_bridge_url[0] && s_bridge_seen_ok) ? 600 : 60;
             espera_status_s = ok ? 1 : (espera_status_s < 15 ? 15 : LV_MIN(teto, espera_status_s * 2));
             proximo_status_us = esp_timer_get_time() + espera_status_s * 1000000LL;
         }
@@ -1218,8 +1219,9 @@ static void hub_task(void *arg)
             bool lan_antes = s_bridge_mode == HUB_BRIDGE_LAN;
             poll_bridge();
             bool lan = s_bridge_mode == HUB_BRIDGE_LAN;
+            if (lan) s_bridge_seen_ok = true;
             proximo_bridge_us = esp_timer_get_time() + espera_bridge_s * 1000000LL;
-            espera_bridge_s = lan ? 15 : LV_MIN(120, espera_bridge_s * 2);
+            espera_bridge_s = lan ? 15 : LV_MIN(s_bridge_seen_ok ? 120 : 60, espera_bridge_s * 2);
             if (lan && !lan_antes) {
                 // PC voltou na LAN: zera os backoffs dos polls LAN.
                 proximo_status_us = 0;
@@ -1237,7 +1239,7 @@ static void hub_task(void *arg)
         }
         if (!mqtt && !mqtt_assumiu() && now >= proximo_usage_us) {
             bool ok = poll_usage();
-            int teto = s_bridge_url[0] ? 600 : 60;
+            int teto = (s_bridge_url[0] && s_bridge_seen_ok) ? 600 : 60;
             espera_usage_s = ok ? 30 : (espera_usage_s < 60 ? 60 : LV_MIN(teto, espera_usage_s * 2));
             proximo_usage_us = esp_timer_get_time() + espera_usage_s * 1000000LL;
         }
@@ -1287,7 +1289,10 @@ void hub_set_urls(const char *usage_url, const char *bridge_url,
     if (!s_lock) return;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     if (usage_url) strlcpy(s_usage_url, usage_url, sizeof(s_usage_url));
-    if (bridge_url) strlcpy(s_bridge_url, bridge_url, sizeof(s_bridge_url));
+    if (bridge_url) {
+        if (strcmp(s_bridge_url, bridge_url) != 0) s_bridge_seen_ok = false;
+        strlcpy(s_bridge_url, bridge_url, sizeof(s_bridge_url));
+    }
     if (relay_url) strlcpy(s_relay_url, relay_url, sizeof(s_relay_url));
     if (relay_key && relay_key[0]) strlcpy(s_relay_key, relay_key, sizeof(s_relay_key));
     xSemaphoreGive(s_lock);

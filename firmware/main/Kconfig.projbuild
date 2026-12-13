@@ -67,7 +67,7 @@ menu "Hub (PC / Relay / Casa)"
         default ""
 
     config HUB_BRIDGE_URL
-        string "URL da Ponte Lumen (ex.: http://192.168.1.10:8787)"
+        string "URL da Ponte Lumen (ex.: http://192.168.1.10:8737)"
         default ""
 
     config HUB_RELAY_URL

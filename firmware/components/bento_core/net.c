@@ -349,7 +349,7 @@ bool net_ap_start(const char *ap_ssid, const char *ap_pass)
     if (!ap_pass || strlen(ap_pass) < 8 || strlen(ap_pass) > 63) return false;
     if (s_ap_active) return true;
     wifi_config_t ap = {0};
-    const char *name = (ap_ssid && ap_ssid[0]) ? ap_ssid : "SegundaMente-Placa";
+    const char *name = (ap_ssid && ap_ssid[0]) ? ap_ssid : "Programacao-Placa";
     strlcpy((char *)ap.ap.ssid, name, sizeof(ap.ap.ssid));
     ap.ap.ssid_len = strlen((const char *)ap.ap.ssid);
     wifi_ap_record_t sta_info;

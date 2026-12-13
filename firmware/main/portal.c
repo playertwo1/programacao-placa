@@ -30,6 +30,8 @@ static httpd_handle_t s_srv;
 // Sessao do portal: senha do AP, codigo de acesso e controle de inatividade.
 #define PORTAL_IDLE_US (5LL * 60 * 1000000)
 #define CODE_MAX_FAILS 5
+#define PORTAL_HTML_BUF_SIZE 12288
+#define PORTAL_BODY_MAX_LEN 4096
 static char s_ap_pass[9];
 static char s_code[7];
 static volatile int64_t s_last_req_us;
@@ -183,6 +185,122 @@ static void html_escape(const char *src, char *dst, size_t dst_len)
     if (dst_len > 0) dst[o] = '\0';
 }
 
+static void json_escape(const char *src, char *dst, size_t dst_len)
+{
+    size_t o = 0;
+    for (size_t i = 0; src && src[i] != '\0'; i++) {
+        unsigned char ch = (unsigned char)src[i];
+        const char *rep = NULL;
+        switch (ch) {
+            case '"':  rep = "\\\""; break;
+            case '\\': rep = "\\\\"; break;
+            case '\n': rep = "\\n";  break;
+            case '\r': rep = "\\r";  break;
+            case '\t': rep = "\\t";  break;
+            default:   break;
+        }
+        if (rep) {
+            size_t rlen = strlen(rep);
+            if (o + rlen >= dst_len) break;
+            memcpy(dst + o, rep, rlen);
+            o += rlen;
+        } else if (ch >= 0x20) {
+            if (o + 1 >= dst_len) break;
+            dst[o++] = (char)ch;
+        }
+    }
+    if (dst_len > 0) dst[o] = '\0';
+}
+
+static bool wants_json(httpd_req_t *req)
+{
+    char acc[96];
+    if (httpd_req_get_hdr_value_str(req, "Accept", acc, sizeof(acc)) != ESP_OK) return false;
+    return strstr(acc, "application/json") != NULL;
+}
+
+static int remaining_attempts(void)
+{
+    int rem = CODE_MAX_FAILS - s_fails;
+    return rem > 0 ? rem : 0;
+}
+
+static void send_json_resp(httpd_req_t *req, const char *status, const char *json)
+{
+    if (status) httpd_resp_set_status(req, status);
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
+}
+
+static void send_save_error(httpd_req_t *req, bool as_json, const char *status,
+                            const char *field, const char *msg)
+{
+    if (as_json) {
+        char f_esc[48] = {0};
+        char m_esc[256] = {0};
+        char buf[384];
+        json_escape(field ? field : "", f_esc, sizeof(f_esc));
+        json_escape(msg ? msg : "Erro ao salvar.", m_esc, sizeof(m_esc));
+        snprintf(buf, sizeof(buf),
+                 "{\"ok\":false,\"field\":\"%s\",\"message\":\"%s\",\"remaining_attempts\":%d}",
+                 f_esc, m_esc, remaining_attempts());
+        send_json_resp(req, status, buf);
+        return;
+    }
+
+    char m_esc[256] = {0};
+    char html[1024];
+    html_escape(msg ? msg : "Erro ao salvar.", m_esc, sizeof(m_esc));
+    snprintf(html, sizeof(html),
+             "<!DOCTYPE html><html lang=\"pt-BR\"><head>"
+             "<meta charset=\"utf-8\">"
+             "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+             "<title>Programação Placa</title>"
+             "<style>"
+             "body{margin:0;padding:24px;background:#000;color:#F3EEE6;font-family:system-ui,sans-serif;text-align:center;}"
+             ".err{max-width:380px;margin:0 auto;padding:14px;border-radius:8px;background:#2A1212;border:1px solid #C94A4A;color:#FFD6D6;}"
+             "a{display:inline-block;margin-top:16px;padding:10px 18px;border-radius:8px;"
+             "background:#E99A3D;color:#000;text-decoration:none;font-weight:700;}"
+             "</style></head><body>"
+             "<div class=\"err\"><p>%s</p></div>"
+             "<a href=\"/\">Voltar</a>"
+             "</body></html>",
+             m_esc);
+    if (status) httpd_resp_set_status(req, status);
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    httpd_resp_send(req, html, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t handle_get_status(httpd_req_t *req)
+{
+    s_last_req_us = esp_timer_get_time();
+    if (!origem_ok(req)) {
+        send_save_error(req, true, "403 Forbidden", "", "Acesso negado.");
+        return ESP_OK;
+    }
+
+    const char *st_str = "none";
+    switch (net_new_state()) {
+        case NET_NEW_TRYING: st_str = "trying"; break;
+        case NET_NEW_OK:     st_str = "ok";     break;
+        case NET_NEW_FAILED: st_str = "failed"; break;
+        default:             st_str = "none";   break;
+    }
+
+    char ip[16] = "";
+    char ip_esc[32] = "";
+    net_ip(ip, sizeof(ip));
+    json_escape(ip, ip_esc, sizeof(ip_esc));
+
+    char buf[128];
+    snprintf(buf, sizeof(buf),
+             "{\"state\":\"%s\",\"connected\":%s,\"ip\":\"%s\"}",
+             st_str, net_connected() ? "true" : "false", ip_esc);
+    send_json_resp(req, "200 OK", buf);
+    return ESP_OK;
+}
+
 static esp_err_t handle_get_root(httpd_req_t *req)
 {
     s_last_req_us = esp_timer_get_time();
@@ -193,8 +311,8 @@ static esp_err_t handle_get_root(httpd_req_t *req)
     char city[64] = {0}, city_esc[192] = {0};
     char u_url[128] = {0}, b_url[128] = {0}, r_url[128] = {0}, ha_url[128] = {0};
     char u_esc[256] = {0}, b_esc[256] = {0}, r_esc[256] = {0}, ha_esc[256] = {0};
-    char o_url[128] = {0}, o_esc[256] = {0};
 #ifndef CONFIG_APP_PROGRAMACAO
+    char o_url[128] = {0}, o_esc[256] = {0};
     orbit_obter_url(o_url, sizeof(o_url));
     html_escape(o_url, o_esc, sizeof(o_esc));
 #endif
@@ -214,93 +332,170 @@ static esp_err_t handle_get_root(httpd_req_t *req)
     html_escape(m_user, m_user_esc, sizeof(m_user_esc));
 #endif
 
-    char *html = heap_caps_malloc(8192, MALLOC_CAP_SPIRAM);
+    char *html = heap_caps_malloc(PORTAL_HTML_BUF_SIZE, MALLOC_CAP_SPIRAM);
     if (!html) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Sem memoria");
         return ESP_OK;
     }
 
     int n = snprintf(
-        html, 8192,
+        html, PORTAL_HTML_BUF_SIZE,
         "<!DOCTYPE html><html lang=\"pt-BR\"><head>"
         "<meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-        "<title>Segunda Mente</title>"
+        "<title>Programação Placa</title>"
         "<style>"
-        "body{margin:0;padding:24px;background:#000;color:#F3EEE6;font-family:system-ui,sans-serif;}"
-        ".wrap{max-width:380px;margin:0 auto;}"
-        "h1{font-size:20px;margin:0 0 14px;font-weight:600;}"
+        "body{margin:0;padding:24px 18px 32px;background:#000;color:#F3EEE6;font-family:system-ui,sans-serif;}"
+        ".wrap{max-width:400px;margin:0 auto;}"
+        "h1{font-size:22px;margin:0 0 6px;font-weight:700;}"
+        ".sub{margin:0 0 16px;font-size:13px;color:#A8A29A;}"
+        ".msg{display:none;margin:0 0 14px;padding:11px 12px;border-radius:8px;font-size:13px;line-height:1.4;}"
+        ".msg.show{display:block;}"
+        ".msg.err{background:#2A1212;border:1px solid #C94A4A;color:#FFD6D6;}"
+        ".msg.ok{background:#122618;border:1px solid #3B9C5A;color:#CFF5D9;}"
+        ".msg.info{background:#1E1A12;border:1px solid #E99A3D;color:#F7DFB9;}"
         "label{display:block;font-size:13px;margin:12px 0 4px;color:#F3EEE6;}"
-        "input,select{width:100%%;box-sizing:border-box;padding:9px 11px;border-radius:8px;"
+        "input{width:100%%;box-sizing:border-box;padding:10px 11px;border-radius:8px;"
         "border:1px solid #333;background:#141414;color:#F3EEE6;font-size:14px;}"
+        "input.err{border-color:#E05A5A;background:#221212;}"
+        "details{margin-top:18px;border:1px solid #262626;border-radius:10px;padding:10px 12px;background:#0B0B0B;}"
+        "summary{cursor:pointer;font-size:14px;font-weight:600;color:#E99A3D;list-style:none;}"
+        "summary::-webkit-details-marker{display:none;}"
+        "summary::before{content:'▸ ';}"
+        "details[open] summary::before{content:'▾ ';}"
         "button{margin-top:18px;width:100%%;padding:12px;border:0;border-radius:8px;"
         "background:#E99A3D;color:#000;font-weight:700;font-size:15px;cursor:pointer;}"
+        "button:disabled{opacity:.6;cursor:wait;}"
         "</style></head><body><div class=\"wrap\">"
-        "<h1>Segunda Mente</h1>"
-        "<form method=\"post\" action=\"/save\">"
-        "<label>Código mostrado na tela da placa</label>"
-        "<input name=\"code\" inputmode=\"numeric\" maxlength=\"6\" autocomplete=\"off\" required>"
-        "<label>Wi-Fi (SSID)</label>"
-        "<input name=\"ssid\" maxlength=\"32\" placeholder=\"Deixe vazio para manter\">"
-        "<label>Senha Wi-Fi</label>"
-        "<input name=\"pass\" type=\"password\" maxlength=\"64\" placeholder=\"Deixe vazio para manter\">"
-        "<label>Cidade do clima</label>"
-        "<input name=\"city\" maxlength=\"63\" value=\"%s\">",
-        city_esc);
+        "<h1>Programação Placa</h1>"
+        "<p class=\"sub\">Configure o Wi-Fi e a conexão com o seu PC na rede local.</p>"
+        "<div id=\"msg\" class=\"msg\" role=\"status\" aria-live=\"polite\"></div>"
+        "<form id=\"f\" method=\"post\" action=\"/save\">"
+        "<label for=\"code\">Código mostrado na tela da placa</label>"
+        "<input id=\"code\" name=\"code\" inputmode=\"numeric\" maxlength=\"6\" autocomplete=\"off\" required>"
+        "<label for=\"ssid\">Rede Wi-Fi (SSID)</label>"
+        "<input id=\"ssid\" name=\"ssid\" maxlength=\"32\" placeholder=\"Deixe vazio para manter\">"
+        "<label for=\"pass\">Senha do Wi-Fi</label>"
+        "<input id=\"pass\" name=\"pass\" type=\"password\" maxlength=\"64\" placeholder=\"Deixe vazio para manter\">");
 
 #ifndef CONFIG_APP_TRABALHO
-    if (n > 0 && n < 8192) {
+    if (n > 0 && n < PORTAL_HTML_BUF_SIZE) {
         n += snprintf(
-            html + n, (size_t)(8192 - n),
-            "<label>Tokenserver PC (U1)</label>"
-            "<input name=\"usage_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://192.168.1.10:8737/api/tokens\">"
-            "<label>Ponte Lumen PC (V6)</label>"
-            "<input name=\"bridge_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://192.168.1.10:8787\">",
+            html + n, (size_t)(PORTAL_HTML_BUF_SIZE - n),
+            "<label for=\"usage_url\">Tokenserver do PC</label>"
+            "<input id=\"usage_url\" name=\"usage_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://192.168.1.10:8737/api/tokens\">"
+            "<label for=\"bridge_url\">Ponte Lumen do PC</label>"
+            "<input id=\"bridge_url\" name=\"bridge_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://192.168.1.10:8737\">",
             u_esc, b_esc);
     }
 #endif
 #ifndef CONFIG_APP_PROGRAMACAO
-    if (n > 0 && n < 8192) {
+    if (n > 0 && n < PORTAL_HTML_BUF_SIZE) {
         n += snprintf(
-            html + n, (size_t)(8192 - n),
-            "<label>Orbit no notebook (URL)</label>"
-            "<input name=\"orbit_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://192.168.1.10:8090\">"
-            "<label>Chave do Orbit (write-only)</label>"
-            "<input name=\"orbit_key\" type=\"password\" maxlength=\"95\" placeholder=\"Deixe vazio para manter\">",
+            html + n, (size_t)(PORTAL_HTML_BUF_SIZE - n),
+            "<label for=\"orbit_url\">Orbit no notebook</label>"
+            "<input id=\"orbit_url\" name=\"orbit_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://192.168.1.10:8090\">"
+            "<label for=\"orbit_key\">Chave do Orbit</label>"
+            "<input id=\"orbit_key\" name=\"orbit_key\" type=\"password\" maxlength=\"95\" placeholder=\"Deixe vazio para manter\">",
             o_esc);
     }
 #endif
-#ifndef CONFIG_APP_TRABALHO
-    if (n > 0 && n < 8192) {
+    if (n > 0 && n < PORTAL_HTML_BUF_SIZE) {
         n += snprintf(
-            html + n, (size_t)(8192 - n),
-            "<label>Relay Cloudflare (URL)</label>"
-            "<input name=\"relay_url\" maxlength=\"127\" value=\"%s\" placeholder=\"https://seu-relay.workers.dev\">"
-            "<label>Chave Relay (write-only)</label>"
-            "<input name=\"relay_key\" type=\"password\" maxlength=\"127\" placeholder=\"Deixe vazio para manter\">"
-            "<label>Broker MQTT (URI)</label>"
-            "<input name=\"mqtt_uri\" maxlength=\"127\" value=\"%s\" placeholder=\"mqtts://host.hivemq.cloud:8883\">"
-            "<label>Usuário MQTT</label>"
-            "<input name=\"mqtt_user\" maxlength=\"63\" value=\"%s\">"
-            "<label>Senha MQTT (write-only)</label>"
-            "<input name=\"mqtt_pass\" type=\"password\" maxlength=\"95\" placeholder=\"Deixe vazio para manter\">",
+            html + n, (size_t)(PORTAL_HTML_BUF_SIZE - n),
+            "<label for=\"city\">Cidade do clima</label>"
+            "<input id=\"city\" name=\"city\" maxlength=\"63\" value=\"%s\">"
+            "<details id=\"adv\"><summary>Integrações avançadas</summary>",
+            city_esc);
+    }
+#ifndef CONFIG_APP_TRABALHO
+    if (n > 0 && n < PORTAL_HTML_BUF_SIZE) {
+        n += snprintf(
+            html + n, (size_t)(PORTAL_HTML_BUF_SIZE - n),
+            "<label for=\"relay_url\">Relay Cloudflare</label>"
+            "<input id=\"relay_url\" name=\"relay_url\" maxlength=\"127\" value=\"%s\" placeholder=\"https://seu-relay.workers.dev\">"
+            "<label for=\"relay_key\">Chave do Relay</label>"
+            "<input id=\"relay_key\" name=\"relay_key\" type=\"password\" maxlength=\"127\" placeholder=\"Deixe vazio para manter\">"
+            "<label for=\"mqtt_uri\">Servidor MQTT</label>"
+            "<input id=\"mqtt_uri\" name=\"mqtt_uri\" maxlength=\"127\" value=\"%s\" placeholder=\"mqtts://host.hivemq.cloud:8883\">"
+            "<label for=\"mqtt_user\">Usuário MQTT</label>"
+            "<input id=\"mqtt_user\" name=\"mqtt_user\" maxlength=\"63\" value=\"%s\">"
+            "<label for=\"mqtt_pass\">Senha MQTT</label>"
+            "<input id=\"mqtt_pass\" name=\"mqtt_pass\" type=\"password\" maxlength=\"95\" placeholder=\"Deixe vazio para manter\">",
             r_esc, m_uri_esc, m_user_esc);
     }
 #endif
-    if (n > 0 && n < 8192) {
+    if (n > 0 && n < PORTAL_HTML_BUF_SIZE) {
         n += snprintf(
-            html + n, (size_t)(8192 - n),
-            "<label>Home Assistant (URL)</label>"
-            "<input name=\"ha_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://homeassistant.local:8123\">"
-            "<label>Token Home Assistant (write-only)</label>"
-            "<input name=\"ha_token\" type=\"password\" maxlength=\"255\" placeholder=\"Deixe vazio para manter\">"
-            "<button type=\"submit\">Salvar</button>"
-            "</form></div></body></html>",
+            html + n, (size_t)(PORTAL_HTML_BUF_SIZE - n),
+            "<label for=\"ha_url\">Home Assistant</label>"
+            "<input id=\"ha_url\" name=\"ha_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://homeassistant.local:8123\">"
+            "<label for=\"ha_token\">Token do Home Assistant</label>"
+            "<input id=\"ha_token\" name=\"ha_token\" type=\"password\" maxlength=\"255\" placeholder=\"Deixe vazio para manter\">"
+            "</details>"
+            "<button id=\"btn\" type=\"submit\">Salvar</button>"
+            "</form></div>"
+            "<script>"
+            "(function(){"
+            "var f=document.getElementById('f'),m=document.getElementById('msg'),"
+            "b=document.getElementById('btn'),adv=document.getElementById('adv'),tm=null;"
+            "function show(t,c){m.textContent=t;m.className='msg show '+c;}"
+            "function clr(){var xs=f.querySelectorAll('input.err');for(var i=0;i<xs.length;i++)xs[i].classList.remove('err');}"
+            "function stopPoll(){if(tm){clearTimeout(tm);tm=null;}}"
+            "f.addEventListener('input',function(e){if(e.target&&e.target.classList)e.target.classList.remove('err');});"
+            "function poll(n,netErr){"
+            "if(n<=0){show('A placa ainda está tentando conectar. Confira o status na tela.','info');return;}"
+            "fetch('/status',{headers:{'Accept':'application/json'},cache:'no-store'})"
+            ".then(function(r){return r.json();})"
+            ".then(function(s){"
+            "if(s.state==='ok'){show('Conectado ao Wi-Fi! IP: '+(s.ip||'obtido'),'ok');return;}"
+            "if(s.state==='failed'){show('Não foi possível conectar ao Wi-Fi. Verifique o nome e a senha da rede.','err');return;}"
+            "show('Conectando ao Wi-Fi...','info');"
+            "tm=setTimeout(function(){poll(n-1,0);},1000);"
+            "})"
+            ".catch(function(){"
+            "if(netErr>=5){show('Sem resposta da placa. Confira a conexão Wi-Fi na tela.','info');return;}"
+            "tm=setTimeout(function(){poll(n-1,netErr+1);},1000);"
+            "});"
+            "}"
+            "f.addEventListener('submit',function(e){"
+            "e.preventDefault();stopPoll();clr();"
+            "b.disabled=true;b.textContent='Salvando...';"
+            "var body=new URLSearchParams(new FormData(f)).toString();"
+            "fetch('/save',{method:'POST',headers:{'Accept':'application/json','Content-Type':'application/x-www-form-urlencoded'},body:body})"
+            ".then(function(r){return r.json().then(function(d){return{ok:r.ok,d:d};});})"
+            ".then(function(res){"
+            "b.disabled=false;b.textContent='Salvar';"
+            "var d=res.d||{};"
+            "if(!res.ok||!d.ok){"
+            "show(d.message||'Não foi possível salvar. Tente novamente.','err');"
+            "if(d.field&&f.elements[d.field]){"
+            "var el=f.elements[d.field];el.classList.add('err');"
+            "if(adv&&adv.contains(el))adv.open=true;"
+            "el.focus();"
+            "}"
+            "return;"
+            "}"
+            "if(d.wifi_connecting){"
+            "show('Conectando ao Wi-Fi...','info');"
+            "tm=setTimeout(function(){poll(30,0);},1000);"
+            "}else{"
+            "show(d.message||'Configurações salvas na placa!','ok');"
+            "}"
+            "})"
+            ".catch(function(){"
+            "b.disabled=false;b.textContent='Salvar';"
+            "show('Falha de comunicação com a placa. Verifique a conexão e tente novamente.','err');"
+            "});"
+            "});"
+            "})();"
+            "</script>"
+            "</body></html>",
             ha_esc);
     }
 
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    if (n > 0 && n < 8192) {
+    if (n > 0 && n < PORTAL_HTML_BUF_SIZE) {
         httpd_resp_send(req, html, n);
     } else {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Erro HTML");
@@ -312,22 +507,26 @@ static esp_err_t handle_get_root(httpd_req_t *req)
 static esp_err_t handle_post_save(httpd_req_t *req)
 {
     s_last_req_us = esp_timer_get_time();
+    bool as_json = wants_json(req);
+
     if (!origem_ok(req)) {
-        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Acesso negado");
+        send_save_error(req, as_json, "403 Forbidden", "", "Acesso negado.");
         return ESP_OK;
     }
     if (s_fails >= CODE_MAX_FAILS) {
-        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Muitas tentativas. Reabra o portal na placa.");
+        send_save_error(req, as_json, "403 Forbidden", "code",
+                        "Muitas tentativas. Reabra o portal na placa.");
         return ESP_OK;
     }
-    if (req->content_len <= 0 || req->content_len > 2048) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Dados invalidos");
+    if (req->content_len <= 0 || req->content_len > PORTAL_BODY_MAX_LEN) {
+        send_save_error(req, as_json, "400 Bad Request", "", "Dados inválidos.");
         return ESP_OK;
     }
 
     char *body = heap_caps_malloc((size_t)req->content_len + 1, MALLOC_CAP_SPIRAM);
     if (!body) {
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Sem memoria");
+        send_save_error(req, as_json, "500 Internal Server Error", "",
+                        "Memória insuficiente na placa. Tente novamente.");
         return ESP_OK;
     }
     int total = req->content_len;
@@ -337,7 +536,8 @@ static esp_err_t handle_post_save(httpd_req_t *req)
         if (r <= 0) {
             if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
             free(body);
-            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Erro de leitura");
+            send_save_error(req, as_json, "500 Internal Server Error", "",
+                            "Erro ao ler os dados enviados. Tente novamente.");
             return ESP_OK;
         }
         received += r;
@@ -367,103 +567,141 @@ static esp_err_t handle_post_save(httpd_req_t *req)
         char c_r_url[128];
         char c_ha_url[128];
     } *campos = heap_caps_calloc(1, sizeof(*campos), MALLOC_CAP_SPIRAM);
-    bool has_hub_fields = false, has_ha_fields = false, has_mqtt = false, has_orbit = false;
-
-    if (campos) {
-        char *saveptr = NULL;
-        for (char *pair = strtok_r(body, "&", &saveptr);
-             pair != NULL;
-             pair = strtok_r(NULL, "&", &saveptr)) {
-            char *eq = strchr(pair, '=');
-            if (!eq) continue;
-            *eq = '\0';
-            char key[32];
-            char val[256];
-            url_decode(pair, key, sizeof(key));
-            url_decode(eq + 1, val, sizeof(val));
-
-            if (strcmp(key, "ssid") == 0) strlcpy(campos->ssid, val, sizeof(campos->ssid));
-            else if (strcmp(key, "pass") == 0) strlcpy(campos->pass, val, sizeof(campos->pass));
-            else if (strcmp(key, "city") == 0) strlcpy(campos->city, val, sizeof(campos->city));
-            else if (strcmp(key, "mqtt_uri") == 0) { strlcpy(campos->m_uri, val, sizeof(campos->m_uri)); has_mqtt = true; }
-            else if (strcmp(key, "mqtt_user") == 0) strlcpy(campos->m_user, val, sizeof(campos->m_user));
-            else if (strcmp(key, "mqtt_pass") == 0) strlcpy(campos->m_pass, val, sizeof(campos->m_pass));
-            else if (strcmp(key, "usage_url") == 0) { strlcpy(campos->u_url, val, sizeof(campos->u_url)); has_hub_fields = true; }
-            else if (strcmp(key, "bridge_url") == 0) { strlcpy(campos->b_url, val, sizeof(campos->b_url)); has_hub_fields = true; }
-            else if (strcmp(key, "orbit_url") == 0) { strlcpy(campos->o_url, val, sizeof(campos->o_url)); has_orbit = true; }
-            else if (strcmp(key, "orbit_key") == 0) { strlcpy(campos->o_key, val, sizeof(campos->o_key)); has_orbit = true; }
-            else if (strcmp(key, "relay_url") == 0) { strlcpy(campos->r_url, val, sizeof(campos->r_url)); has_hub_fields = true; }
-            else if (strcmp(key, "relay_key") == 0) { strlcpy(campos->r_key, val, sizeof(campos->r_key)); has_hub_fields = true; }
-            else if (strcmp(key, "ha_url") == 0) { strlcpy(campos->ha_url, val, sizeof(campos->ha_url)); has_ha_fields = true; }
-            else if (strcmp(key, "ha_token") == 0) { strlcpy(campos->ha_tok, val, sizeof(campos->ha_tok)); has_ha_fields = true; }
-            else if (strcmp(key, "code") == 0) strlcpy(campos->code, val, sizeof(campos->code));
-        }
-
-        if (!codigo_ok(campos->code)) {
-            free(body);
-            free(campos);
-            httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Codigo incorreto");
-            return ESP_OK;
-        }
-
-        // So valida o que mudou: valores antigos ja guardados nao travam o salvar.
-        extras_get_ha_url(campos->c_ha_url, sizeof(campos->c_ha_url));
-#ifndef CONFIG_APP_PROGRAMACAO
-        orbit_obter_url(campos->c_o_url, sizeof(campos->c_o_url));
-#endif
-#ifndef CONFIG_APP_TRABALHO
-        mqtt_link_get_broker(campos->c_m_uri, sizeof(campos->c_m_uri), NULL, 0);
-        hub_get_urls(campos->c_u_url, sizeof(campos->c_u_url), campos->c_b_url, sizeof(campos->c_b_url),
-                     campos->c_r_url, sizeof(campos->c_r_url));
-#endif
-        const char *bad = NULL;
-#ifndef CONFIG_APP_TRABALHO
-        if (strcmp(campos->m_uri, campos->c_m_uri) && !url_valida(campos->m_uri, 1)) bad = "Broker MQTT precisa começar com mqtts://";
-        else if (strcmp(campos->r_url, campos->c_r_url) && !url_valida(campos->r_url, 2)) bad = "Relay precisa ser https://";
-        else if (strcmp(campos->b_url, campos->c_b_url) && !url_valida(campos->b_url, 0)) bad = "Ponte: use https:// ou http:// só com endereço da rede local";
-        else if (strcmp(campos->u_url, campos->c_u_url) && !url_valida(campos->u_url, 0)) bad = "Tokenserver: use https:// ou http:// só com endereço da rede local";
-        else
-#endif
-#ifndef CONFIG_APP_PROGRAMACAO
-        if (strcmp(campos->o_url, campos->c_o_url) && campos->o_url[0] && !url_valida(campos->o_url, 0)) bad = "Orbit: use https:// ou http:// só com endereço da rede local";
-        else
-#endif
-        if (strcmp(campos->ha_url, campos->c_ha_url) && !url_valida(campos->ha_url, 0)) bad = "Home Assistant: use https:// ou http:// só com endereço da rede local";
-        if (bad) {
-            free(body);
-            free(campos);
-            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, bad);
-            return ESP_OK;
-        }
-
-        if (campos->city[0]) weather_request_city(campos->city);
-#ifndef CONFIG_APP_TRABALHO
-        if (has_mqtt) mqtt_link_set_broker(campos->m_uri[0] ? campos->m_uri : NULL, campos->m_user, campos->m_pass);  // uri/senha vazias mantem as atuais
-        if (has_hub_fields) {
-            hub_set_urls(campos->u_url, campos->b_url, campos->r_url, campos->r_key[0] ? campos->r_key : NULL);
-        }
-#else
-        (void)has_mqtt;
-        (void)has_hub_fields;
-#endif
-#ifndef CONFIG_APP_PROGRAMACAO
-        if (has_orbit) orbit_definir_acesso(campos->o_url, campos->o_key[0] ? campos->o_key : NULL);
-#else
-        (void)has_orbit;
-#endif
-        if (has_ha_fields) {
-            extras_set_ha(campos->ha_url, campos->ha_tok[0] ? campos->ha_tok : NULL);
-        }
-        if (campos->ssid[0]) net_connect_new(campos->ssid, campos->pass);
+    if (!campos) {
+        free(body);
+        send_save_error(req, as_json, "500 Internal Server Error", "",
+                        "Memória insuficiente na placa. Tente novamente.");
+        return ESP_OK;
     }
+
+    bool has_hub_fields = false, has_ha_fields = false, has_mqtt = false, has_orbit = false;
+    char *saveptr = NULL;
+    for (char *pair = strtok_r(body, "&", &saveptr);
+         pair != NULL;
+         pair = strtok_r(NULL, "&", &saveptr)) {
+        char *eq = strchr(pair, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        char key[32];
+        char val[256];
+        url_decode(pair, key, sizeof(key));
+        url_decode(eq + 1, val, sizeof(val));
+
+        if (strcmp(key, "ssid") == 0) strlcpy(campos->ssid, val, sizeof(campos->ssid));
+        else if (strcmp(key, "pass") == 0) strlcpy(campos->pass, val, sizeof(campos->pass));
+        else if (strcmp(key, "city") == 0) strlcpy(campos->city, val, sizeof(campos->city));
+        else if (strcmp(key, "mqtt_uri") == 0) { strlcpy(campos->m_uri, val, sizeof(campos->m_uri)); has_mqtt = true; }
+        else if (strcmp(key, "mqtt_user") == 0) strlcpy(campos->m_user, val, sizeof(campos->m_user));
+        else if (strcmp(key, "mqtt_pass") == 0) strlcpy(campos->m_pass, val, sizeof(campos->m_pass));
+        else if (strcmp(key, "usage_url") == 0) { strlcpy(campos->u_url, val, sizeof(campos->u_url)); has_hub_fields = true; }
+        else if (strcmp(key, "bridge_url") == 0) { strlcpy(campos->b_url, val, sizeof(campos->b_url)); has_hub_fields = true; }
+        else if (strcmp(key, "orbit_url") == 0) { strlcpy(campos->o_url, val, sizeof(campos->o_url)); has_orbit = true; }
+        else if (strcmp(key, "orbit_key") == 0) { strlcpy(campos->o_key, val, sizeof(campos->o_key)); has_orbit = true; }
+        else if (strcmp(key, "relay_url") == 0) { strlcpy(campos->r_url, val, sizeof(campos->r_url)); has_hub_fields = true; }
+        else if (strcmp(key, "relay_key") == 0) { strlcpy(campos->r_key, val, sizeof(campos->r_key)); has_hub_fields = true; }
+        else if (strcmp(key, "ha_url") == 0) { strlcpy(campos->ha_url, val, sizeof(campos->ha_url)); has_ha_fields = true; }
+        else if (strcmp(key, "ha_token") == 0) { strlcpy(campos->ha_tok, val, sizeof(campos->ha_tok)); has_ha_fields = true; }
+        else if (strcmp(key, "code") == 0) strlcpy(campos->code, val, sizeof(campos->code));
+    }
+
+    if (!codigo_ok(campos->code)) {
+        free(body);
+        free(campos);
+        int rem = remaining_attempts();
+        char err_msg[128];
+        if (rem > 0) {
+            snprintf(err_msg, sizeof(err_msg),
+                     "Código incorreto. Restam %d de %d tentativas.", rem, CODE_MAX_FAILS);
+        } else {
+            strlcpy(err_msg, "Código incorreto. Muitas tentativas. Reabra o portal na placa.",
+                    sizeof(err_msg));
+        }
+        send_save_error(req, as_json, "403 Forbidden", "code", err_msg);
+        return ESP_OK;
+    }
+
+    // So valida o que mudou: valores antigos ja guardados nao travam o salvar.
+    extras_get_ha_url(campos->c_ha_url, sizeof(campos->c_ha_url));
+#ifndef CONFIG_APP_PROGRAMACAO
+    orbit_obter_url(campos->c_o_url, sizeof(campos->c_o_url));
+#endif
+#ifndef CONFIG_APP_TRABALHO
+    mqtt_link_get_broker(campos->c_m_uri, sizeof(campos->c_m_uri), NULL, 0);
+    hub_get_urls(campos->c_u_url, sizeof(campos->c_u_url), campos->c_b_url, sizeof(campos->c_b_url),
+                 campos->c_r_url, sizeof(campos->c_r_url));
+#endif
+    const char *bad = NULL;
+    const char *bad_field = "";
+#ifndef CONFIG_APP_TRABALHO
+    if (strcmp(campos->m_uri, campos->c_m_uri) && !url_valida(campos->m_uri, 1)) {
+        bad = "Servidor MQTT precisa começar com mqtts://";
+        bad_field = "mqtt_uri";
+    } else if (strcmp(campos->r_url, campos->c_r_url) && !url_valida(campos->r_url, 2)) {
+        bad = "Relay precisa começar com https://";
+        bad_field = "relay_url";
+    } else if (strcmp(campos->b_url, campos->c_b_url) && !url_valida(campos->b_url, 0)) {
+        bad = "Ponte Lumen: use https:// ou http:// só com endereço da rede local";
+        bad_field = "bridge_url";
+    } else if (strcmp(campos->u_url, campos->c_u_url) && !url_valida(campos->u_url, 0)) {
+        bad = "Tokenserver: use https:// ou http:// só com endereço da rede local";
+        bad_field = "usage_url";
+    } else
+#endif
+#ifndef CONFIG_APP_PROGRAMACAO
+    if (strcmp(campos->o_url, campos->c_o_url) && campos->o_url[0] && !url_valida(campos->o_url, 0)) {
+        bad = "Orbit: use https:// ou http:// só com endereço da rede local";
+        bad_field = "orbit_url";
+    } else
+#endif
+    if (strcmp(campos->ha_url, campos->c_ha_url) && !url_valida(campos->ha_url, 0)) {
+        bad = "Home Assistant: use https:// ou http:// só com endereço da rede local";
+        bad_field = "ha_url";
+    }
+    if (bad) {
+        free(body);
+        free(campos);
+        send_save_error(req, as_json, "400 Bad Request", bad_field, bad);
+        return ESP_OK;
+    }
+
+    if (campos->city[0]) weather_request_city(campos->city);
+#ifndef CONFIG_APP_TRABALHO
+    if (has_mqtt) mqtt_link_set_broker(campos->m_uri[0] ? campos->m_uri : NULL, campos->m_user, campos->m_pass);  // uri/senha vazias mantem as atuais
+    if (has_hub_fields) {
+        hub_set_urls(campos->u_url, campos->b_url, campos->r_url, campos->r_key[0] ? campos->r_key : NULL);
+    }
+#else
+    (void)has_mqtt;
+    (void)has_hub_fields;
+#endif
+#ifndef CONFIG_APP_PROGRAMACAO
+    if (has_orbit) orbit_definir_acesso(campos->o_url, campos->o_key[0] ? campos->o_key : NULL);
+#else
+    (void)has_orbit;
+#endif
+    if (has_ha_fields) {
+        extras_set_ha(campos->ha_url, campos->ha_tok[0] ? campos->ha_tok : NULL);
+    }
+    bool wifi_connecting = campos->ssid[0] != '\0';
+    if (wifi_connecting) net_connect_new(campos->ssid, campos->pass);
+
     free(body);
     free(campos);
+
+    if (as_json) {
+        char resp[160];
+        snprintf(resp, sizeof(resp),
+                 "{\"ok\":true,\"message\":\"Configurações salvas na placa!\",\"wifi_connecting\":%s}",
+                 wifi_connecting ? "true" : "false");
+        send_json_resp(req, "200 OK", resp);
+        return ESP_OK;
+    }
 
     static const char *resp_html =
         "<!DOCTYPE html><html lang=\"pt-BR\"><head>"
         "<meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-        "<title>Segunda Mente</title>"
+        "<title>Programação Placa</title>"
         "<style>"
         "body{margin:0;padding:24px;background:#000;color:#F3EEE6;font-family:system-ui,sans-serif;text-align:center;}"
         "a{display:inline-block;margin-top:16px;padding:10px 18px;border-radius:8px;"
@@ -488,7 +726,7 @@ bool portal_start(bool with_softap)
         const esp_timer_create_args_t ta = {.callback = idle_cb, .name = "portal_idle"};
         esp_timer_create(&ta, &s_idle_tmr);
     }
-    if (with_softap && !net_ap_start("SegundaMente-Placa", s_ap_pass)) {
+    if (with_softap && !net_ap_start("Programacao-Placa", s_ap_pass)) {
         ESP_LOGW(TAG, "falha ao iniciar SoftAP");
         return false;
     }
@@ -515,8 +753,14 @@ bool portal_start(bool with_softap)
         .method = HTTP_POST,
         .handler = handle_post_save,
     };
+    const httpd_uri_t get_status = {
+        .uri = "/status",
+        .method = HTTP_GET,
+        .handler = handle_get_status,
+    };
     httpd_register_uri_handler(s_srv, &get_root);
     httpd_register_uri_handler(s_srv, &post_save);
+    httpd_register_uri_handler(s_srv, &get_status);
 
     if (s_idle_tmr) esp_timer_start_periodic(s_idle_tmr, 10 * 1000000);
     ESP_LOGI(TAG, "portal ativo (softap=%d)", with_softap ? 1 : 0);
