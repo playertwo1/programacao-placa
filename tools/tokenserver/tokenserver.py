@@ -37,6 +37,7 @@ APPROVAL_TTL_SEC = 115
 DANGER_HOLD_MS = 2000
 INTERACTION_TS_WINDOW_SEC = 90
 RELAY_MIN_INTERVAL_SEC = 300
+OPENUSAGE_PROBE_INTERVAL_SEC = 30.0
 MAX_BODY_BYTES = 65536
 PAIRING_KEY_ENV = "TOKENSERVER_PAIRING_KEY"
 PAIRING_KEY_FILE_ENV = "TOKENSERVER_KEY_FILE"
@@ -1587,6 +1588,31 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def start_openusage_probe(
+    stop_event: threading.Event,
+    interval_sec: float = OPENUSAGE_PROBE_INTERVAL_SEC,
+    probe_fn=read_openusage_quotas,
+) -> threading.Thread:
+    """Start a background daemon thread to probe OpenUsage on startup and periodically."""
+
+    def _loop() -> None:
+        while not stop_event.is_set():
+            try:
+                probe_fn()
+            except Exception:
+                pass
+            if stop_event.wait(interval_sec):
+                break
+
+    thread = threading.Thread(
+        target=_loop,
+        name="openusage-probe",
+        daemon=True,
+    )
+    thread.start()
+    return thread
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.self_test:
@@ -1601,14 +1627,18 @@ def main(argv: list[str] | None = None) -> int:
         (args.host, args.port),
         make_handler(state, pairing_key=pairing_key),
     )
+    stop_probe = threading.Event()
+    probe_thread = start_openusage_probe(stop_probe)
     print(f"tokenserver listening on http://{args.host}:{args.port}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        stop_probe.set()
         server.shutdown()
         server.server_close()
+        probe_thread.join(timeout=3.0)
     return 0
 
 
