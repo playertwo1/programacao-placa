@@ -39,9 +39,11 @@ flowchart LR
     C -->|GET /api/agent-status| D[Placa pela LAN]
     C -->|GET /api/tokens| D
     C -->|GET /v1/ping| D
+    D -->|POST /api/interaction/:id| C
+    D -->|POST /api/panic| C
 ```
 
-O tokenserver expõe `/api/agent-status` para os estados dos agentes, `/api/tokens` para os dados de uso e `/v1/ping` (também disponível como `/api/ping`) para verificação de conectividade. Para que a placa acesse o servidor, ambos precisam estar na rede local e o firewall do PC deve permitir a conexão.
+O tokenserver expõe `/api/agent-status` para os estados dos agentes e pedidos pendentes (contrato v2), `/api/tokens` para os dados de uso, `/v1/ping` (também disponível como `/api/ping`) para verificação de conectividade e os endpoints assinados `POST /api/interaction/<id>` e `POST /api/panic` para receber vereditos da placa. Para autenticar as respostas da placa na rede local, salve a chave hexadecimal de 64 caracteres do QR de pareamento (campo `k`) na variável de ambiente `TOKENSERVER_PAIRING_KEY` ou no arquivo `tools/tokenserver/pairing.state.json` (ou `%LOCALAPPDATA%\ProgramacaoPlaca\pairing.json`). Para que a placa acesse o servidor, ambos precisam estar na rede local e o firewall do PC deve permitir a conexão.
 
 ## App da bandeja do Windows
 

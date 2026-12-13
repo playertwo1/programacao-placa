@@ -75,7 +75,7 @@ def _normalize_event(payload: dict, agent_override: str | None = None) -> tuple[
     cwd = str(payload.get("cwd") or payload.get("project") or os.getcwd())
     tool = str(payload.get("tool_name") or payload.get("tool") or "").strip()
     command = _extract_command(payload) if event == "permission" else ""
-    req_id = str(payload.get("id") or "").strip() or uuid.uuid4().hex[:12]
+    req_id = str(payload.get("id") or "").strip() or uuid.uuid4().hex
 
     body = {
         "event": event,
@@ -114,7 +114,7 @@ def _poll_decision(server_url: str, req_id: str, timeout_sec: float = APPROVAL_T
             with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SEC) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             decision = str(data.get("decision") or data.get("status") or "").lower()
-            if decision in ("allow", "deny", "expired"):
+            if decision in ("allow", "deny", "terminal", "expired"):
                 return decision
         except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, json.JSONDecodeError):
             return "expired"
@@ -169,7 +169,7 @@ def main(argv: list[str] | None = None) -> int:
             }
         }
         print(json.dumps(out))
-    # If expired or unknown: exit 0 with no stdout so terminal prompt stays active (never auto-approve).
+    # If terminal, expired, or unknown: exit 0 with no stdout so terminal prompt stays active (never auto-approve).
     return 0
 
 

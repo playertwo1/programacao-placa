@@ -45,14 +45,27 @@ Sem `--once`, publica periodicamente a cada 300 s.
 
 | Método e rota | Descrição |
 |---|---|
-| `GET /api/agent-status` | Status v2 dos agentes locais (`claude`, `codex`, `antigravity`) detectados automaticamente via `agent_scanner.py`. |
+| `GET /api/agent-status` | Status v2 dos agentes locais (`claude`, `codex`, `antigravity`) e objeto `pending` v2 (`request_id`, `view_sha256`, `provider`, `expires_at`, `can_approve`, `hold_ms`) quando há pedido ativo. |
+| `POST /api/interaction/<id>` | Recebe veredito assinado da placa (`approve` → `allow`, `deny` → `deny`, `terminal` → `terminal`) com HMAC-SHA256 sobre `v2\|<provider>\|<id>\|<view_sha256>\|<verdict>\|<ts>`, janela de ±90 s, conferência de `view_sha256` e uso único (`401`/`403`/`409`). |
+| `POST /api/panic` | Recebe negação de pânico assinada (`verdict: "deny"`, HMAC-SHA256 sobre `panic\|deny\|<ts>`, janela de ±90 s) e nega qualquer pedido pendente ativo. |
 | `GET /v1/ping` / `GET /api/ping` | Healthcheck LAN para a placa manter o modo conectado sem backoff. |
 | `GET /api/tokens` | Cota Claude e Codex (`5h` e `7d`, minutos até reset, flags `...Stale` e `updatedAt`). |
-| `GET /api/agents` | Estado de vez (`yourTurn`, `turnSeq`, `agent`, `project`, `pendingApproval`, `updatedAt`). |
+| `GET /api/agents` | Estado legado de vez (`yourTurn`, `turnSeq`, `agent`, `project`, `pendingApproval`, `updatedAt`). |
 | `POST /api/agents/event` | Recebe eventos `stop`, `notify`, `permission` ou `clear`. |
 | `POST /api/agents/turn/dismiss` | Marca `yourTurn=false`. |
-| `POST /api/agents/decide` | Aplica `{id, decision: "allow" \| "deny"}` em uso único dentro de 115 s (`409` se expirado ou repetido). |
-| `GET /api/agents/decision?id=<id>` | Consulta o status de uma decisão (`pending`, `allow`, `deny`, `expired`). |
+| `POST /api/agents/decide` | Endpoint legado: aplica `{id, decision: "allow" \| "deny"}` em uso único dentro de 115 s (`409` se expirado ou repetido). |
+| `GET /api/agents/decision?id=<id>` | Consulta o status de uma decisão (`pending`, `allow`, `deny`, `terminal`, `expired`). |
+
+## Chave de pareamento (HMAC)
+
+Para aceitar decisões em `POST /api/interaction/<id>` e `POST /api/panic`, o `tokenserver.py` carrega a chave hexadecimal de 64 caracteres exibida no QR de pareamento da placa (campo `k`) na seguinte ordem:
+
+1. Variável de ambiente `TOKENSERVER_PAIRING_KEY` (valor direto da chave).
+2. Argumento `--pairing-key-file <caminho>` ou variável de ambiente `TOKENSERVER_KEY_FILE`.
+3. Arquivo local `tools/tokenserver/pairing.state.json` (ignorado pelo Git).
+4. `%LOCALAPPDATA%\ProgramacaoPlaca\pairing.json` (Windows).
+
+O arquivo aceita o JSON completo do QR de pareamento (`{"t":"sm-mqtt","v":1,...,"k":"<64 hex>"}`), um objeto simples `{"k":"<64 hex>"}` / `{"pairing_key":"<64 hex>"}`, ou a chave em texto puro. Sem chave configurada, requisições para `/api/interaction/<id>` e `/api/panic` são recusadas com HTTP `401`.
 
 ## Hook (`hook.py`)
 
@@ -98,6 +111,6 @@ Exemplo de configuração manual no Claude Code (`~/.claude/settings.json` — n
 
 ## Segurança e privacidade
 
-- Nenhum token (`~/.claude/.credentials.json`, `~/.codex/auth.json`, `tools/relay/segredo.json`) é impresso, logado ou enviado para a placa/relay.
+- Nenhum token ou segredo (`~/.claude/.credentials.json`, `~/.codex/auth.json`, `tools/relay/segredo.json`, chave de pareamento/HMAC) é impresso, logado ou enviado para a placa/relay.
 - `project` expõe apenas `Path(cwd).name`, nunca o caminho completo.
-- Pedidos de permissão expiram em `115 s` e nunca são aprovados automaticamente em caso de timeout ou erro de rede.
+- Pedidos de permissão expiram em `115 s`; silêncio, erros de rede, assinaturas inválidas, `terminal` ou expiração nunca aprovam automaticamente um pedido.
