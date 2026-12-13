@@ -148,7 +148,7 @@ def _scan_claude(claude_projects_dir: Path, now_ts: float) -> list[dict[str, Any
                     continue
                 cwd = obj.get("cwd")
                 if isinstance(cwd, str) and cwd.strip():
-                    project = _sanitize_label(Path(cwd).name) or project
+                    project = _sanitize_label(Path(cwd.strip().replace("\\", "/")).name) or project
                 msg = obj.get("message")
                 if isinstance(msg, dict):
                     m = msg.get("model")
@@ -240,7 +240,7 @@ def _scan_codex(codex_sessions_dir: Path, now_ts: float) -> list[dict[str, Any]]
                         if isinstance(payload, dict):
                             cwd = payload.get("cwd")
                             if isinstance(cwd, str) and cwd.strip():
-                                project = _sanitize_label(Path(cwd).name) or project
+                                project = _sanitize_label(Path(cwd.strip().replace("\\", "/")).name) or project
                             if isinstance(payload.get("model"), str):
                                 model = _short_model(payload["model"])
                 except json.JSONDecodeError:
@@ -267,7 +267,7 @@ def _scan_codex(codex_sessions_dir: Path, now_ts: float) -> list[dict[str, Any]]
                         effort = _sanitize_label(payload["effort"], 12)
                     cwd = payload.get("cwd")
                     if isinstance(cwd, str) and cwd.strip():
-                        project = _sanitize_label(Path(cwd).name) or project
+                        project = _sanitize_label(Path(cwd.strip().replace("\\", "/")).name) or project
                 elif obj.get("type") == "event_msg":
                     ptype = str(payload.get("type") or "")
                     if ptype in (

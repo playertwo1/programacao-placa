@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
@@ -32,8 +34,14 @@ CLAUDE_CACHE_TTL_SEC = 240
 CLAUDE_ERROR_CACHE_TTL_SEC = 60
 CLAUDE_HTTP_TIMEOUT_SEC = 4
 APPROVAL_TTL_SEC = 115
+DANGER_HOLD_MS = 2000
+INTERACTION_TS_WINDOW_SEC = 90
 RELAY_MIN_INTERVAL_SEC = 300
 MAX_BODY_BYTES = 65536
+PAIRING_KEY_ENV = "TOKENSERVER_PAIRING_KEY"
+PAIRING_KEY_FILE_ENV = "TOKENSERVER_KEY_FILE"
+
+SHELL_META_TOKENS = (";", "|", "&", ">", "<", "`", "$(", "\n", "\r")
 
 ANTHROPIC_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 ANTHROPIC_BETA_HEADER = "oauth-2025-04-20"
@@ -441,6 +449,13 @@ def build_usage_payload(tokens: dict) -> dict[str, object]:
     return clean
 
 
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+
 def sanitize_project(raw: object) -> str:
     """Return only the leaf directory name of cwd/project (never a full path)."""
     if not isinstance(raw, str):
@@ -450,10 +465,10 @@ def sanitize_project(raw: object) -> str:
         return ""
     # Normalize slashes so both Windows and POSIX paths yield only the final segment.
     normalized = cleaned.replace("\\", "/")
-    name = Path(normalized).name
+    name = Path(normalized).name.replace(":", "")
     if name in ("", ".", ".."):
         return ""
-    return name
+    return _truncate_utf8(name, 64)
 
 
 def is_dangerous_command(command: str) -> bool:
@@ -463,17 +478,88 @@ def is_dangerous_command(command: str) -> bool:
     return any(pattern in lowered for pattern in DANGEROUS_PATTERNS)
 
 
+def has_shell_metacharacters(command: str) -> bool:
+    if not command:
+        return False
+    return any(token in command for token in SHELL_META_TOKENS)
+
+
+def compute_view_sha256(view_fields: dict[str, object]) -> str:
+    canonical = json.dumps(
+        view_fields,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def compute_hmac_hex(key: str, message: str) -> str:
+    return hmac.new(
+        key.encode("utf-8"),
+        message.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _extract_pairing_key_from_file(path: Path) -> str:
+    if not path.is_file():
+        return ""
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+    if not raw:
+        return ""
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return raw.splitlines()[0].strip()
+    if isinstance(parsed, dict):
+        for field in ("k", "pairing_key", "key"):
+            val = parsed.get(field)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
+def _default_pairing_key_paths() -> list[Path]:
+    paths = [Path(__file__).resolve().parent / "pairing.state.json"]
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        paths.append(Path(local_app_data) / "ProgramacaoPlaca" / "pairing.json")
+    return paths
+
+
+def load_pairing_key(key_file: Path | None = None) -> str:
+    """Load board room pairing key from env var or local config file without logging secrets."""
+    env_key = os.environ.get(PAIRING_KEY_ENV, "").strip()
+    if env_key:
+        return env_key
+    if key_file is not None:
+        return _extract_pairing_key_from_file(Path(key_file))
+    env_file = os.environ.get(PAIRING_KEY_FILE_ENV, "").strip()
+    if env_file:
+        return _extract_pairing_key_from_file(Path(env_file))
+    for candidate in _default_pairing_key_paths():
+        key = _extract_pairing_key_from_file(candidate)
+        if key:
+            return key
+    return ""
+
+
 class AgentState:
     """Thread-safe state for V8 agent turn alerts and single-use permission approvals."""
 
-    def __init__(self, approval_ttl_sec: int = APPROVAL_TTL_SEC) -> None:
+    def __init__(self, approval_ttl_sec: float = APPROVAL_TTL_SEC) -> None:
         self._lock = threading.Lock()
-        self._approval_ttl_sec = approval_ttl_sec
+        self._approval_ttl_sec = float(approval_ttl_sec)
         self._your_turn = False
         self._turn_seq = 0
         self._agent = ""
         self._project = ""
         self._pending: dict[str, object] | None = None
+        self._pending_v2: dict[str, object] | None = None
         self._pending_mono: float = 0.0
         self._decisions: dict[str, tuple[str, float]] = {}
 
@@ -482,6 +568,7 @@ class AgentState:
             req_id = str(self._pending["id"])
             self._decisions[req_id] = ("expired", now_mono)
             self._pending = None
+            self._pending_v2 = None
         cutoff = now_mono - 600.0
         stale_ids = [k for k, (_, ts) in self._decisions.items() if ts < cutoff]
         for k in stale_ids:
@@ -500,6 +587,14 @@ class AgentState:
                 "pendingApproval": dict(self._pending) if self._pending is not None else None,
                 "updatedAt": now_epoch,
             }
+
+    def get_pending_v2(self) -> dict[str, object] | None:
+        now_mono = time.monotonic()
+        with self._lock:
+            self._prune_locked(now_mono)
+            if self._pending_v2 is None:
+                return None
+            return dict(self._pending_v2)
 
     def handle_event(self, body: dict) -> tuple[int, dict[str, object]]:
         if not isinstance(body, dict):
@@ -531,22 +626,90 @@ class AgentState:
             if event == "permission":
                 tool = str(body.get("tool") or "").strip()
                 command = str(body.get("command") or "")
-                req_id = str(body.get("id") or "").strip() or uuid.uuid4().hex[:12]
+                req_id = str(body.get("id") or "").strip() or uuid.uuid4().hex
+
+                if self._pending is not None:
+                    prev_id = str(self._pending["id"])
+                    if prev_id != req_id:
+                        self._decisions[prev_id] = ("expired", now_mono)
+
+                raw_provider = str(body.get("provider") or agent or self._agent or "claude").strip().lower()
+                provider = "codex" if "codex" in raw_provider else "claude"
+                raw_kind = str(body.get("kind") or "permission").strip().lower()
+                kind = "question" if raw_kind == "question" else "permission"
+
+                dangerous = is_dangerous_command(command) or is_dangerous_command(tool)
+                shell_meta = has_shell_metacharacters(command)
+
+                explicit_can_approve = (
+                    body.get("can_approve") if isinstance(body.get("can_approve"), bool) else None
+                )
+                if kind == "question":
+                    can_approve = bool(explicit_can_approve) if explicit_can_approve is not None else False
+                elif provider == "codex":
+                    safe_codex = not dangerous and not shell_meta
+                    can_approve = safe_codex and (explicit_can_approve is not False)
+                else:
+                    can_approve = explicit_can_approve is not False
+
+                raw_hold = body.get("hold_ms")
+                if isinstance(raw_hold, int) and not isinstance(raw_hold, bool) and 0 <= raw_hold <= 10000:
+                    hold_ms = raw_hold
+                else:
+                    hold_ms = DANGER_HOLD_MS if dangerous else 0
+
+                proj_label = _truncate_utf8(project or self._project, 64)
+                raw_title = str(body.get("title") or "").strip() or (
+                    f"Permissao: {tool}" if tool else "Decisao pendente"
+                )
+                title = _truncate_utf8(raw_title, 96)
+                subtitle = _truncate_utf8(str(body.get("subtitle") or "").strip(), 64)
+                raw_prompt = str(body.get("prompt") if body.get("prompt") is not None else command).strip()
+                prompt = _truncate_utf8(raw_prompt, 64)
+                tool_label = _truncate_utf8(tool, 40)
+                raw_opts = body.get("options_total")
+                options_total = (
+                    raw_opts
+                    if isinstance(raw_opts, int) and not isinstance(raw_opts, bool) and 0 <= raw_opts <= 999
+                    else 0
+                )
+                expires_at = int(now_epoch + max(1, int(math.ceil(self._approval_ttl_sec))))
+
+                view_fields: dict[str, object] = {
+                    "request_id": req_id,
+                    "provider": provider,
+                    "kind": kind,
+                    "project": proj_label,
+                    "title": title,
+                    "subtitle": subtitle,
+                    "prompt": prompt,
+                    "tool": tool_label,
+                    "options_total": options_total,
+                    "expires_at": expires_at,
+                    "can_approve": can_approve,
+                    "hold_ms": hold_ms,
+                }
+                view_sha256 = compute_view_sha256(view_fields)
+                pending_v2 = dict(view_fields)
+                pending_v2["view_sha256"] = view_sha256
+
                 approval = {
                     "id": req_id,
                     "agent": agent or self._agent,
                     "tool": tool,
                     "command": command,
-                    "dangerous": is_dangerous_command(command),
+                    "dangerous": dangerous,
                     "createdAt": now_epoch,
                 }
                 self._pending = approval
+                self._pending_v2 = pending_v2
                 self._pending_mono = now_mono
                 self._decisions[req_id] = ("pending", now_mono)
                 return 200, {
                     "ok": True,
                     "id": req_id,
                     "pendingApproval": dict(approval),
+                    "pending": dict(pending_v2),
                 }
 
             if event == "clear":
@@ -574,8 +737,55 @@ class AgentState:
             if self._pending is None or self._pending.get("id") != req_id:
                 return 409, {"ok": False, "error": "expired or unknown id"}
             self._pending = None
+            self._pending_v2 = None
             self._decisions[req_id] = (decision, now_mono)
             return 200, {"ok": True, "id": req_id, "decision": decision}
+
+    def resolve_interaction(
+        self,
+        request_id: str,
+        provider: str,
+        view_sha256: str,
+        verdict: str,
+    ) -> tuple[int, dict[str, object]]:
+        verdict_map = {
+            "approve": "allow",
+            "deny": "deny",
+            "terminal": "terminal",
+        }
+        mapped = verdict_map.get(verdict)
+        if mapped is None:
+            return 400, {"ok": False, "error": "invalid verdict"}
+
+        now_mono = time.monotonic()
+        with self._lock:
+            self._prune_locked(now_mono)
+            if self._pending is None or self._pending_v2 is None or self._pending.get("id") != request_id:
+                return 409, {"ok": False, "error": "expired, resolved, or unknown request_id"}
+            if self._pending_v2.get("provider") != provider:
+                return 403, {"ok": False, "error": "provider mismatch"}
+            expected_hash = str(self._pending_v2.get("view_sha256") or "")
+            if not hmac.compare_digest(expected_hash, view_sha256):
+                return 403, {"ok": False, "error": "view_sha256 mismatch"}
+            if verdict == "approve" and not bool(self._pending_v2.get("can_approve")):
+                return 403, {"ok": False, "error": "approval not allowed for this request"}
+
+            self._pending = None
+            self._pending_v2 = None
+            self._decisions[request_id] = (mapped, now_mono)
+            return 200, {"ok": True, "id": request_id, "verdict": verdict, "decision": mapped}
+
+    def panic_deny(self) -> tuple[int, dict[str, object]]:
+        now_mono = time.monotonic()
+        with self._lock:
+            self._prune_locked(now_mono)
+            if self._pending is not None:
+                req_id = str(self._pending["id"])
+                self._pending = None
+                self._pending_v2 = None
+                self._decisions[req_id] = ("deny", now_mono)
+                return 200, {"ok": True, "denied": True, "id": req_id}
+            return 200, {"ok": True, "denied": False, "id": None}
 
     def get_decision(self, req_id: str) -> tuple[int, dict[str, object]]:
         clean_id = req_id.strip()
@@ -597,8 +807,10 @@ def make_handler(
     sessions_dir: Path | None = None,
     credentials_path: Path | None = None,
     scanner: LocalAgentScanner | None = None,
+    pairing_key: str | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     active_scanner = scanner or LocalAgentScanner(codex_sessions_dir=sessions_dir)
+    active_pairing_key = (pairing_key or "").strip()
 
     class TokenServerHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -651,7 +863,9 @@ def make_handler(
                 return
 
             if path == "/api/agent-status":
-                self._send_json(200, active_scanner.get_agent_status_v2())
+                snapshot = dict(active_scanner.get_agent_status_v2())
+                snapshot["pending"] = agent_state.get_pending_v2()
+                self._send_json(200, snapshot)
                 return
 
             if path == "/api/tokens":
@@ -675,6 +889,81 @@ def make_handler(
 
             self._send_json(404, {"error": "not found"})
 
+        def _handle_interaction(self, request_id: str, body: dict) -> None:
+            if not active_pairing_key:
+                self._send_json(401, {"ok": False, "error": "pairing key not configured"})
+                return
+
+            provided_hmac = body.get("hmac")
+            if not isinstance(provided_hmac, str) or not provided_hmac.strip():
+                self._send_json(401, {"ok": False, "error": "missing hmac"})
+                return
+
+            provider = body.get("provider")
+            view_sha256 = body.get("view_sha256")
+            verdict = body.get("verdict")
+            ts = body.get("ts")
+
+            if (
+                not isinstance(provider, str)
+                or provider not in ("claude", "codex")
+                or not isinstance(view_sha256, str)
+                or not view_sha256
+                or not isinstance(verdict, str)
+                or verdict not in ("approve", "deny", "terminal")
+                or isinstance(ts, bool)
+                or not isinstance(ts, int)
+            ):
+                self._send_json(400, {"ok": False, "error": "invalid interaction payload"})
+                return
+
+            msg = f"v2|{provider}|{request_id}|{view_sha256}|{verdict}|{ts}"
+            expected_hmac = compute_hmac_hex(active_pairing_key, msg)
+            if not hmac.compare_digest(expected_hmac, provided_hmac):
+                self._send_json(401, {"ok": False, "error": "invalid hmac"})
+                return
+
+            if abs(int(time.time()) - ts) > INTERACTION_TS_WINDOW_SEC:
+                self._send_json(403, {"ok": False, "error": "timestamp out of window"})
+                return
+
+            status, resp = agent_state.resolve_interaction(
+                request_id=request_id,
+                provider=provider,
+                view_sha256=view_sha256,
+                verdict=verdict,
+            )
+            self._send_json(status, resp)
+
+        def _handle_panic(self, body: dict) -> None:
+            if not active_pairing_key:
+                self._send_json(401, {"ok": False, "error": "pairing key not configured"})
+                return
+
+            provided_hmac = body.get("hmac")
+            if not isinstance(provided_hmac, str) or not provided_hmac.strip():
+                self._send_json(401, {"ok": False, "error": "missing hmac"})
+                return
+
+            verdict = body.get("verdict")
+            ts = body.get("ts")
+            if verdict != "deny" or isinstance(ts, bool) or not isinstance(ts, int):
+                self._send_json(400, {"ok": False, "error": "invalid panic payload"})
+                return
+
+            msg = f"panic|deny|{ts}"
+            expected_hmac = compute_hmac_hex(active_pairing_key, msg)
+            if not hmac.compare_digest(expected_hmac, provided_hmac):
+                self._send_json(401, {"ok": False, "error": "invalid hmac"})
+                return
+
+            if abs(int(time.time()) - ts) > INTERACTION_TS_WINDOW_SEC:
+                self._send_json(403, {"ok": False, "error": "timestamp out of window"})
+                return
+
+            status, resp = agent_state.panic_deny()
+            self._send_json(status, resp)
+
         def do_POST(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
@@ -697,6 +986,16 @@ def make_handler(
                 status, resp = agent_state.decide(body)
                 self._send_json(status, resp)
                 return
+
+            if path == "/api/panic":
+                self._handle_panic(body)
+                return
+
+            if path.startswith("/api/interaction/"):
+                request_id = path[len("/api/interaction/"):]
+                if request_id and "/" not in request_id:
+                    self._handle_interaction(request_id, body)
+                    return
 
             self._send_json(404, {"error": "not found"})
 
@@ -997,6 +1296,262 @@ def run_self_test() -> int:
         assert ou_parsed["antigravitySessionResetMin"] == 60 and ou_parsed["antigravityStale"] is False, ou_parsed
         print("6) OpenUsage SnapshotV1 parser OK")
 
+        # 7) Firmware HMAC test vectors (firmware/main/mqtt_link.c)
+        vec_key = "sala-teste-0123456789abcdef"
+        vec_interaction = compute_hmac_hex(
+            vec_key,
+            "v2|claude|0123456789abcdef0123456789abcdef|"
+            "4fbdd5c99cef1cade65275db18604ee0d507b553fb36449836bb41c023d46c5b|approve|1800000000",
+        )
+        assert vec_interaction == "96d4e9778cb63332edea0d9501beb0217d57680eed346d270cd31856d18fe0b5", vec_interaction
+        vec_panic = compute_hmac_hex(vec_key, "panic|deny|1800000000")
+        assert vec_panic == "238d10d1c0aa7760b690d1b5bb4de4fae910779f583465aaa8fa82886bbd43c6", vec_panic
+
+        # Pairing key loading from QR JSON format ("k" field)
+        test_key = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        qr_file = tmp / "pairing.state.json"
+        qr_file.write_text(json.dumps({"t": "sm-mqtt", "v": 1, "k": test_key}), encoding="utf-8")
+        assert load_pairing_key(qr_file) == test_key
+        print("7) Firmware HMAC vectors & pairing key loader OK")
+
+        # 8) v2 pending, signed /api/interaction/<id>, safety gates, /api/panic, and expiry
+        v2_state = AgentState()
+        v2_handler = make_handler(
+            v2_state,
+            sessions_dir=tmp / "codex_sessions",
+            credentials_path=tmp / "missing_credentials.json",
+            scanner=test_scanner,
+            pairing_key=test_key,
+        )
+        v2_server = ThreadingHTTPServer(("127.0.0.1", 0), v2_handler)
+        v2_port = v2_server.server_address[1]
+        v2_thread = threading.Thread(target=v2_server.serve_forever, daemon=True)
+        v2_thread.start()
+        try:
+            v2_base = f"http://127.0.0.1:{v2_port}"
+
+            # Initially pending is None
+            st, snap0 = _http_json(f"{v2_base}/api/agent-status")
+            assert st == 200 and snap0["pending"] is None, snap0
+
+            # Submit permission event without explicit id -> 32-char lowercase hex request_id
+            st, ev1 = _http_json(
+                f"{v2_base}/api/agents/event",
+                method="POST",
+                body={
+                    "event": "permission",
+                    "agent": "claude",
+                    "cwd": r"C:\Users\test\projetos\meu-app",
+                    "tool": "Bash",
+                    "command": "pytest -q",
+                },
+            )
+            assert st == 200, ev1
+            req_id = ev1["id"]
+            assert len(req_id) == 32 and all(c in "0123456789abcdef" for c in req_id), req_id
+
+            # GET /api/agent-status returns live v2 pending without mutating cached scanner payload
+            st, snap1 = _http_json(f"{v2_base}/api/agent-status")
+            assert st == 200 and isinstance(snap1["pending"], dict), snap1
+            pend = snap1["pending"]
+            assert pend["request_id"] == req_id, pend
+            assert len(pend["view_sha256"]) == 64 and all(
+                c in "0123456789abcdef" for c in pend["view_sha256"]
+            ), pend
+            assert pend["provider"] == "claude", pend
+            assert pend["project"] == "meu-app", pend
+            assert pend["can_approve"] is True and pend["hold_ms"] == 0, pend
+            assert pend["expires_at"] >= int(time.time()) + 3, pend
+            # Scanner internal cache must still have pending=None
+            assert test_scanner.get_agent_status_v2(use_cache=True)["pending"] is None
+
+            view_hash = pend["view_sha256"]
+            ts_now = int(time.time())
+
+            # Reject invalid HMAC (401)
+            st, _ = _http_json(
+                f"{v2_base}/api/interaction/{req_id}",
+                method="POST",
+                body={
+                    "provider": "claude",
+                    "view_sha256": view_hash,
+                    "verdict": "approve",
+                    "ts": ts_now,
+                    "hmac": "0" * 64,
+                },
+            )
+            assert st == 401, f"Expected 401 for bad hmac, got {st}"
+
+            # Reject timestamp outside ±90s (403)
+            ts_old = ts_now - 120
+            hmac_old = compute_hmac_hex(test_key, f"v2|claude|{req_id}|{view_hash}|approve|{ts_old}")
+            st, _ = _http_json(
+                f"{v2_base}/api/interaction/{req_id}",
+                method="POST",
+                body={
+                    "provider": "claude",
+                    "view_sha256": view_hash,
+                    "verdict": "approve",
+                    "ts": ts_old,
+                    "hmac": hmac_old,
+                },
+            )
+            assert st == 403, f"Expected 403 for expired ts, got {st}"
+
+            # Reject mismatched view_sha256 (403)
+            bad_hash = "f" * 64
+            hmac_bad_hash = compute_hmac_hex(test_key, f"v2|claude|{req_id}|{bad_hash}|approve|{ts_now}")
+            st, _ = _http_json(
+                f"{v2_base}/api/interaction/{req_id}",
+                method="POST",
+                body={
+                    "provider": "claude",
+                    "view_sha256": bad_hash,
+                    "verdict": "approve",
+                    "ts": ts_now,
+                    "hmac": hmac_bad_hash,
+                },
+            )
+            assert st == 403, f"Expected 403 for view_sha256 mismatch, got {st}"
+
+            # Valid approve -> allow, clears pending, single-use (replay -> 409)
+            hmac_ok = compute_hmac_hex(test_key, f"v2|claude|{req_id}|{view_hash}|approve|{ts_now}")
+            st, res_ok = _http_json(
+                f"{v2_base}/api/interaction/{req_id}",
+                method="POST",
+                body={
+                    "provider": "claude",
+                    "view_sha256": view_hash,
+                    "verdict": "approve",
+                    "ts": ts_now,
+                    "hmac": hmac_ok,
+                },
+            )
+            assert st == 200 and res_ok["decision"] == "allow", (st, res_ok)
+
+            st, dec_poll = _http_json(f"{v2_base}/api/agents/decision?id={req_id}")
+            assert st == 200 and dec_poll["decision"] == "allow", dec_poll
+
+            st, snap_after = _http_json(f"{v2_base}/api/agent-status")
+            assert st == 200 and snap_after["pending"] is None, snap_after
+
+            st, _ = _http_json(
+                f"{v2_base}/api/interaction/{req_id}",
+                method="POST",
+                body={
+                    "provider": "claude",
+                    "view_sha256": view_hash,
+                    "verdict": "approve",
+                    "ts": ts_now,
+                    "hmac": hmac_ok,
+                },
+            )
+            assert st == 409, f"Expected 409 on single-use replay, got {st}"
+
+            # Safety gate: dangerous Codex command disables can_approve and sets hold_ms; approve -> 403, terminal -> 200
+            st, ev_codex = _http_json(
+                f"{v2_base}/api/agents/event",
+                method="POST",
+                body={
+                    "event": "permission",
+                    "agent": "codex",
+                    "cwd": r"C:\Users\test\projetos\meu-app",
+                    "tool": "shell",
+                    "command": "rm -rf /tmp/foo && echo done",
+                },
+            )
+            assert st == 200, ev_codex
+            codex_id = ev_codex["id"]
+            codex_pend = ev_codex["pending"]
+            assert codex_pend["provider"] == "codex", codex_pend
+            assert codex_pend["can_approve"] is False and codex_pend["hold_ms"] == DANGER_HOLD_MS, codex_pend
+
+            codex_hash = codex_pend["view_sha256"]
+            hmac_codex_approve = compute_hmac_hex(
+                test_key, f"v2|codex|{codex_id}|{codex_hash}|approve|{ts_now}"
+            )
+            st, _ = _http_json(
+                f"{v2_base}/api/interaction/{codex_id}",
+                method="POST",
+                body={
+                    "provider": "codex",
+                    "view_sha256": codex_hash,
+                    "verdict": "approve",
+                    "ts": ts_now,
+                    "hmac": hmac_codex_approve,
+                },
+            )
+            assert st == 403, f"Expected 403 when can_approve is False, got {st}"
+
+            hmac_codex_term = compute_hmac_hex(
+                test_key, f"v2|codex|{codex_id}|{codex_hash}|terminal|{ts_now}"
+            )
+            st, res_term = _http_json(
+                f"{v2_base}/api/interaction/{codex_id}",
+                method="POST",
+                body={
+                    "provider": "codex",
+                    "view_sha256": codex_hash,
+                    "verdict": "terminal",
+                    "ts": ts_now,
+                    "hmac": hmac_codex_term,
+                },
+            )
+            assert st == 200 and res_term["decision"] == "terminal", (st, res_term)
+            st, dec_term = _http_json(f"{v2_base}/api/agents/decision?id={codex_id}")
+            assert st == 200 and dec_term["decision"] == "terminal", dec_term
+
+            # POST /api/panic denies active pending request
+            st, ev_panic = _http_json(
+                f"{v2_base}/api/agents/event",
+                method="POST",
+                body={
+                    "event": "permission",
+                    "agent": "claude",
+                    "cwd": r"C:\Users\test\projetos\meu-app",
+                    "tool": "Bash",
+                    "command": "git push --force origin main",
+                },
+            )
+            assert st == 200 and ev_panic["pending"]["hold_ms"] == DANGER_HOLD_MS, ev_panic
+            panic_id = ev_panic["id"]
+
+            # Reject bad panic HMAC
+            st, _ = _http_json(
+                f"{v2_base}/api/panic",
+                method="POST",
+                body={"verdict": "deny", "ts": ts_now, "hmac": "0" * 64},
+            )
+            assert st == 401, f"Expected 401 on bad panic hmac, got {st}"
+
+            hmac_panic_ok = compute_hmac_hex(test_key, f"panic|deny|{ts_now}")
+            st, res_panic = _http_json(
+                f"{v2_base}/api/panic",
+                method="POST",
+                body={"verdict": "deny", "ts": ts_now, "hmac": hmac_panic_ok},
+            )
+            assert st == 200 and res_panic["denied"] is True and res_panic["id"] == panic_id, (st, res_panic)
+            st, dec_panic = _http_json(f"{v2_base}/api/agents/decision?id={panic_id}")
+            assert st == 200 and dec_panic["decision"] == "deny", dec_panic
+            st, snap_panic = _http_json(f"{v2_base}/api/agent-status")
+            assert st == 200 and snap_panic["pending"] is None, snap_panic
+            print("8) v2 pending, signed /api/interaction, safety gates & /api/panic OK")
+        finally:
+            v2_server.shutdown()
+            v2_server.server_close()
+
+        # 9) Expiry rule test
+        exp_state = AgentState(approval_ttl_sec=0.05)
+        st, ev_exp = exp_state.handle_event(
+            {"event": "permission", "agent": "claude", "tool": "Bash", "command": "ls"}
+        )
+        assert st == 200 and exp_state.get_pending_v2() is not None
+        time.sleep(0.08)
+        assert exp_state.get_pending_v2() is None
+        st, dec_exp = exp_state.get_decision(str(ev_exp["id"]))
+        assert st == 200 and dec_exp["decision"] == "expired", dec_exp
+        print("9) Pending expiry rule OK")
+
     print("SELF-TEST OK")
     return 0
 
@@ -1019,6 +1574,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Publish once and exit when using --publish-relay",
     )
     parser.add_argument(
+        "--pairing-key-file",
+        default=None,
+        metavar="PATH",
+        help="Optional JSON/text file containing the 64-char hex board pairing key",
+    )
+    parser.add_argument(
         "--self-test",
         action="store_true",
         help="Run built-in self-tests in a temp directory",
@@ -1034,7 +1595,12 @@ def main(argv: list[str] | None = None) -> int:
         return run_publish_relay(args.publish_relay, once=args.once)
 
     state = AgentState()
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(state))
+    key_file = Path(args.pairing_key_file) if args.pairing_key_file else None
+    pairing_key = load_pairing_key(key_file=key_file)
+    server = ThreadingHTTPServer(
+        (args.host, args.port),
+        make_handler(state, pairing_key=pairing_key),
+    )
     print(f"tokenserver listening on http://{args.host}:{args.port}")
     try:
         server.serve_forever()
