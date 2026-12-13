@@ -505,7 +505,7 @@ static void handle_line(const char *line)
                     int n = esp_http_client_read(c, buf, 2047);
                     if (n > 0) {
                         buf[n] = '\0';
-                        has_form = strstr(buf, "Segunda Mente") != NULL;
+                        has_form = strstr(buf, "Programação Placa") != NULL;
                     }
                     free(buf);
                 }

@@ -15,7 +15,7 @@
 #include "portal.h"
 
 #define MAX_APS 20
-#define PORTAL_SSID "SegundaMente-Placa"
+#define PORTAL_SSID "Programacao-Placa"
 
 typedef enum { VIEW_HOME, VIEW_LIST, VIEW_PASS, VIEW_PORTAL } view_t;
 
