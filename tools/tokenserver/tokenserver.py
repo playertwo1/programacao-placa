@@ -525,29 +525,105 @@ def _extract_pairing_key_from_file(path: Path) -> str:
     return ""
 
 
-def _default_pairing_key_paths() -> list[Path]:
-    paths = [Path(__file__).resolve().parent / "pairing.state.json"]
+def _default_pairing_key_candidates() -> list[tuple[str, Path]]:
+    candidates: list[tuple[str, Path]] = [
+        ("local_state", Path(__file__).resolve().parent / "pairing.state.json"),
+    ]
     local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
     if local_app_data:
-        paths.append(Path(local_app_data) / "ProgramacaoPlaca" / "pairing.json")
-    return paths
+        candidates.append(("app_data", Path(local_app_data) / "ProgramacaoPlaca" / "pairing.json"))
+    return candidates
+
+
+def _default_pairing_key_paths() -> list[Path]:
+    return [path for _, path in _default_pairing_key_candidates()]
+
+
+def _resolve_pairing_key_with_source(key_file: Path | None = None) -> tuple[str, str]:
+    """Resolve board pairing key and non-secret source label without logging secrets."""
+    env_key = os.environ.get(PAIRING_KEY_ENV, "").strip()
+    if env_key:
+        return env_key, "env"
+    if key_file is not None:
+        key = _extract_pairing_key_from_file(Path(key_file))
+        return (key, "cli_file") if key else ("", "none")
+    env_file = os.environ.get(PAIRING_KEY_FILE_ENV, "").strip()
+    if env_file:
+        key = _extract_pairing_key_from_file(Path(env_file))
+        return (key, "env_file") if key else ("", "none")
+    for source, candidate in _default_pairing_key_candidates():
+        key = _extract_pairing_key_from_file(candidate)
+        if key:
+            return key, source
+    return "", "none"
 
 
 def load_pairing_key(key_file: Path | None = None) -> str:
     """Load board room pairing key from env var or local config file without logging secrets."""
-    env_key = os.environ.get(PAIRING_KEY_ENV, "").strip()
-    if env_key:
-        return env_key
-    if key_file is not None:
-        return _extract_pairing_key_from_file(Path(key_file))
-    env_file = os.environ.get(PAIRING_KEY_FILE_ENV, "").strip()
-    if env_file:
-        return _extract_pairing_key_from_file(Path(env_file))
-    for candidate in _default_pairing_key_paths():
-        key = _extract_pairing_key_from_file(candidate)
-        if key:
-            return key
-    return ""
+    key, _ = _resolve_pairing_key_with_source(key_file=key_file)
+    return key
+
+
+class PairingKeyStore:
+    """Thread-safe pairing key store with mtime-based reload and non-secret status reporting."""
+
+    def __init__(
+        self,
+        static_key: str | None = None,
+        key_file: Path | None = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._static_override = static_key is not None
+        self._key = (static_key or "").strip() if self._static_override else ""
+        self._source = ("static" if self._key else "none") if self._static_override else "none"
+        self._key_file = Path(key_file) if key_file is not None else None
+        self._signature: tuple[object, ...] | None = None
+        if not self._static_override:
+            self._refresh_locked()
+
+    def _candidate_signature(self) -> tuple[object, ...]:
+        env_key = os.environ.get(PAIRING_KEY_ENV, "").strip()
+        if env_key:
+            return ("env", len(env_key), hashlib.sha256(env_key.encode("utf-8")).digest())
+        if self._key_file is not None:
+            files = [("cli_file", self._key_file)]
+        else:
+            env_file = os.environ.get(PAIRING_KEY_FILE_ENV, "").strip()
+            if env_file:
+                files = [("env_file", Path(env_file))]
+            else:
+                files = _default_pairing_key_candidates()
+        parts: list[object] = ["files"]
+        for source, path in files:
+            try:
+                st = path.stat()
+                parts.append((source, str(path), True, st.st_mtime_ns, st.st_size))
+            except OSError:
+                parts.append((source, str(path), False, 0, 0))
+        return tuple(parts)
+
+    def _refresh_locked(self) -> None:
+        if self._static_override:
+            return
+        sig = self._candidate_signature()
+        if sig == self._signature:
+            return
+        self._key, self._source = _resolve_pairing_key_with_source(key_file=self._key_file)
+        self._signature = sig
+
+    def get_key(self) -> str:
+        with self._lock:
+            self._refresh_locked()
+            return self._key
+
+    def get_status(self) -> dict[str, object]:
+        with self._lock:
+            self._refresh_locked()
+            configured = bool(self._key)
+            return {
+                "configured": configured,
+                "source": self._source if configured else "none",
+            }
 
 
 class AgentState:
@@ -760,9 +836,10 @@ def make_handler(
     credentials_path: Path | None = None,
     scanner: LocalAgentScanner | None = None,
     pairing_key: str | None = None,
+    pairing_key_file: Path | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     active_scanner = scanner or LocalAgentScanner(codex_sessions_dir=sessions_dir)
-    active_pairing_key = (pairing_key or "").strip()
+    key_store = PairingKeyStore(static_key=pairing_key, key_file=pairing_key_file)
 
     class TokenServerHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -770,6 +847,15 @@ def make_handler(
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             # Never log headers, request bodies, or query parameters.
             return
+
+        def _log_auth_rejection(self, status: int, route: str, reason: str) -> None:
+            # Redacted auth audit line: never print keys, HMACs, headers, or request bodies.
+            ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            print(
+                f"[{ts}] auth rejected status={status} route={route} reason={reason}",
+                file=sys.stderr,
+                flush=True,
+            )
 
         def _send_json(self, status: int, payload: dict[str, object]) -> None:
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -815,6 +901,7 @@ def make_handler(
                     {
                         "ok": True,
                         "service": "lumen-bridge",
+                        "pairing": key_store.get_status(),
                         "openusage": get_openusage_status(),
                     },
                 )
@@ -846,12 +933,15 @@ def make_handler(
             self._send_json(404, {"error": "not found"})
 
         def _handle_interaction(self, request_id: str, body: dict) -> None:
+            active_pairing_key = key_store.get_key()
             if not active_pairing_key:
+                self._log_auth_rejection(401, "/api/interaction", "pairing_key_not_configured")
                 self._send_json(401, {"ok": False, "error": "pairing key not configured"})
                 return
 
             provided_hmac = body.get("hmac")
             if not isinstance(provided_hmac, str) or not provided_hmac.strip():
+                self._log_auth_rejection(401, "/api/interaction", "missing_hmac")
                 self._send_json(401, {"ok": False, "error": "missing hmac"})
                 return
 
@@ -876,10 +966,12 @@ def make_handler(
             msg = f"v2|{provider}|{request_id}|{view_sha256}|{verdict}|{ts}"
             expected_hmac = compute_hmac_hex(active_pairing_key, msg)
             if not hmac.compare_digest(expected_hmac, provided_hmac):
+                self._log_auth_rejection(401, "/api/interaction", "invalid_hmac")
                 self._send_json(401, {"ok": False, "error": "invalid hmac"})
                 return
 
             if abs(int(time.time()) - ts) > INTERACTION_TS_WINDOW_SEC:
+                self._log_auth_rejection(403, "/api/interaction", "timestamp_out_of_window")
                 self._send_json(403, {"ok": False, "error": "timestamp out of window"})
                 return
 
@@ -889,15 +981,20 @@ def make_handler(
                 view_sha256=view_sha256,
                 verdict=verdict,
             )
+            if status in (401, 403):
+                self._log_auth_rejection(status, "/api/interaction", "interaction_forbidden")
             self._send_json(status, resp)
 
         def _handle_panic(self, body: dict) -> None:
+            active_pairing_key = key_store.get_key()
             if not active_pairing_key:
+                self._log_auth_rejection(401, "/api/panic", "pairing_key_not_configured")
                 self._send_json(401, {"ok": False, "error": "pairing key not configured"})
                 return
 
             provided_hmac = body.get("hmac")
             if not isinstance(provided_hmac, str) or not provided_hmac.strip():
+                self._log_auth_rejection(401, "/api/panic", "missing_hmac")
                 self._send_json(401, {"ok": False, "error": "missing hmac"})
                 return
 
@@ -910,14 +1007,18 @@ def make_handler(
             msg = f"panic|deny|{ts}"
             expected_hmac = compute_hmac_hex(active_pairing_key, msg)
             if not hmac.compare_digest(expected_hmac, provided_hmac):
+                self._log_auth_rejection(401, "/api/panic", "invalid_hmac")
                 self._send_json(401, {"ok": False, "error": "invalid hmac"})
                 return
 
             if abs(int(time.time()) - ts) > INTERACTION_TS_WINDOW_SEC:
+                self._log_auth_rejection(403, "/api/panic", "timestamp_out_of_window")
                 self._send_json(403, {"ok": False, "error": "timestamp out of window"})
                 return
 
             status, resp = agent_state.panic_deny()
+            if status in (401, 403):
+                self._log_auth_rejection(status, "/api/panic", "panic_forbidden")
             self._send_json(status, resp)
 
         def do_POST(self) -> None:
@@ -1725,10 +1826,9 @@ def main(argv: list[str] | None = None) -> int:
 
     state = AgentState()
     key_file = Path(args.pairing_key_file) if args.pairing_key_file else None
-    pairing_key = load_pairing_key(key_file=key_file)
     server = ThreadingHTTPServer(
         (args.host, args.port),
-        make_handler(state, pairing_key=pairing_key),
+        make_handler(state, pairing_key_file=key_file),
     )
     stop_probe = threading.Event()
     probe_thread = start_openusage_probe(stop_probe)
