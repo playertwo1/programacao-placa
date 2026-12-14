@@ -50,8 +50,8 @@ Sem `--once`, publica periodicamente a cada 300 s.
 | `POST /api/panic` | Recebe negação de pânico assinada (`verdict: "deny"`, HMAC-SHA256 sobre `panic\|deny\|<ts>`, janela de ±90 s) e nega qualquer pedido pendente ativo. |
 | `GET /v1/ping` / `GET /api/ping` | Healthcheck LAN para a placa manter o modo conectado sem backoff. |
 | `GET /api/tokens` | Cota Claude e Codex (`5h` e `7d`, minutos até reset, flags `...Stale` e `updatedAt`). |
-| `POST /api/agents/event` | Recebe eventos `stop`, `notify`, `permission` ou `clear`. |
-| `GET /api/agents/decision?id=<id>` | Consulta o status de uma decisão (`pending`, `allow`, `deny`, `terminal`, `expired`). |
+| `POST /api/agents/event` | Somente loopback (`127.0.0.1` / `::1`, retorna `403` na LAN): recebe eventos `stop`, `notify`, `permission` ou `clear`. |
+| `GET /api/agents/decision?id=<id>` | Somente loopback (`127.0.0.1` / `::1`, retorna `403` na LAN): consulta o status de uma decisão (`pending`, `allow`, `deny`, `terminal`, `expired`). |
 
 ## Chave de pareamento (HMAC)
 

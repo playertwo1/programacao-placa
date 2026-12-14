@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import math
 import os
@@ -738,6 +739,21 @@ class AgentState:
             return 200, {"id": clean_id, "decision": status, "status": status}
 
 
+def is_loopback_peer(client_address: object) -> bool:
+    if not isinstance(client_address, tuple) or not client_address:
+        return False
+    host = client_address[0]
+    if not isinstance(host, str) or not host:
+        return False
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr == ipaddress.IPv4Address("127.0.0.1") or addr == ipaddress.IPv6Address("::1")
+
+
 def make_handler(
     agent_state: AgentState,
     sessions_dir: Path | None = None,
@@ -783,6 +799,12 @@ def make_handler(
                 return None
             return parsed if isinstance(parsed, dict) else None
 
+        def _require_loopback(self) -> bool:
+            if is_loopback_peer(self.client_address):
+                return True
+            self._send_json(403, {"ok": False, "error": "loopback only"})
+            return False
+
         def do_GET(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
@@ -813,6 +835,8 @@ def make_handler(
                 return
 
             if path == "/api/agents/decision":
+                if not self._require_loopback():
+                    return
                 qs = urllib.parse.parse_qs(parsed.query)
                 req_id = (qs.get("id") or [""])[0]
                 status, body = agent_state.get_decision(req_id)
@@ -900,23 +924,32 @@ def make_handler(
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
 
-            body = self._read_json_body()
-            if body is None:
-                self._send_json(400, {"ok": False, "error": "invalid json body"})
-                return
-
             if path == "/api/agents/event":
+                if not self._require_loopback():
+                    return
+                body = self._read_json_body()
+                if body is None:
+                    self._send_json(400, {"ok": False, "error": "invalid json body"})
+                    return
                 status, resp = agent_state.handle_event(body)
                 self._send_json(status, resp)
                 return
 
             if path == "/api/panic":
+                body = self._read_json_body()
+                if body is None:
+                    self._send_json(400, {"ok": False, "error": "invalid json body"})
+                    return
                 self._handle_panic(body)
                 return
 
             if path.startswith("/api/interaction/"):
                 request_id = path[len("/api/interaction/"):]
                 if request_id and "/" not in request_id:
+                    body = self._read_json_body()
+                    if body is None:
+                        self._send_json(400, {"ok": False, "error": "invalid json body"})
+                        return
                     self._handle_interaction(request_id, body)
                     return
 
@@ -1092,6 +1125,7 @@ def run_self_test() -> int:
             st, _ = _http_json(f"{base}/api/agents")
             assert st == 404, f"Expected 404 on GET /api/agents, got {st}"
 
+            # Legacy /api/agents/decide route must be retired (404) and never mutate pending state
             st, _ = _http_json(
                 f"{base}/api/agents/decide",
                 method="POST",
@@ -1508,6 +1542,119 @@ def run_self_test() -> int:
         st, dec_exp = exp_state.get_decision(str(ev_exp["id"]))
         assert st == 200 and dec_exp["decision"] == "expired", dec_exp
         print("9) Pending expiry rule OK")
+
+        # 10) Loopback enforcement on local-only routes & LAN access on ESP32 routes
+        assert is_loopback_peer(("127.0.0.1", 12345)) is True
+        assert is_loopback_peer(("::1", 12345, 0, 0)) is True
+        assert is_loopback_peer(("::ffff:127.0.0.1", 12345, 0, 0)) is True
+        assert is_loopback_peer(("192.168.1.50", 12345)) is False
+        assert is_loopback_peer(("10.0.0.5", 12345)) is False
+        assert is_loopback_peer(("fe80::1", 12345, 0, 0)) is False
+        assert is_loopback_peer(("0.0.0.0", 12345)) is False
+        assert is_loopback_peer(("", 12345)) is False
+
+        lan_state = AgentState()
+        st, lan_ev = lan_state.handle_event(
+            {
+                "event": "permission",
+                "agent": "claude",
+                "cwd": r"C:\Users\test\projetos\meu-app",
+                "tool": "Bash",
+                "command": "pytest -q",
+            }
+        )
+        assert st == 200, lan_ev
+        lan_req_id = str(lan_ev["id"])
+        lan_view_hash = str(lan_ev["pending"]["view_sha256"])
+
+        base_lan_handler = make_handler(
+            lan_state,
+            sessions_dir=tmp / "codex_sessions",
+            credentials_path=tmp / "missing_credentials.json",
+            scanner=test_scanner,
+            pairing_key=test_key,
+        )
+
+        class SimulatedLanHandler(base_lan_handler):
+            def __init__(self, request, client_address, server):
+                super().__init__(request, ("192.168.1.50", client_address[1]), server)
+
+        lan_server = ThreadingHTTPServer(("127.0.0.1", 0), SimulatedLanHandler)
+        lan_port = lan_server.server_address[1]
+        lan_thread = threading.Thread(target=lan_server.serve_forever, daemon=True)
+        lan_thread.start()
+        try:
+            lan_base = f"http://127.0.0.1:{lan_port}"
+
+            # Local-only routes must reject non-loopback peers with HTTP 403
+            st, _ = _http_json(
+                f"{lan_base}/api/agents/event",
+                method="POST",
+                body={"event": "stop", "agent": "claude", "cwd": r"C:\secret\app"},
+            )
+            assert st == 403, f"Expected 403 for LAN POST /api/agents/event, got {st}"
+
+            st, _ = _http_json(f"{lan_base}/api/agents/decision?id={lan_req_id}")
+            assert st == 403, f"Expected 403 for LAN GET /api/agents/decision, got {st}"
+
+            st, _ = _http_json(f"{lan_base}/api/agents/turn/dismiss", method="POST", body={})
+            assert st == 404, f"Expected 404 for retired LAN POST /api/agents/turn/dismiss, got {st}"
+
+            st, _ = _http_json(f"{lan_base}/api/agents")
+            assert st == 404, f"Expected 404 for retired LAN GET /api/agents, got {st}"
+
+            # Retired legacy decide route must return 404 from LAN peer and leave pending untouched
+            st, _ = _http_json(
+                f"{lan_base}/api/agents/decide",
+                method="POST",
+                body={"id": lan_req_id, "decision": "allow"},
+            )
+            assert st == 404, f"Expected 404 for LAN POST /api/agents/decide, got {st}"
+            assert lan_state.get_decision(lan_req_id)[1]["decision"] == "pending"
+
+            # LAN-facing ESP32 routes must remain accessible
+            st, ping_res = _http_json(f"{lan_base}/api/ping")
+            assert st == 200 and ping_res["ok"] is True, (st, ping_res)
+
+            st, v1_ping_res = _http_json(f"{lan_base}/v1/ping")
+            assert st == 200 and v1_ping_res["ok"] is True, (st, v1_ping_res)
+
+            st, tok_res = _http_json(f"{lan_base}/api/tokens")
+            assert st == 200 and "updatedAt" in tok_res, (st, tok_res)
+
+            st, status_res = _http_json(f"{lan_base}/api/agent-status")
+            assert st == 200 and status_res["pending"]["request_id"] == lan_req_id, (st, status_res)
+
+            # Signed POST /api/interaction/<id> from LAN peer succeeds
+            ts_lan = int(time.time())
+            hmac_lan = compute_hmac_hex(
+                test_key, f"v2|claude|{lan_req_id}|{lan_view_hash}|approve|{ts_lan}"
+            )
+            st, inter_res = _http_json(
+                f"{lan_base}/api/interaction/{lan_req_id}",
+                method="POST",
+                body={
+                    "provider": "claude",
+                    "view_sha256": lan_view_hash,
+                    "verdict": "approve",
+                    "ts": ts_lan,
+                    "hmac": hmac_lan,
+                },
+            )
+            assert st == 200 and inter_res["decision"] == "allow", (st, inter_res)
+
+            # Signed POST /api/panic from LAN peer succeeds
+            hmac_lan_panic = compute_hmac_hex(test_key, f"panic|deny|{ts_lan}")
+            st, panic_res = _http_json(
+                f"{lan_base}/api/panic",
+                method="POST",
+                body={"verdict": "deny", "ts": ts_lan, "hmac": hmac_lan_panic},
+            )
+            assert st == 200 and panic_res["ok"] is True, (st, panic_res)
+            print("10) Loopback enforcement & LAN ESP32 routes OK")
+        finally:
+            lan_server.shutdown()
+            lan_server.server_close()
 
     print("SELF-TEST OK")
     return 0
