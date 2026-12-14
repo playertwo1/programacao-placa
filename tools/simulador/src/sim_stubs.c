@@ -255,13 +255,7 @@ static bool s_ota_interceptar = false;
 
 const esp_app_desc_t *esp_app_get_description(void)
 {
-#ifdef CONFIG_APP_TRABALHO
-    static const esp_app_desc_t d = {ESP_APP_DESC_MAGIC_WORD, "sim", "bento_trabalho", __DATE__, __TIME__};
-#elif defined(CONFIG_APP_PROGRAMACAO)
     static const esp_app_desc_t d = {ESP_APP_DESC_MAGIC_WORD, "sim", "bento_programacao", __DATE__, __TIME__};
-#else
-    static const esp_app_desc_t d = {ESP_APP_DESC_MAGIC_WORD, "sim", "amoled_base", __DATE__, __TIME__};
-#endif
     return &d;
 }
 
@@ -301,11 +295,7 @@ const esp_partition_t *esp_partition_find_first(esp_partition_type_t type,
 
 const esp_partition_t *esp_ota_get_running_partition(void)
 {
-#ifdef CONFIG_APP_PROGRAMACAO
     return &s_sim_ota1;
-#else
-    return &s_sim_ota0;
-#endif
 }
 
 esp_err_t esp_ota_get_partition_description(const esp_partition_t *partition, esp_app_desc_t *app_desc)
