@@ -1,8 +1,6 @@
 #include "ui_common.h"
 
-#ifndef CONFIG_APP_TRABALHO
 #include "agenda_ui.h"
-#endif
 #include "alarms.h"
 #include "fonts.h"
 #include "bento_ui.h"
@@ -110,9 +108,7 @@ void ui_close_all_overlays(void)
 {
     if (tasks_ui_is_open()) tasks_ui_close();
     if (alarms_ui_is_open()) alarms_ui_close();
-#ifndef CONFIG_APP_TRABALHO
     if (agenda_ui_is_open()) agenda_ui_close();
-#endif
     if (bento_showcase_is_open()) bento_showcase_close();
     if (sdcard_ui_is_open()) sdcard_ui_close();
     if (produto()->fechar_antes) produto()->fechar_antes();

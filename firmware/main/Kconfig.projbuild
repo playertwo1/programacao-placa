@@ -17,13 +17,6 @@ menu "Produto"
         help
             Identificador do firmware Programação (Clawd) gravado na placa.
 
-    config APP_PROGRAMACAO
-        bool "Produto Programação: Clawd na tela inicial e sem voz"
-        default y
-        help
-            Produto Programação (Clawd). Sem voz: o assistente de IA não sobe.
-            O Clawd substitui o Descanso.
-
 endmenu
 
 menu "Rede Wi-Fi"
