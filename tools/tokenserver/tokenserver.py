@@ -550,44 +550,26 @@ def load_pairing_key(key_file: Path | None = None) -> str:
 
 
 class AgentState:
-    """Thread-safe state for V8 agent turn alerts and single-use permission approvals."""
+    """Thread-safe state for single-use v2 permission approvals."""
 
     def __init__(self, approval_ttl_sec: float = APPROVAL_TTL_SEC) -> None:
         self._lock = threading.Lock()
         self._approval_ttl_sec = float(approval_ttl_sec)
-        self._your_turn = False
-        self._turn_seq = 0
         self._agent = ""
         self._project = ""
-        self._pending: dict[str, object] | None = None
         self._pending_v2: dict[str, object] | None = None
         self._pending_mono: float = 0.0
         self._decisions: dict[str, tuple[str, float]] = {}
 
     def _prune_locked(self, now_mono: float) -> None:
-        if self._pending is not None and (now_mono - self._pending_mono) >= self._approval_ttl_sec:
-            req_id = str(self._pending["id"])
+        if self._pending_v2 is not None and (now_mono - self._pending_mono) >= self._approval_ttl_sec:
+            req_id = str(self._pending_v2["request_id"])
             self._decisions[req_id] = ("expired", now_mono)
-            self._pending = None
             self._pending_v2 = None
         cutoff = now_mono - 600.0
         stale_ids = [k for k, (_, ts) in self._decisions.items() if ts < cutoff]
         for k in stale_ids:
             del self._decisions[k]
-
-    def get_snapshot(self) -> dict[str, object]:
-        now_mono = time.monotonic()
-        now_epoch = int(time.time())
-        with self._lock:
-            self._prune_locked(now_mono)
-            return {
-                "yourTurn": self._your_turn,
-                "turnSeq": self._turn_seq,
-                "agent": self._agent,
-                "project": self._project,
-                "pendingApproval": dict(self._pending) if self._pending is not None else None,
-                "updatedAt": now_epoch,
-            }
 
     def get_pending_v2(self) -> dict[str, object] | None:
         now_mono = time.monotonic()
@@ -613,24 +595,16 @@ class AgentState:
             if project:
                 self._project = project
 
-            if event in ("stop", "notify"):
-                self._your_turn = True
-                self._turn_seq += 1
-                return 200, {
-                    "ok": True,
-                    "yourTurn": self._your_turn,
-                    "turnSeq": self._turn_seq,
-                    "agent": self._agent,
-                    "project": self._project,
-                }
+            if event in ("stop", "notify", "clear"):
+                return 200, {"ok": True}
 
             if event == "permission":
                 tool = str(body.get("tool") or "").strip()
                 command = str(body.get("command") or "")
                 req_id = str(body.get("id") or "").strip() or uuid.uuid4().hex
 
-                if self._pending is not None:
-                    prev_id = str(self._pending["id"])
+                if self._pending_v2 is not None:
+                    prev_id = str(self._pending_v2["request_id"])
                     if prev_id != req_id:
                         self._decisions[prev_id] = ("expired", now_mono)
 
@@ -694,53 +668,16 @@ class AgentState:
                 pending_v2 = dict(view_fields)
                 pending_v2["view_sha256"] = view_sha256
 
-                approval = {
-                    "id": req_id,
-                    "agent": agent or self._agent,
-                    "tool": tool,
-                    "command": command,
-                    "dangerous": dangerous,
-                    "createdAt": now_epoch,
-                }
-                self._pending = approval
                 self._pending_v2 = pending_v2
                 self._pending_mono = now_mono
                 self._decisions[req_id] = ("pending", now_mono)
                 return 200, {
                     "ok": True,
                     "id": req_id,
-                    "pendingApproval": dict(approval),
                     "pending": dict(pending_v2),
                 }
 
-            if event == "clear":
-                self._your_turn = False
-                return 200, {"ok": True, "yourTurn": False, "turnSeq": self._turn_seq}
-
             return 400, {"ok": False, "error": "unknown event"}
-
-    def dismiss_turn(self) -> dict[str, object]:
-        with self._lock:
-            self._your_turn = False
-            return {"ok": True, "yourTurn": False, "turnSeq": self._turn_seq}
-
-    def decide(self, body: dict) -> tuple[int, dict[str, object]]:
-        if not isinstance(body, dict):
-            return 400, {"ok": False, "error": "invalid json"}
-        req_id = str(body.get("id") or "").strip()
-        decision = str(body.get("decision") or "").strip().lower()
-        if not req_id or decision not in ("allow", "deny"):
-            return 400, {"ok": False, "error": "invalid id or decision"}
-
-        now_mono = time.monotonic()
-        with self._lock:
-            self._prune_locked(now_mono)
-            if self._pending is None or self._pending.get("id") != req_id:
-                return 409, {"ok": False, "error": "expired or unknown id"}
-            self._pending = None
-            self._pending_v2 = None
-            self._decisions[req_id] = (decision, now_mono)
-            return 200, {"ok": True, "id": req_id, "decision": decision}
 
     def resolve_interaction(
         self,
@@ -761,7 +698,7 @@ class AgentState:
         now_mono = time.monotonic()
         with self._lock:
             self._prune_locked(now_mono)
-            if self._pending is None or self._pending_v2 is None or self._pending.get("id") != request_id:
+            if self._pending_v2 is None or self._pending_v2.get("request_id") != request_id:
                 return 409, {"ok": False, "error": "expired, resolved, or unknown request_id"}
             if self._pending_v2.get("provider") != provider:
                 return 403, {"ok": False, "error": "provider mismatch"}
@@ -771,7 +708,6 @@ class AgentState:
             if verdict == "approve" and not bool(self._pending_v2.get("can_approve")):
                 return 403, {"ok": False, "error": "approval not allowed for this request"}
 
-            self._pending = None
             self._pending_v2 = None
             self._decisions[request_id] = (mapped, now_mono)
             return 200, {"ok": True, "id": request_id, "verdict": verdict, "decision": mapped}
@@ -780,9 +716,8 @@ class AgentState:
         now_mono = time.monotonic()
         with self._lock:
             self._prune_locked(now_mono)
-            if self._pending is not None:
-                req_id = str(self._pending["id"])
-                self._pending = None
+            if self._pending_v2 is not None:
+                req_id = str(self._pending_v2["request_id"])
                 self._pending_v2 = None
                 self._decisions[req_id] = ("deny", now_mono)
                 return 200, {"ok": True, "denied": True, "id": req_id}
@@ -795,7 +730,7 @@ class AgentState:
         now_mono = time.monotonic()
         with self._lock:
             self._prune_locked(now_mono)
-            if self._pending is not None and self._pending.get("id") == clean_id:
+            if self._pending_v2 is not None and self._pending_v2.get("request_id") == clean_id:
                 status = "pending"
             else:
                 entry = self._decisions.get(clean_id)
@@ -875,10 +810,6 @@ def make_handler(
                     credentials_path=credentials_path,
                 )
                 self._send_json(200, data)
-                return
-
-            if path == "/api/agents":
-                self._send_json(200, agent_state.get_snapshot())
                 return
 
             if path == "/api/agents/decision":
@@ -969,10 +900,6 @@ def make_handler(
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
 
-            if path == "/api/agents/turn/dismiss":
-                self._send_json(200, agent_state.dismiss_turn())
-                return
-
             body = self._read_json_body()
             if body is None:
                 self._send_json(400, {"ok": False, "error": "invalid json body"})
@@ -980,11 +907,6 @@ def make_handler(
 
             if path == "/api/agents/event":
                 status, resp = agent_state.handle_event(body)
-                self._send_json(status, resp)
-                return
-
-            if path == "/api/agents/decide":
-                status, resp = agent_state.decide(body)
                 self._send_json(status, resp)
                 return
 
@@ -1126,8 +1048,10 @@ def run_self_test() -> int:
         assert codex_stale["codexStale"] is True, codex_stale
         print("1) Codex rollout parser OK")
 
-        # 2) Agent panel cycle on ephemeral port 127.0.0.1:0
+        # 2) Removed legacy routes return 404, hook events succeed, and missing key fails closed
         state = AgentState()
+        for removed_attr in ("_pending", "_your_turn", "_turn_seq", "get_snapshot", "dismiss_turn", "decide"):
+            assert not hasattr(state, removed_attr), f"Unexpected legacy member: {removed_attr}"
         handler_cls = make_handler(
             state,
             sessions_dir=tmp / "codex_sessions",
@@ -1139,13 +1063,13 @@ def run_self_test() -> int:
         thread.start()
         try:
             base = f"http://127.0.0.1:{port}"
-            st, ev_stop = _http_json(
-                f"{base}/api/agents/event",
-                method="POST",
-                body={"event": "stop", "agent": "claude", "cwd": r"C:\secret\path\meu-projeto"},
-            )
-            assert st == 200 and ev_stop["yourTurn"] is True and ev_stop["turnSeq"] == 1
-            assert ev_stop["project"] == "meu-projeto", ev_stop
+            for ev_name in ("stop", "notify", "clear"):
+                st, ev_resp = _http_json(
+                    f"{base}/api/agents/event",
+                    method="POST",
+                    body={"event": ev_name, "agent": "claude", "cwd": r"C:\secret\path\meu-projeto"},
+                )
+                assert st == 200 and ev_resp == {"ok": True}, (ev_name, st, ev_resp)
 
             st, ev_perm = _http_json(
                 f"{base}/api/agents/event",
@@ -1159,34 +1083,66 @@ def run_self_test() -> int:
                     "id": "req-1",
                 },
             )
-            assert st == 200 and ev_perm["pendingApproval"]["dangerous"] is True, ev_perm
+            assert st == 200 and ev_perm["ok"] is True and ev_perm["id"] == "req-1", ev_perm
+            assert "pendingApproval" not in ev_perm, ev_perm
+            assert ev_perm["pending"]["request_id"] == "req-1", ev_perm
+            assert ev_perm["pending"]["project"] == "meu-projeto", ev_perm
+            assert ev_perm["pending"]["hold_ms"] == DANGER_HOLD_MS, ev_perm
 
-            st, agents = _http_json(f"{base}/api/agents")
-            assert st == 200 and agents["project"] == "meu-projeto"
-            assert agents["pendingApproval"]["id"] == "req-1"
+            st, _ = _http_json(f"{base}/api/agents")
+            assert st == 404, f"Expected 404 on GET /api/agents, got {st}"
 
-            st, dec1 = _http_json(
+            st, _ = _http_json(
                 f"{base}/api/agents/decide",
                 method="POST",
                 body={"id": "req-1", "decision": "allow"},
             )
-            assert st == 200 and dec1["decision"] == "allow", dec1
-
-            st2, _ = _http_json(
-                f"{base}/api/agents/decide",
-                method="POST",
-                body={"id": "req-1", "decision": "allow"},
-            )
-            assert st2 == 409, f"Expected 409 on reuse, got {st2}"
-
-            st, poll = _http_json(f"{base}/api/agents/decision?id=req-1")
-            assert st == 200 and poll["decision"] == "allow", poll
+            assert st == 404, f"Expected 404 on POST /api/agents/decide, got {st}"
 
             st, _ = _http_json(f"{base}/api/agents/turn/dismiss", method="POST", body={})
-            assert st == 200
-            st, agents_after = _http_json(f"{base}/api/agents")
-            assert st == 200 and agents_after["yourTurn"] is False
-            print("2) Agent event/decide cycle OK")
+            assert st == 404, f"Expected 404 on POST /api/agents/turn/dismiss, got {st}"
+
+            # Legacy route attempts leave pending state untouched
+            st, poll = _http_json(f"{base}/api/agents/decision?id=req-1")
+            assert st == 200 and poll["decision"] == "pending", poll
+
+            # Missing pairing key fails closed (401)
+            st, _ = _http_json(
+                f"{base}/api/interaction/req-1",
+                method="POST",
+                body={
+                    "provider": "claude",
+                    "view_sha256": ev_perm["pending"]["view_sha256"],
+                    "verdict": "approve",
+                    "ts": int(time.time()),
+                    "hmac": "0" * 64,
+                },
+            )
+            assert st == 401, f"Expected 401 without pairing key on /api/interaction, got {st}"
+
+            st, _ = _http_json(
+                f"{base}/api/panic",
+                method="POST",
+                body={"verdict": "deny", "ts": int(time.time()), "hmac": "0" * 64},
+            )
+            assert st == 401, f"Expected 401 without pairing key on /api/panic, got {st}"
+
+            # New permission event expires previous pending request_id
+            st, ev_perm2 = _http_json(
+                f"{base}/api/agents/event",
+                method="POST",
+                body={
+                    "event": "permission",
+                    "agent": "claude",
+                    "tool": "Bash",
+                    "command": "echo hi",
+                    "id": "req-2",
+                },
+            )
+            assert st == 200 and ev_perm2["id"] == "req-2", ev_perm2
+            st, poll_old = _http_json(f"{base}/api/agents/decision?id=req-1")
+            assert st == 200 and poll_old["decision"] == "expired", poll_old
+            print("2) Legacy routes 404 & hook event cycle OK")
         finally:
             server.shutdown()
             server.server_close()
