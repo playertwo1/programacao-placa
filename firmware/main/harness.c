@@ -492,60 +492,139 @@ static void handle_line(const char *line)
         usj_printf("OK weather %s\n", sum);
     } else if (strcmp(line, "portal test") == 0) {
         bool started = portal_start(true);
-        int get_st = -1, post_st = -1;
-        bool has_form = false, char_changed = false;
+        int get_st = -1, status_st = -1, bad_code_st = -1, bad_url_st = -1, post_st = -1;
+        bool has_brand = false, has_8737 = false, has_groups = false;
+        bool status_ok = false, bad_code_ok = false, bad_url_ok = false, save_ok = false;
         if (started) {
             esp_http_client_config_t gcfg = {.url = "http://127.0.0.1/", .timeout_ms = 4000};
             esp_http_client_handle_t c = esp_http_client_init(&gcfg);
             if (c) esp_http_client_set_header(c, "Host", "192.168.4.1");
             if (c && esp_http_client_open(c, 0) == ESP_OK && esp_http_client_fetch_headers(c) >= 0) {
                 get_st = esp_http_client_get_status_code(c);
-                char *buf = heap_caps_malloc(2048, MALLOC_CAP_SPIRAM);
+                char *buf = heap_caps_malloc(12288, MALLOC_CAP_SPIRAM);
                 if (buf) {
-                    int n = esp_http_client_read(c, buf, 2047);
-                    if (n > 0) {
-                        buf[n] = '\0';
-                        has_form = strstr(buf, "Programação Placa") != NULL;
+                    int total = 0, r;
+                    while (total < 12287 && (r = esp_http_client_read(c, buf + total, 12287 - total)) > 0) {
+                        total += r;
                     }
+                    buf[total] = '\0';
+                    has_brand = strstr(buf, "Programação Placa") != NULL;
+                    has_8737 = strstr(buf, ":8737") != NULL;
+                    has_groups = strstr(buf, "Essencial (Wi-Fi e PC)") != NULL &&
+                                 strstr(buf, "Integrações opcionais") != NULL;
                     free(buf);
                 }
             }
             if (c) esp_http_client_cleanup(c);
 
-            int prev_char = bento_get_character();
-            char pbody[96];
-            snprintf(pbody, sizeof(pbody), "ssid=&pass=&city=Curitiba&char_idx=1&code=%s", portal_code());
+            esp_http_client_config_t scfg = {.url = "http://127.0.0.1/status", .timeout_ms = 4000};
+            c = esp_http_client_init(&scfg);
+            if (c) {
+                esp_http_client_set_header(c, "Host", "192.168.4.1");
+                esp_http_client_set_header(c, "Accept", "application/json");
+                if (esp_http_client_open(c, 0) == ESP_OK && esp_http_client_fetch_headers(c) >= 0) {
+                    status_st = esp_http_client_get_status_code(c);
+                    char sbuf[256] = {0};
+                    int n = esp_http_client_read(c, sbuf, sizeof(sbuf) - 1);
+                    if (n > 0) {
+                        sbuf[n] = '\0';
+                        status_ok = strstr(sbuf, "\"state\"") != NULL &&
+                                    strstr(sbuf, "\"ssid\"") != NULL &&
+                                    strstr(sbuf, "\"ip\"") != NULL &&
+                                    strstr(sbuf, "\"bridge_mode\"") != NULL;
+                    }
+                }
+                esp_http_client_cleanup(c);
+            }
+
             esp_http_client_config_t pcfg = {.url = "http://127.0.0.1/save", .method = HTTP_METHOD_POST, .timeout_ms = 4000};
+            const char *wrong_code = strcmp(portal_code(), "000000") == 0 ? "000001" : "000000";
+            char bad_code_body[64];
+            snprintf(bad_code_body, sizeof(bad_code_body), "ssid=&pass=&code=%s", wrong_code);
             c = esp_http_client_init(&pcfg);
             if (c) {
                 esp_http_client_set_header(c, "Content-Type", "application/x-www-form-urlencoded");
                 esp_http_client_set_header(c, "Host", "192.168.4.1");
+                esp_http_client_set_header(c, "Accept", "application/json");
+                if (esp_http_client_open(c, strlen(bad_code_body)) == ESP_OK &&
+                    esp_http_client_write(c, bad_code_body, strlen(bad_code_body)) == (int)strlen(bad_code_body) &&
+                    esp_http_client_fetch_headers(c) >= 0) {
+                    bad_code_st = esp_http_client_get_status_code(c);
+                    char rbuf[384] = {0};
+                    int n = esp_http_client_read(c, rbuf, sizeof(rbuf) - 1);
+                    if (n > 0) {
+                        rbuf[n] = '\0';
+                        bad_code_ok = bad_code_st == 403 && strstr(rbuf, "remaining_attempts") != NULL;
+                    }
+                }
+                esp_http_client_cleanup(c);
+            }
+
+            char bad_url_body[128];
+            snprintf(bad_url_body, sizeof(bad_url_body),
+                     "ssid=&pass=&bridge_url=http%%3A%%2F%%2Fexample.com&code=%s", portal_code());
+            c = esp_http_client_init(&pcfg);
+            if (c) {
+                esp_http_client_set_header(c, "Content-Type", "application/x-www-form-urlencoded");
+                esp_http_client_set_header(c, "Host", "192.168.4.1");
+                esp_http_client_set_header(c, "Accept", "application/json");
+                if (esp_http_client_open(c, strlen(bad_url_body)) == ESP_OK &&
+                    esp_http_client_write(c, bad_url_body, strlen(bad_url_body)) == (int)strlen(bad_url_body) &&
+                    esp_http_client_fetch_headers(c) >= 0) {
+                    bad_url_st = esp_http_client_get_status_code(c);
+                    char rbuf[384] = {0};
+                    int n = esp_http_client_read(c, rbuf, sizeof(rbuf) - 1);
+                    if (n > 0) {
+                        rbuf[n] = '\0';
+                        bad_url_ok = bad_url_st == 400 && strstr(rbuf, "bridge_url") != NULL;
+                    }
+                }
+                esp_http_client_cleanup(c);
+            }
+
+#ifndef CONFIG_APP_TRABALHO
+            char prev_u[128] = {0}, prev_b[128] = {0}, prev_r[128] = {0};
+            hub_get_urls(prev_u, sizeof(prev_u), prev_b, sizeof(prev_b), prev_r, sizeof(prev_r));
+            char pbody[224];
+            snprintf(pbody, sizeof(pbody),
+                     "ssid=&pass=&usage_url=http%%3A%%2F%%2F192.168.1.10%%3A8737%%2Fapi%%2Ftokens"
+                     "&bridge_url=http%%3A%%2F%%2F192.168.1.10%%3A8737&code=%s",
+                     portal_code());
+#else
+            char pbody[96];
+            snprintf(pbody, sizeof(pbody), "ssid=&pass=&code=%s", portal_code());
+#endif
+            c = esp_http_client_init(&pcfg);
+            if (c) {
+                esp_http_client_set_header(c, "Content-Type", "application/x-www-form-urlencoded");
+                esp_http_client_set_header(c, "Host", "192.168.4.1");
+                esp_http_client_set_header(c, "Accept", "application/json");
                 if (esp_http_client_open(c, strlen(pbody)) == ESP_OK &&
                     esp_http_client_write(c, pbody, strlen(pbody)) == (int)strlen(pbody) &&
                     esp_http_client_fetch_headers(c) >= 0) {
                     post_st = esp_http_client_get_status_code(c);
-                    char_changed = (bento_get_character() == 1);
+#ifndef CONFIG_APP_TRABALHO
+                    char cur_u[128] = {0}, cur_b[128] = {0}, cur_r[128] = {0};
+                    hub_get_urls(cur_u, sizeof(cur_u), cur_b, sizeof(cur_b), cur_r, sizeof(cur_r));
+                    save_ok = post_st == 200 &&
+                              strcmp(cur_u, "http://192.168.1.10:8737/api/tokens") == 0 &&
+                              strcmp(cur_b, "http://192.168.1.10:8737") == 0;
+#else
+                    save_ok = post_st == 200;
+#endif
                 }
                 esp_http_client_cleanup(c);
             }
-            // Restaura personagem e cidade para São Fidélis via POST /save.
-            char rbody[128];
-            snprintf(rbody, sizeof(rbody), "city=S%%C3%%A3o+Fid%%C3%%A9lis&char_idx=%d&code=%s", prev_char,
-                     portal_code());
-            c = esp_http_client_init(&pcfg);
-            if (c) {
-                esp_http_client_set_header(c, "Content-Type", "application/x-www-form-urlencoded");
-                esp_http_client_set_header(c, "Host", "192.168.4.1");
-                if (esp_http_client_open(c, strlen(rbody)) == ESP_OK) {
-                    esp_http_client_write(c, rbody, strlen(rbody));
-                    esp_http_client_fetch_headers(c);
-                }
-                esp_http_client_cleanup(c);
-            }
+#ifndef CONFIG_APP_TRABALHO
+            hub_set_urls(prev_u, prev_b, prev_r, NULL);
+#endif
             portal_stop();
         }
-        usj_printf("OK portal test started=%d get=%d form=%d post=%d char_ok=%d min_int=%u\n",
-                   started ? 1 : 0, get_st, has_form ? 1 : 0, post_st, char_changed ? 1 : 0,
+        usj_printf("OK portal test started=%d get=%d brand=%d p8737=%d groups=%d status=%d status_ok=%d "
+                   "bad_code=%d bad_code_ok=%d bad_url=%d bad_url_ok=%d post=%d save_ok=%d min_int=%u\n",
+                   started ? 1 : 0, get_st, has_brand ? 1 : 0, has_8737 ? 1 : 0, has_groups ? 1 : 0,
+                   status_st, status_ok ? 1 : 0, bad_code_st, bad_code_ok ? 1 : 0,
+                   bad_url_st, bad_url_ok ? 1 : 0, post_st, save_ok ? 1 : 0,
                    (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
     } else if (strcmp(line, "portal on") == 0) {
         bool ok = portal_start(true);

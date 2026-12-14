@@ -95,6 +95,15 @@ void extras_get_ha_url(char *buf, size_t len)
     xSemaphoreGive(s_lock);
 }
 
+bool extras_has_ha_token(void)
+{
+    if (!s_lock) return false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool has = s_ha_tok[0] != '\0';
+    xSemaphoreGive(s_lock);
+    return has;
+}
+
 static void clean_extract(char *s)
 {
     // Remove pronúncia IPA fora do subset Latino da fonte e parênteses vazios "()" do texto wiki.

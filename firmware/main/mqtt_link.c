@@ -725,6 +725,15 @@ void mqtt_link_get_broker(char *uri, size_t ulen, char *user, size_t nlen)
     xSemaphoreGive(s_mtx);
 }
 
+bool mqtt_link_has_pass(void)
+{
+    if (!s_mtx) return false;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    bool has = s_pass[0] != '\0';
+    xSemaphoreGive(s_mtx);
+    return has;
+}
+
 #ifdef CONFIG_APP_DEV_TOOLS
 unsigned mqtt_link_testar_hmac_pedido(void)
 {

@@ -12,6 +12,7 @@ void extras_init(void);
 
 void extras_set_ha(const char *url, const char *token);
 void extras_get_ha_url(char *buf, size_t len);
+bool extras_has_ha_token(void);
 
 // V12.3: pesquisa web sem chave via Wikipedia PT / DuckDuckGo Instant Answer.
 bool extras_web_search(const char *query, char *out_summary, size_t len);

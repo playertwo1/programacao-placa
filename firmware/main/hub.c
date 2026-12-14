@@ -1311,6 +1311,15 @@ void hub_get_urls(char *usage_url, size_t ulen,
     xSemaphoreGive(s_lock);
 }
 
+bool hub_has_relay_key(void)
+{
+    if (!s_lock) return false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool has = s_relay_key[0] != '\0';
+    xSemaphoreGive(s_lock);
+    return has;
+}
+
 hub_bridge_mode_t hub_bridge_mode(void) { return s_bridge_mode; }
 
 const char *hub_bridge_mode_label(void)
