@@ -82,6 +82,7 @@ void hub_set_urls(const char *usage_url, const char *bridge_url,
 void hub_get_urls(char *usage_url, size_t ulen,
                   char *bridge_url, size_t blen,
                   char *relay_url, size_t rlen);
+bool hub_has_relay_key(void);
 
 hub_bridge_mode_t hub_bridge_mode(void);
 const char *hub_bridge_mode_label(void);

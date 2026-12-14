@@ -73,6 +73,7 @@ void mqtt_link_room(char *b, size_t l) { snprintf(b, l, "sim"); }
 void mqtt_link_revoke(void) {}
 void mqtt_link_set_broker(const char *u, const char *n, const char *p) { (void)u; (void)n; (void)p; }
 void mqtt_link_get_broker(char *u, size_t ul, char *n, size_t nl) { if (ul) u[0] = 0; if (nl) n[0] = 0; }
+bool mqtt_link_has_pass(void) { return false; }
 const char *mqtt_link_state_text(void) { return "Simulador (sem broker)"; }
 void mqtt_link_key(char *b, size_t l) { snprintf(b, l, "chave-simulador"); }
 bool mqtt_link_publish_conflict(const char *a, const char *b, const char *c) { (void)a; (void)b; (void)c; return false; }

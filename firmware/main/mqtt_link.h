@@ -35,6 +35,7 @@ void mqtt_link_revoke(void);
 void mqtt_link_set_broker(const char *uri, const char *user, const char *pass);
 // URI e usuario atuais (para o portal; a senha nunca sai).
 void mqtt_link_get_broker(char *uri, size_t ulen, char *user, size_t nlen);
+bool mqtt_link_has_pass(void);
 // Texto curto do estado para a tela de pareamento.
 const char *mqtt_link_state_text(void);
 // Chave da sala em uso (autoteste do harness e voz).
