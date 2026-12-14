@@ -9,9 +9,6 @@
 #include <time.h>
 #include <windows.h>
 #include "esp_http_client.h"
-#ifndef CONFIG_APP_PROGRAMACAO
-#include "orbit.h"
-#endif
 #include "http_util.h"
 
 bool sim_pc_ligado = true;  // tecla K: desliga o "PC" (Lumen fora do ar)
@@ -182,27 +179,8 @@ static int orbit_sim(const char *url, int post, const char *body, char **out)
             st = 200;
         }
     } else if (strstr(r, "/send")) {
-#ifndef CONFIG_APP_PROGRAMACAO
-        char sha[17], esperado[80];
-        orbit_resp_sha(SIM_RASCUNHO, sha);
-        snprintf(esperado, sizeof esperado, "{\"job\":\"0123456789abcdef\",\"sha\":\"%s\"}", sha);
-        if (!post || !body || strcmp(body, esperado) != 0) {
-            resp = "{\"error\":\"Não enviado\",\"sent\":false,\"conflict\":true}";
-            st = 409;
-        } else {
-            if (!s_sim_envio_t0) s_sim_envio_t0 = time(NULL);
-            while (time(NULL) - s_sim_envio_t0 < 3) Sleep(100);
-            s_sim_envio_t0 = 0;
-            if (sim_orbit_envio_modo == 1) { resp = "{\"error\":\"Não enviado\",\"sent\":false}"; st = 502; }
-            else if (sim_orbit_envio_modo == 2) {
-                resp = "{\"ok\":false,\"sent\":false,\"uncertain\":true,\"state\":\"uncertain\",\"error\":\"Envio incerto\"}";
-                st = 200;
-            } else { resp = "{\"ok\":true,\"sent\":true,\"state\":\"sent\"}"; st = 200; }
-        }
-#else
         resp = "{\"error\":\"Indisponível\",\"sent\":false}";
         st = 404;
-#endif
     }
     if (out && resp) *out = copiar(resp);
     return st;

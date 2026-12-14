@@ -10,10 +10,6 @@
 #include <string.h>
 #include <time.h>
 
-#if !defined(CONFIG_APP_TRABALHO) && !defined(CONFIG_APP_PROGRAMACAO)
-#include "ai.h"
-#include "agenda_ui.h"
-#endif
 #include "alarms.h"
 #include "audio.h"
 #include "notif_ui.h"
@@ -34,19 +30,13 @@
 #include <sys/stat.h>
 #include "extras.h"
 #include "fonts.h"
-#ifndef CONFIG_APP_TRABALHO
 #include "hub.h"
 #include "historico_agentes.h"
 #include "mqtt_link.h"
-#endif
 #include "nav.h"
 #include "crypto_box.h"
-#include "memory.h"
 #include "bento_ui.h"
 #include "net.h"
-#ifndef CONFIG_APP_PROGRAMACAO
-#include "orbit.h"
-#endif
 #include "portal.h"
 #include "sdcard_store.h"
 #include "settings_ui.h"
@@ -288,9 +278,7 @@ static void cmd_snap(void)
 static void fechar_telas_de_previa(void)
 {
     ui_close_all_overlays();
-#ifndef CONFIG_APP_TRABALHO
     hub_preview_agentes(0);
-#endif
     settings_ui_close();
 }
 
@@ -440,17 +428,11 @@ static void handle_line(const char *line)
                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                    (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
     } else if (strcmp(line, "state") == 0) {
-#if !defined(CONFIG_APP_TRABALHO) && !defined(CONFIG_APP_PROGRAMACAO)
-        int ai_st = (int)ai_state();
-        int mem_busy = ai_memory_busy() ? 1 : 0;
-#else
-        int ai_st = 0, mem_busy = 0;
-#endif
         usj_printf("OK state audio=%d ai=%d rec_ms=%d gpio18=%d tasks_pend=%d tasks_tot=%d mem_cnt=%d mem_busy=%d alert=%d free_int=%u min_int=%u\n",
-                   (int)audio_state(), ai_st, audio_record_ms(),
+                   (int)audio_state(), 0, audio_record_ms(),
                    gpio_get_level(GPIO_NUM_18),
                    tasks_pending_count(), tasks_total_count(),
-                   memory_count(), mem_busy,
+                   0, 0,
                    ui_alert_active() ? 1 : 0,
                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                    (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
@@ -582,7 +564,6 @@ static void handle_line(const char *line)
                 esp_http_client_cleanup(c);
             }
 
-#ifndef CONFIG_APP_TRABALHO
             char prev_u[128] = {0}, prev_b[128] = {0}, prev_r[128] = {0};
             hub_get_urls(prev_u, sizeof(prev_u), prev_b, sizeof(prev_b), prev_r, sizeof(prev_r));
             char pbody[224];
@@ -590,10 +571,6 @@ static void handle_line(const char *line)
                      "ssid=&pass=&usage_url=http%%3A%%2F%%2F192.168.1.10%%3A8737%%2Fapi%%2Ftokens"
                      "&bridge_url=http%%3A%%2F%%2F192.168.1.10%%3A8737&code=%s",
                      portal_code());
-#else
-            char pbody[96];
-            snprintf(pbody, sizeof(pbody), "ssid=&pass=&code=%s", portal_code());
-#endif
             c = esp_http_client_init(&pcfg);
             if (c) {
                 esp_http_client_set_header(c, "Content-Type", "application/x-www-form-urlencoded");
@@ -603,21 +580,15 @@ static void handle_line(const char *line)
                     esp_http_client_write(c, pbody, strlen(pbody)) == (int)strlen(pbody) &&
                     esp_http_client_fetch_headers(c) >= 0) {
                     post_st = esp_http_client_get_status_code(c);
-#ifndef CONFIG_APP_TRABALHO
                     char cur_u[128] = {0}, cur_b[128] = {0}, cur_r[128] = {0};
                     hub_get_urls(cur_u, sizeof(cur_u), cur_b, sizeof(cur_b), cur_r, sizeof(cur_r));
                     save_ok = post_st == 200 &&
                               strcmp(cur_u, "http://192.168.1.10:8737/api/tokens") == 0 &&
                               strcmp(cur_b, "http://192.168.1.10:8737") == 0;
-#else
-                    save_ok = post_st == 200;
-#endif
                 }
                 esp_http_client_cleanup(c);
             }
-#ifndef CONFIG_APP_TRABALHO
             hub_set_urls(prev_u, prev_b, prev_r, NULL);
-#endif
             portal_stop();
         }
         usj_printf("OK portal test started=%d get=%d brand=%d p8737=%d groups=%d status=%d status_ok=%d "
@@ -634,7 +605,6 @@ static void handle_line(const char *line)
     } else if (strcmp(line, "portal off") == 0) {
         portal_stop();
         usj_printf("OK portal off\n");
-#ifndef CONFIG_APP_TRABALHO
     } else if (strcmp(line, "mqtt") == 0) {
         mqtt_link_status_t st;
         mqtt_link_status(&st);
@@ -755,52 +725,6 @@ static void handle_line(const char *line)
             hub_set_urls(NULL, NULL, r_url, sp + 1);
             usj_printf("OK hub relay r_url=%s\n", r_url);
         }
-#endif
-#ifndef CONFIG_APP_PROGRAMACAO
-    } else if (strncmp(line, "orbit set ", 10) == 0) {
-        // "orbit set URL CHAVE": fixa o endereço e a chave do Orbit. A chave não é impressa.
-        const char *args = line + 10;
-        const char *sp = strchr(args, ' ');
-        char url[160] = "", chave[96] = "";
-        if (!sp || sp == args) {
-            usj_printf("ERR orbit_set_args\n");
-        } else {
-            size_t n = (size_t)(sp - args);
-            if (n >= sizeof(url)) n = sizeof(url) - 1;
-            memcpy(url, args, n);
-            url[n] = 0;
-            strlcpy(chave, sp + 1, sizeof(chave));
-            orbit_definir_acesso(url, chave[0] ? chave : NULL);
-            usj_printf("OK orbit set url=%s (chave omitida)\n", url);
-        }
-    } else if (strncmp(line, "orbit rede ", 11) == 0) {
-        // "orbit rede SLOT SSID<TAB>URL": configura o endereço sem pedir a chave do Orbit.
-        const char *args = line + 11;
-        const char *sep = strchr(args, '\t');
-        char ssid[33];
-        if ((args[0] != '1' && args[0] != '2') || args[1] != ' ' || !sep ||
-            sep <= args + 2 || (size_t)(sep - (args + 2)) >= sizeof ssid) {
-            usj_printf("ERR orbit_rede_args\n");
-        } else {
-            size_t n = (size_t)(sep - (args + 2));
-            memcpy(ssid, args + 2, n);
-            ssid[n] = '\0';
-            if (orbit_definir_perfil_rede((unsigned)(args[0] - '1'), ssid, sep + 1))
-                usj_printf("OK orbit rede %c\n", args[0]);
-            else
-                usj_printf("ERR orbit_rede_save\n");
-        }
-    } else if (strcmp(line, "orbit redes") == 0) {
-        for (unsigned i = 0; i < ORBIT_PERFIS_REDE; i++) {
-            char ssid[33], url[160];
-            orbit_obter_perfil_rede(i, ssid, sizeof ssid, url, sizeof url);
-            usj_printf("OK orbit rede %u\t%s\t%s\n", i + 1, ssid, url);
-        }
-    } else if (strcmp(line, "orbit url") == 0) {
-        char url[160];
-        orbit_obter_url(url, sizeof(url));
-        usj_printf("OK orbit url=%s\n", url);
-#endif
     } else if (strncmp(line, "wifi set ", 9) == 0) {
         // "wifi set SSID<TAB>SENHA": cadastra e conecta. A senha nunca é impressa nem registrada no log.
         const char *args = line + 9;
@@ -817,13 +741,11 @@ static void handle_line(const char *line)
             net_connect_new(ssid, senha);
             usj_printf("OK wifi set ssid=%s (senha omitida)\n", ssid);
         }
-#ifndef CONFIG_APP_TRABALHO
     } else if (strcmp(line, "hub test") == 0) {
         char rep[256] = "";
         bool ok = hub_run_self_test(rep, sizeof(rep));
         usj_printf("%s hub test %s min_int=%u\n", ok ? "OK" : "ERR", rep,
                    (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
-#endif
     } else if (strcmp(line, "extras test") == 0) {
         char *w = heap_caps_calloc(1, 512, MALLOC_CAP_SPIRAM);
         char hrep[160] = "";
@@ -853,45 +775,6 @@ static void handle_line(const char *line)
         if (buf && buf[0]) usj_write_all(buf, strlen(buf));
         free(buf);
         usj_printf("OK tasks total=%d pending=%d\n", tot, tasks_pending_count());
-    } else if (strcmp(line, "memories clear") == 0) {
-        memory_clear_all();
-        usj_printf("OK memories cleared\n");
-    } else if (strcmp(line, "memories test_prune") == 0) {
-        memory_clear_all();
-        for (int i = 1; i <= 14; i++) {
-            char item[48];
-            snprintf(item, sizeof(item), "Resumo sintético #%d para teste de poda.", i);
-            memory_add(item);
-        }
-        char *buf = heap_caps_malloc(2048, MALLOC_CAP_SPIRAM);
-        int cnt = memory_count();
-        bool prune_ok = (cnt == MEMORY_MAX_ITEMS) && buf != NULL;
-        if (prune_ok) {
-            memory_dump_lines(buf, 2048);
-            if (strstr(buf, "#1 ") || strstr(buf, "#2 ") || !strstr(buf, "#3 ") || !strstr(buf, "#14 ")) {
-                prune_ok = false;
-            }
-        }
-        free(buf);
-        memory_clear_all();
-        usj_printf("OK memories prune_ok=%d count=%d\n", prune_ok ? 1 : 0, cnt);
-    } else if (strcmp(line, "memories") == 0) {
-        char *buf = heap_caps_malloc(2048, MALLOC_CAP_SPIRAM);
-        int cnt = buf ? memory_dump_lines(buf, 2048) : 0;
-        if (buf && buf[0]) usj_write_all(buf, strlen(buf));
-        free(buf);
-        usj_printf("OK memories count=%d\n", cnt);
-#if !defined(CONFIG_APP_TRABALHO) && !defined(CONFIG_APP_PROGRAMACAO)
-    } else if (strcmp(line, "timings") == 0) {
-        ai_timing_t arr[16];
-        int count = ai_timings_get(arr, 16);
-        for (int i = 0; i < count; i++) {
-            usj_printf("!TIMING %d %d %d %d %d\n",
-                       arr[i].seq, arr[i].speech_ms, arr[i].trans_ms,
-                       arr[i].first_ms, arr[i].total_ms);
-        }
-        usj_printf("OK timings count=%d\n", count);
-#endif
     } else if (strcmp(line, "rec test") == 0) {
         // Grava 1 s sem enviar à IA e confere o pré-roll (~500 ms antes do início).
         s_rec_test_samples = -1;
@@ -978,11 +861,6 @@ static void handle_line(const char *line)
     } else if (strncmp(line, "vol", 3) == 0 && (line[3] == '\0' || line[3] == ' ')) {
         if (line[3] == ' ') audio_set_volume(atoi(line + 4));
         usj_printf("OK vol=%d\n", audio_get_volume());
-#if !defined(CONFIG_APP_TRABALHO) && !defined(CONFIG_APP_PROGRAMACAO)
-    } else if (strncmp(line, "ask ", 4) == 0) {
-        if (ai_ask_text(line + 4)) usj_printf("OK ask\n");
-        else usj_printf("ERR busy_or_off\n");
-#endif
     } else if (sscanf(line, "play_pcm %d %d", &x1, &y1) == 2 && x1 > 0 && x1 <= 1200000 && y1 >= 8000 && y1 <= 48000) {
         uint8_t *buf = heap_caps_malloc((size_t)x1, MALLOC_CAP_SPIRAM);
         if (!buf) {
@@ -1053,13 +931,10 @@ static void handle_line(const char *line)
         bento_showcase_set(x1, (bento_face_state_t)y1);
         bsp_display_unlock();
         usj_printf("OK bento %d %d %s\n", x1, y1, bento_character_name(x1));
-#ifndef CONFIG_APP_TRABALHO
     } else if (!strcmp(line, "agent_history selftest")) {
         usj_printf(hist_ag_teste() ? "OK agent_history selftest\n" : "FAIL agent_history selftest\n");
-#endif
     } else if (strncmp(line, "ui ", 3) == 0) {
         const char *m = line + 3;
-#ifndef CONFIG_APP_TRABALHO
         if (!strcmp(m, "agent_history_preview")) {
             bsp_display_lock(-1);
             fechar_telas_de_previa();
@@ -1086,7 +961,6 @@ static void handle_line(const char *line)
             usj_printf("OK ui agent\n");
             return;
         }
-#endif
         if (strncmp(m, "page ", 5) == 0) {
             // ui page <0-5>: Uso, Agentes, Descanso, Tarefas, Alarmes, Agenda (navegacao v2)
             int pg = atoi(m + 5);
@@ -1100,30 +974,13 @@ static void handle_line(const char *line)
             return;
         }
         if (strcmp(m, "tasks") == 0) {
-#ifdef CONFIG_APP_PROGRAMACAO
             usj_printf("ERR unavailable\n");
-#else
-            bsp_display_lock(-1);
-            fechar_telas_de_previa();
-            tasks_ui_open();
-            bsp_display_unlock();
-            usj_printf("OK ui tasks\n");
-#endif
             return;
         }
         if (strcmp(m, "alarms") == 0) {
-#ifdef CONFIG_APP_PROGRAMACAO
             usj_printf("ERR unavailable\n");
-#else
-            bsp_display_lock(-1);
-            fechar_telas_de_previa();
-            alarms_ui_open();
-            bsp_display_unlock();
-            usj_printf("OK ui alarms\n");
-#endif
             return;
         }
-#ifndef CONFIG_APP_TRABALHO
         if (!strcmp(m, "agents_preview") || !strcmp(m, "agents_multi_preview") ||
             !strcmp(m, "agents_chat_preview") || !strcmp(m, "agents_usage_preview")) {
             bsp_display_lock(-1);
@@ -1143,7 +1000,6 @@ static void handle_line(const char *line)
             usj_printf(ok ? "OK ui usage_forecast_preview\n" : "ERR ui usage_forecast_preview\n");
             return;
         }
-#endif
         if (strcmp(m, "sd_info") == 0 || strcmp(m, "usage") == 0 || strcmp(m, "history") == 0 ||
             strcmp(m, "needs_you_question") == 0 || strcmp(m, "needs_you_permission") == 0 ||
             strcmp(m, "needs_you_private") == 0 || strcmp(m, "needs_you_pc_only") == 0 ||
@@ -1153,7 +1009,6 @@ static void handle_line(const char *line)
             bsp_display_lock(-1);
             fechar_telas_de_previa();
             if (strcmp(m, "sd_info") == 0) sdcard_ui_open();
-#ifndef CONFIG_APP_TRABALHO
             else if (strcmp(m, "usage") == 0) hub_usage_ui_open();
             else if (strcmp(m, "history") == 0) {
                 if (!hub_history_preview()) { usj_printf("ERR history\n"); bsp_display_unlock(); return; }
@@ -1166,10 +1021,6 @@ static void handle_line(const char *line)
             else if (strcmp(m, "agent_turn") == 0) hub_agent_ui_preview(false, false);
             else if (strcmp(m, "agent_approve") == 0) hub_agent_ui_preview(true, true);
             else if (strcmp(m, "pair") == 0) hub_pair_ui_open();
-#endif
-#if !defined(CONFIG_APP_TRABALHO) && !defined(CONFIG_APP_PROGRAMACAO)
-            else if (strcmp(m, "agenda") == 0) agenda_ui_open();
-#endif
             else if (strcmp(m, "notif") == 0) notif_ui_set_preview();
             else if (strcmp(m, "settings") == 0) settings_ui_open();
             else if (strcmp(m, "saude") == 0) settings_conexoes_open();

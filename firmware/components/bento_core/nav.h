@@ -17,24 +17,12 @@
 extern "C" {
 #endif
 
-#ifdef CONFIG_APP_PROGRAMACAO
 typedef enum {
     NAV_USO = 0,
     NAV_AGENTES,
     NAV_DESCANSO,  // Clawd, ponta direita da faixa
     NAV_PAGINAS
 } nav_page_t;
-#else
-typedef enum {
-    NAV_USO = 0,
-    NAV_AGENTES,
-    NAV_DESCANSO,
-    NAV_TAREFAS,
-    NAV_ALARMES,
-    NAV_AGENDA,
-    NAV_PAGINAS
-} nav_page_t;
-#endif
 
 typedef struct {
     void (*open)(void);    // cria o painel da pagina (em lv_layer_top)

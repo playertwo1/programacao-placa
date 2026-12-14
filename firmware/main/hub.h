@@ -87,11 +87,6 @@ bool hub_has_relay_key(void);
 hub_bridge_mode_t hub_bridge_mode(void);
 const char *hub_bridge_mode_label(void);
 
-bool hub_bridge_ask_wav(const uint8_t *wav, int wav_len,
-                        char *out_heard, size_t hl,
-                        char *out_ans, size_t al);
-bool hub_bridge_ask_text(const char *prompt, char *out_ans, size_t al);
-
 bool hub_usage_snapshot(hub_usage_t *out);
 time_t hub_uso_atualizado_em(void);
 bool hub_agenda_idle(char *buf, size_t len);
