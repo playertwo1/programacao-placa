@@ -253,13 +253,14 @@ static void send_save_error(httpd_req_t *req, bool as_json, const char *status,
              "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
              "<title>Erro ao salvar - Programação Placa</title>"
              "<style>"
+             ":root{color-scheme:dark;}"
              "body{margin:0;padding:24px;background:#000;color:#F3EEE6;font-family:system-ui,sans-serif;text-align:center;}"
              "h1{font-size:18px;margin:0 0 8px;font-weight:700;}"
              ".err{max-width:380px;margin:0 auto;padding:14px;border-radius:8px;background:#2A1212;border:1px solid #C94A4A;color:#FFD6D6;}"
              ".rem{margin:8px 0 0;font-size:12px;color:#E6B8B8;}"
              "a{display:inline-block;margin-top:16px;padding:10px 18px;border-radius:8px;"
              "background:#E99A3D;color:#000;text-decoration:none;font-weight:700;}"
-             "a:focus-visible{outline:2px solid #E99A3D;outline-offset:2px;}"
+             "a:focus-visible{outline:2px solid #F3EEE6;outline-offset:2px;}"
              "</style></head><body><main>"
              "<div class=\"err\" role=\"alert\"><h1>Não foi possível salvar</h1><p>%s</p><p class=\"rem\">Tentativas restantes: %d de %d</p></div>"
              "<a href=\"/\">Voltar</a>"
@@ -272,11 +273,11 @@ static void send_save_error(httpd_req_t *req, bool as_json, const char *status,
 
 static esp_err_t handle_get_status(httpd_req_t *req)
 {
-    s_last_req_us = esp_timer_get_time();
     if (!origem_ok(req)) {
         send_save_error(req, true, "403 Forbidden", "", "Acesso negado.");
         return ESP_OK;
     }
+    s_last_req_us = esp_timer_get_time();
 
     const char *st_str = "none";
     switch (net_new_state()) {
@@ -297,21 +298,26 @@ static esp_err_t handle_get_status(httpd_req_t *req)
     json_escape(ip, ip_esc, sizeof(ip_esc));
     json_escape(hub_bridge_mode_label(), mode_esc, sizeof(mode_esc));
 
-    char buf[256];
+    int64_t elapsed_us = esp_timer_get_time() - s_last_req_us;
+    int64_t rem_us = PORTAL_IDLE_US - (elapsed_us > 0 ? elapsed_us : 0);
+    if (rem_us < 0) rem_us = 0;
+    int idle_remaining_s = (int)(rem_us / 1000000);
+
+    char buf[320];
     snprintf(buf, sizeof(buf),
-             "{\"state\":\"%s\",\"connected\":%s,\"ssid\":\"%s\",\"ip\":\"%s\",\"bridge_mode\":\"%s\"}",
-             st_str, net_connected() ? "true" : "false", ssid_esc, ip_esc, mode_esc);
+             "{\"state\":\"%s\",\"connected\":%s,\"ssid\":\"%s\",\"ip\":\"%s\",\"bridge_mode\":\"%s\",\"idle_remaining_s\":%d}",
+             st_str, net_connected() ? "true" : "false", ssid_esc, ip_esc, mode_esc, idle_remaining_s);
     send_json_resp(req, "200 OK", buf);
     return ESP_OK;
 }
 
 static esp_err_t handle_get_root(httpd_req_t *req)
 {
-    s_last_req_us = esp_timer_get_time();
     if (!origem_ok(req)) {
         send_save_error(req, false, "403 Forbidden", "", "Acesso negado.");
         return ESP_OK;
     }
+    s_last_req_us = esp_timer_get_time();
     char ssid[33] = {0}, ssid_esc[128] = {0};
     char ha_url[128] = {0}, ha_esc[256] = {0};
     net_ssid(ssid, sizeof(ssid));
@@ -349,6 +355,7 @@ static esp_err_t handle_get_root(httpd_req_t *req)
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
         "<title>Programação Placa - Configuração</title>"
         "<style>"
+        ":root{color-scheme:dark;}"
         "body{margin:0;padding:24px 18px 32px;background:#000;color:#F3EEE6;font-family:system-ui,sans-serif;}"
         ".wrap{max-width:400px;margin:0 auto;}"
         "h1{font-size:22px;margin:0 0 6px;font-weight:700;}"
@@ -360,16 +367,22 @@ static esp_err_t handle_get_root(httpd_req_t *req)
         ".msg.err{background:#2A1212;border:1px solid #C94A4A;color:#FFD6D6;}"
         ".msg.ok{background:#122618;border:1px solid #3B9C5A;color:#CFF5D9;}"
         ".msg.info{background:#1E1A12;border:1px solid #E99A3D;color:#F7DFB9;}"
+        ".sr{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0;}"
+        ".sess{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 14px;padding:10px 12px;"
+        "border-radius:10px;background:#1E1408;border:1px solid #B5752A;color:#F7DFB9;}"
+        ".sess[hidden]{display:none;}"
+        ".sess-p{margin:0;font-size:12.5px;line-height:1.35;}"
+        ".sess-btn{margin:0;width:auto;flex-shrink:0;padding:8px 12px;font-size:12px;border-radius:8px;}"
         ".lbl{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:12px 0 4px;}"
         ".lbl label{margin:0;}"
         "label{display:block;font-size:13px;margin:12px 0 4px;color:#F3EEE6;}"
         ".saved{font-size:11px;padding:2px 7px;border-radius:999px;background:#122618;border:1px solid #3B9C5A;color:#CFF5D9;white-space:nowrap;}"
-        ".hint{margin:6px 0 0;font-size:12px;line-height:1.35;color:#A8A29A;}"
+        ".hint{margin:6px 0 0;font-size:12px;line-height:1.35;color:#B8B2AA;}"
         ".hint strong{color:#E99A3D;}"
         "input,select{width:100%%;box-sizing:border-box;padding:10px 11px;border-radius:8px;"
         "border:1px solid #8E8E8E;background:#141414;color:#F3EEE6;font-size:14px;}"
         "input::placeholder{color:#A8A29E;opacity:1;}"
-        "input:focus-visible,select:focus-visible,button:focus-visible,summary:focus-visible{outline:2px solid #E99A3D;outline-offset:2px;}"
+        "a:focus-visible,input:focus-visible,select:focus-visible,button:focus-visible,summary:focus-visible{outline:2px solid #F3EEE6;outline-offset:2px;}"
         "input.err{border-color:#E05A5A;background:#221212;}"
         "details{margin-top:16px;border:1px solid #6E6E6E;border-radius:10px;padding:10px 12px;background:#0B0B0B;}"
         "summary{cursor:pointer;font-size:14px;font-weight:600;color:#E99A3D;list-style:none;}"
@@ -383,14 +396,22 @@ static esp_err_t handle_get_root(httpd_req_t *req)
         "<h1>Programação Placa</h1>"
         "<p class=\"sub\">Configure o Wi-Fi e a conexão com o seu PC na rede local.</p>"
         "<div id=\"msg\" class=\"msg\" role=\"status\" aria-live=\"polite\"></div>"
+        "<section id=\"sess\" class=\"sess\" hidden>"
+        "<span id=\"sess-al\" class=\"sr\" role=\"alert\"></span>"
+        "<p id=\"sess-cnt\" class=\"sess-p\">O portal será fechado em <span id=\"sess-s\">60</span> s por inatividade.</p>"
+        "<p id=\"sess-exp\" class=\"sess-p\" hidden>O portal pode ter sido fechado por inatividade. Reabra o portal na placa.</p>"
+        "<button id=\"ext\" class=\"sess-btn\" type=\"button\">Manter sessão ativa</button>"
+        "</section>"
         "<form id=\"f\" method=\"post\" action=\"/save\" novalidate>"
         "<section class=\"card\"><h2>Essencial (Wi-Fi e PC)</h2>"
         "<label for=\"code\">Código mostrado na tela da placa</label>"
         "<input id=\"code\" name=\"code\" inputmode=\"numeric\" maxlength=\"6\" autocomplete=\"off\" required>"
         "<label for=\"ssid\">Rede Wi-Fi (SSID)</label>"
-        "<input id=\"ssid\" name=\"ssid\" maxlength=\"32\" value=\"%s\" placeholder=\"Nome da rede Wi-Fi\">"
+        "<input id=\"ssid\" name=\"ssid\" maxlength=\"32\" value=\"%s\" aria-describedby=\"hint-ssid\">"
+        "<p id=\"hint-ssid\" class=\"hint\">Deixe vazio para manter.</p>"
         "<div class=\"lbl\"><label for=\"pass\">Senha do Wi-Fi</label>%s</div>"
-        "<input id=\"pass\" name=\"pass\" type=\"password\" maxlength=\"64\" placeholder=\"Deixe vazio para manter\">",
+        "<input id=\"pass\" name=\"pass\" type=\"password\" maxlength=\"64\" aria-describedby=\"hint-pass\">"
+        "<p id=\"hint-pass\" class=\"hint\">Deixe vazio para manter.</p>",
         ssid_esc, wifi_saved);
 
     if (n > 0 && n < PORTAL_HTML_BUF_SIZE) {
@@ -415,13 +436,15 @@ static esp_err_t handle_get_root(httpd_req_t *req)
             "<label for=\"relay_url\">Relay Cloudflare</label>"
             "<input id=\"relay_url\" name=\"relay_url\" maxlength=\"127\" value=\"%s\" placeholder=\"https://seu-relay.workers.dev\">"
             "<div class=\"lbl\"><label for=\"relay_key\">Chave do Relay</label>%s</div>"
-            "<input id=\"relay_key\" name=\"relay_key\" type=\"password\" maxlength=\"127\" placeholder=\"Deixe vazio para manter\">"
+            "<input id=\"relay_key\" name=\"relay_key\" type=\"password\" maxlength=\"127\" aria-describedby=\"hint-relay_key\">"
+            "<p id=\"hint-relay_key\" class=\"hint\">Deixe vazio para manter.</p>"
             "<label for=\"mqtt_uri\">Servidor MQTT</label>"
             "<input id=\"mqtt_uri\" name=\"mqtt_uri\" maxlength=\"127\" value=\"%s\" placeholder=\"mqtts://host.hivemq.cloud:8883\">"
             "<label for=\"mqtt_user\">Usuário MQTT</label>"
             "<input id=\"mqtt_user\" name=\"mqtt_user\" maxlength=\"63\" value=\"%s\">"
             "<div class=\"lbl\"><label for=\"mqtt_pass\">Senha MQTT</label>%s</div>"
-            "<input id=\"mqtt_pass\" name=\"mqtt_pass\" type=\"password\" maxlength=\"95\" placeholder=\"Deixe vazio para manter\">",
+            "<input id=\"mqtt_pass\" name=\"mqtt_pass\" type=\"password\" maxlength=\"95\" aria-describedby=\"hint-mqtt_pass\">"
+            "<p id=\"hint-mqtt_pass\" class=\"hint\">Deixe vazio para manter.</p>",
             r_esc, relay_saved, m_uri_esc, m_user_esc, mqtt_saved);
     }
     if (n > 0 && n < PORTAL_HTML_BUF_SIZE) {
@@ -430,15 +453,50 @@ static esp_err_t handle_get_root(httpd_req_t *req)
             "<label for=\"ha_url\">Home Assistant</label>"
             "<input id=\"ha_url\" name=\"ha_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://homeassistant.local:8123\">"
             "<div class=\"lbl\"><label for=\"ha_token\">Token do Home Assistant</label>%s</div>"
-            "<input id=\"ha_token\" name=\"ha_token\" type=\"password\" maxlength=\"255\" placeholder=\"Deixe vazio para manter\">"
+            "<input id=\"ha_token\" name=\"ha_token\" type=\"password\" maxlength=\"255\" aria-describedby=\"hint-ha_token\">"
+            "<p id=\"hint-ha_token\" class=\"hint\">Deixe vazio para manter.</p>"
             "</details>"
             "<button id=\"btn\" type=\"submit\">Salvar</button>"
             "</form></main>"
             "<script>"
             "(function(){"
-            "var f=document.getElementById('f'),m=document.getElementById('msg'),"
-            "b=document.getElementById('btn'),adv=document.getElementById('adv'),tm=null;"
+            "function $(i){return document.getElementById(i);}"
+            "var f=$('f'),m=$('msg'),b=$('btn'),adv=$('adv'),"
+            "sb=$('sess'),sa=$('sess-al'),sc=$('sess-cnt'),se=$('sess-exp'),"
+            "ss=$('sess-s'),eb=$('ext'),"
+            "tm=null,dl=Date.now()+300000,warned=false,expired=false;"
             "function show(t,c){m.textContent=t;m.className='msg show '+c;}"
+            "function resetSess(sec){"
+            "var s=(typeof sec==='number'&&sec>0)?sec:300;"
+            "dl=Date.now()+s*1000;"
+            "if(s>60){warned=false;expired=false;sb.hidden=true;sc.hidden=false;se.hidden=true;sa.textContent='';}"
+            "}"
+            "function tickSess(){"
+            "var rem=Math.max(0,Math.ceil((dl-Date.now())/1000));"
+            "if(rem<=60&&rem>0){"
+            "ss.textContent=String(rem);"
+            "sc.hidden=false;se.hidden=true;sb.hidden=false;"
+            "if(!warned){warned=true;sa.textContent='O portal será fechado em '+rem+' s por inatividade. Use Manter sessão ativa para continuar.';}"
+            "}else if(rem===0){"
+            "sc.hidden=true;se.hidden=false;sb.hidden=false;"
+            "if(!expired){expired=true;sa.textContent='Sessão do portal expirada por inatividade. Reabra o portal na placa.';}"
+            "}"
+            "}"
+            "setInterval(tickSess,1000);"
+            "eb.addEventListener('click',function(){"
+            "eb.disabled=true;"
+            "fetch('/status',{headers:{'Accept':'application/json'},cache:'no-store'})"
+            ".then(function(r){if(!r.ok)throw new Error('st');return r.json();})"
+            ".then(function(s){"
+            "eb.disabled=false;"
+            "resetSess(s&&s.idle_remaining_s);"
+            "show('Sessão do portal renovada por mais 5 minutos.','ok');"
+            "})"
+            ".catch(function(){"
+            "eb.disabled=false;"
+            "show('Não foi possível renovar a sessão. O portal pode ter sido fechado; reabra o portal na tela da placa.','err');"
+            "});"
+            "});"
             "function clr(){var xs=f.querySelectorAll('input.err');for(var i=0;i<xs.length;i++)xs[i].classList.remove('err');}"
             "function stopPoll(){if(tm){clearTimeout(tm);tm=null;}}"
             "function flag(name,txt){"
@@ -484,6 +542,7 @@ static esp_err_t handle_get_root(httpd_req_t *req)
             "fetch('/status',{headers:{'Accept':'application/json'},cache:'no-store'})"
             ".then(function(r){return r.json();})"
             ".then(function(s){"
+            "resetSess(s&&s.idle_remaining_s);"
             "var extra=(s.ssid?' ('+s.ssid+')':'')+(s.bridge_mode&&s.bridge_mode!=='none'?' · '+s.bridge_mode:'');"
             "if(s.state==='ok'){show('Conectado ao Wi-Fi'+extra+'! IP: '+(s.ip||'obtido'),'ok');return;}"
             "if(s.state==='failed'){show('Não foi possível conectar ao Wi-Fi. Verifique o nome e a senha da rede.','err');return;}"
@@ -509,6 +568,7 @@ static esp_err_t handle_get_root(httpd_req_t *req)
             "flag(d.field||'',d.message||'Não foi possível salvar. Tente novamente.');"
             "return;"
             "}"
+            "resetSess(300);"
             "if(d.wifi_connecting){"
             "show('Conectando ao Wi-Fi...','info');"
             "tm=setTimeout(function(){poll(30,0);},1000);"
@@ -539,13 +599,13 @@ static esp_err_t handle_get_root(httpd_req_t *req)
 
 static esp_err_t handle_post_save(httpd_req_t *req)
 {
-    s_last_req_us = esp_timer_get_time();
     bool as_json = wants_json(req);
 
     if (!origem_ok(req)) {
         send_save_error(req, as_json, "403 Forbidden", "", "Acesso negado.");
         return ESP_OK;
     }
+    s_last_req_us = esp_timer_get_time();
     if (s_fails >= CODE_MAX_FAILS) {
         send_save_error(req, as_json, "403 Forbidden", "code",
                         "Muitas tentativas. Reabra o portal na placa.");
@@ -710,11 +770,12 @@ static esp_err_t handle_post_save(httpd_req_t *req)
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
         "<title>Configurações salvas - Programação Placa</title>"
         "<style>"
+        ":root{color-scheme:dark;}"
         "body{margin:0;padding:24px;background:#000;color:#F3EEE6;font-family:system-ui,sans-serif;text-align:center;}"
         "h1{font-size:20px;margin:0 0 8px;font-weight:700;}"
         "a{display:inline-block;margin-top:16px;padding:10px 18px;border-radius:8px;"
         "background:#E99A3D;color:#000;text-decoration:none;font-weight:700;}"
-        "a:focus-visible{outline:2px solid #E99A3D;outline-offset:2px;}"
+        "a:focus-visible{outline:2px solid #F3EEE6;outline-offset:2px;}"
         "</style></head><body><main>"
         "<h1>Configurações salvas na placa!</h1>"
         "<a href=\"/\">Voltar</a>"
@@ -725,11 +786,12 @@ static esp_err_t handle_post_save(httpd_req_t *req)
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
         "<title>Configurações salvas - Programação Placa</title>"
         "<style>"
+        ":root{color-scheme:dark;}"
         "body{margin:0;padding:24px;background:#000;color:#F3EEE6;font-family:system-ui,sans-serif;text-align:center;}"
         "h1{font-size:20px;margin:0 0 8px;font-weight:700;}"
         "a{display:inline-block;margin-top:16px;padding:10px 18px;border-radius:8px;"
         "background:#E99A3D;color:#000;text-decoration:none;font-weight:700;}"
-        "a:focus-visible{outline:2px solid #E99A3D;outline-offset:2px;}"
+        "a:focus-visible{outline:2px solid #F3EEE6;outline-offset:2px;}"
         "</style></head><body><main>"
         "<h1>Configurações salvas na placa!</h1>"
         "<p>Conectando ao Wi-Fi...</p>"
