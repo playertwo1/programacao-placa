@@ -30,7 +30,7 @@ static httpd_handle_t s_srv;
 // Sessao do portal: senha do AP, codigo de acesso e controle de inatividade.
 #define PORTAL_IDLE_US (5LL * 60 * 1000000)
 #define CODE_MAX_FAILS 5
-#define PORTAL_HTML_BUF_SIZE 12288
+#define PORTAL_HTML_BUF_SIZE 16384
 #define PORTAL_BODY_MAX_LEN 4096
 static char s_ap_pass[9];
 static char s_code[7];
@@ -398,6 +398,12 @@ static esp_err_t handle_get_root(httpd_req_t *req)
         "button{margin-top:18px;width:100%%;padding:12px;border:0;border-radius:8px;"
         "background:#E99A3D;color:#000;font-weight:700;font-size:15px;cursor:pointer;}"
         "button:disabled{opacity:.6;cursor:wait;}"
+        ".btn2{margin-top:10px;background:#1A1A1A;color:#F3EEE6;border:1px solid #8E8E8E;font-weight:600;font-size:14px;padding:10px;}"
+        ".pairbox{margin-top:14px;padding-top:12px;border-top:1px solid #333;}"
+        ".pairrow{display:none;gap:8px;margin-top:10px;align-items:center;}"
+        ".pairrow.show{display:flex;}"
+        ".pairrow input{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;}"
+        ".pairrow button{margin-top:0;width:auto;white-space:nowrap;padding:10px 12px;}"
         "</style></head><body><main class=\"wrap\">"
         "<h1>Programação Placa</h1>"
         "<p class=\"sub\">Configure o Wi-Fi e a conexão com o seu PC na rede local.</p>"
@@ -420,7 +426,16 @@ static esp_err_t handle_get_root(httpd_req_t *req)
             "<input id=\"usage_url\" name=\"usage_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://192.168.1.10:8737/api/tokens\">"
             "<label for=\"bridge_url\">Ponte Lumen do PC</label>"
             "<input id=\"bridge_url\" name=\"bridge_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://192.168.1.10:8737\">"
-            "<p class=\"hint\">Use a porta <strong>:8737</strong> (não use :8787, que pode causar pausa de até 10 min).</p>",
+            "<p class=\"hint\">Use a porta <strong>:8737</strong> (não use :8787, que pode causar pausa de até 10 min).</p>"
+            "<div class=\"pairbox\">"
+            "<label for=\"pair_key\">Chave de pareamento (rede local)</label>"
+            "<p class=\"hint\">Digite o código de 6 dígitos acima para revelar e copiar a chave para o app da bandeja do PC.</p>"
+            "<button id=\"btn_pair\" class=\"btn2\" type=\"button\">Revelar chave de pareamento</button>"
+            "<div id=\"pair_row\" class=\"pairrow\">"
+            "<input id=\"pair_key\" type=\"text\" readonly aria-label=\"Chave de pareamento\">"
+            "<button id=\"btn_copy_pair\" class=\"btn2\" type=\"button\">Copiar</button>"
+            "</div>"
+            "</div>",
             u_esc, b_esc);
     }
 #endif
@@ -516,6 +531,37 @@ static esp_err_t handle_get_root(httpd_req_t *req)
             "return true;"
             "}"
             "f.addEventListener('input',function(e){if(e.target&&e.target.classList)e.target.classList.remove('err');});"
+            "var bp=document.getElementById('btn_pair'),pr=document.getElementById('pair_row'),"
+            "pk=document.getElementById('pair_key'),bc=document.getElementById('btn_copy_pair');"
+            "if(bp&&pr&&pk&&bc){"
+            "bp.addEventListener('click',function(){"
+            "clr();"
+            "var cd=(f.elements.code?f.elements.code.value:'').trim();"
+            "if(!/^\\d{6}$/.test(cd)){flag('code','Informe o código de 6 dígitos mostrado na tela da placa.');return;}"
+            "bp.disabled=true;bp.textContent='Validando...';"
+            "fetch('/pairing-key',{method:'POST',headers:{'Accept':'application/json','Content-Type':'application/x-www-form-urlencoded'},"
+            "body:'code='+encodeURIComponent(cd)})"
+            ".then(function(r){return r.json().then(function(d){return{ok:r.ok,d:d};});})"
+            ".then(function(res){"
+            "bp.disabled=false;bp.textContent='Revelar chave de pareamento';"
+            "var d=res.d||{};"
+            "if(!res.ok||!d.ok||!d.key){flag(d.field||'code',d.message||'Não foi possível obter a chave.');return;}"
+            "pk.value=d.key;pr.classList.add('show');"
+            "show('Chave carregada. Copie e cole em \"Parear placa...\" na bandeja do PC.','ok');"
+            "})"
+            ".catch(function(){"
+            "bp.disabled=false;bp.textContent='Revelar chave de pareamento';"
+            "show('Falha de comunicação com a placa.','err');"
+            "});"
+            "});"
+            "bc.addEventListener('click',function(){"
+            "if(!pk.value)return;"
+            "function done(){bc.textContent='Copiada!';setTimeout(function(){bc.textContent='Copiar';},1500);}"
+            "if(navigator.clipboard&&navigator.clipboard.writeText){"
+            "navigator.clipboard.writeText(pk.value).then(done).catch(function(){pk.select();document.execCommand('copy');done();});"
+            "}else{pk.select();document.execCommand('copy');done();}"
+            "});"
+            "}"
             "function poll(n,netErr){"
             "if(n<=0){show('A placa ainda está tentando conectar. Confira o status na tela.','info');return;}"
             "fetch('/status',{headers:{'Accept':'application/json'},cache:'no-store'})"
@@ -807,6 +853,88 @@ static esp_err_t handle_post_save(httpd_req_t *req)
     return ESP_OK;
 }
 
+#ifndef CONFIG_APP_TRABALHO
+static esp_err_t handle_post_pairing_key(httpd_req_t *req)
+{
+    s_last_req_us = esp_timer_get_time();
+    if (!origem_ok(req)) {
+        send_save_error(req, true, "403 Forbidden", "", "Acesso negado.");
+        return ESP_OK;
+    }
+    if (s_fails >= CODE_MAX_FAILS) {
+        send_save_error(req, true, "403 Forbidden", "code",
+                        "Muitas tentativas. Reabra o portal na placa.");
+        return ESP_OK;
+    }
+    if (req->content_len <= 0 || req->content_len > 256) {
+        send_save_error(req, true, "400 Bad Request", "code", "Código inválido.");
+        return ESP_OK;
+    }
+
+    char body[257];
+    int total = req->content_len;
+    int received = 0;
+    while (received < total) {
+        int r = httpd_req_recv(req, body + received, total - received);
+        if (r <= 0) {
+            if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+            send_save_error(req, true, "500 Internal Server Error", "",
+                            "Erro ao ler os dados enviados.");
+            return ESP_OK;
+        }
+        received += r;
+    }
+    body[received] = '\0';
+
+    char code[16] = "";
+    char *saveptr = NULL;
+    for (char *pair = strtok_r(body, "&", &saveptr);
+         pair != NULL;
+         pair = strtok_r(NULL, "&", &saveptr)) {
+        char *eq = strchr(pair, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        char key[32], val[64];
+        url_decode(pair, key, sizeof(key));
+        url_decode(eq + 1, val, sizeof(val));
+        if (strcmp(key, "code") == 0) strlcpy(code, val, sizeof(code));
+    }
+
+    if (!codigo_ok(code)) {
+        int rem = remaining_attempts();
+        char err_msg[128];
+        if (rem > 0) {
+            snprintf(err_msg, sizeof(err_msg),
+                     "Código incorreto. Restam %d de %d tentativas.", rem, CODE_MAX_FAILS);
+        } else {
+            strlcpy(err_msg, "Código incorreto. Muitas tentativas. Reabra o portal na placa.",
+                    sizeof(err_msg));
+        }
+        send_save_error(req, true, "403 Forbidden", "code", err_msg);
+        return ESP_OK;
+    }
+
+    char key_hex[72] = "";
+    char room[16] = "";
+    mqtt_link_key(key_hex, sizeof(key_hex));
+    mqtt_link_room(room, sizeof(room));
+    if (strlen(key_hex) != 64) {
+        send_save_error(req, true, "500 Internal Server Error", "",
+                        "Chave de pareamento indisponível.");
+        return ESP_OK;
+    }
+
+    char key_esc[144] = "";
+    char room_esc[40] = "";
+    json_escape(key_hex, key_esc, sizeof(key_esc));
+    json_escape(room, room_esc, sizeof(room_esc));
+    char resp[256];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"key\":\"%s\",\"room\":\"%s\"}", key_esc, room_esc);
+    send_json_resp(req, "200 OK", resp);
+    return ESP_OK;
+}
+#endif
+
 bool portal_start(bool with_softap)
 {
     if (s_srv) return true;
@@ -852,6 +980,14 @@ bool portal_start(bool with_softap)
     httpd_register_uri_handler(s_srv, &get_root);
     httpd_register_uri_handler(s_srv, &post_save);
     httpd_register_uri_handler(s_srv, &get_status);
+#ifndef CONFIG_APP_TRABALHO
+    const httpd_uri_t post_pairing_key = {
+        .uri = "/pairing-key",
+        .method = HTTP_POST,
+        .handler = handle_post_pairing_key,
+    };
+    httpd_register_uri_handler(s_srv, &post_pairing_key);
+#endif
 
     if (s_idle_tmr) esp_timer_start_periodic(s_idle_tmr, 10 * 1000000);
     ESP_LOGI(TAG, "portal ativo (softap=%d)", with_softap ? 1 : 0);

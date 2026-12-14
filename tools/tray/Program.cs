@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Win32;
 
@@ -37,6 +38,7 @@ internal sealed class TrayAppContext : ApplicationContext
     private readonly Icon _iconOff;
 
     private readonly ToolStripMenuItem _itemStatus;
+    private readonly ToolStripMenuItem _itemPairing;
     private readonly ToolStripMenuItem _itemAgentes;
     private readonly ToolStripMenuItem _itemOpenUsage;
     private readonly ToolStripMenuItem _itemRestart;
@@ -52,6 +54,7 @@ internal sealed class TrayAppContext : ApplicationContext
     private StreamWriter? _serverLog;
     private bool _userStopped;
     private bool _externalServerActive;
+    private bool _pairingConfigured;
     private int _consecutiveFailures;
     private bool _refreshing;
     private long _startupDeadline;
@@ -60,6 +63,7 @@ internal sealed class TrayAppContext : ApplicationContext
 
     private static readonly string DataDir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ProgramacaoPlaca");
+    private static readonly string PairingPath = Path.Combine(DataDir, "pairing.json");
     private static readonly string LogPath = Path.Combine(DataDir, "logs", "tokenserver.log");
 
     public TrayAppContext()
@@ -73,8 +77,12 @@ internal sealed class TrayAppContext : ApplicationContext
         _http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
 
         _itemStatus = new ToolStripMenuItem("● Iniciando servidor...") { Enabled = false };
+        _itemPairing = new ToolStripMenuItem("Pareamento: verificando...") { Enabled = false };
         _itemAgentes = new ToolStripMenuItem("Agentes: aguardando...") { Enabled = false };
         _itemOpenUsage = new ToolStripMenuItem("OpenUsage: verificando...") { Enabled = false };
+
+        var itemPairBoard = new ToolStripMenuItem("Parear placa...", null, (_, _) => OpenPairingDialog());
+        var itemCopyLanUrls = new ToolStripMenuItem("Copiar URLs da rede local", null, (_, _) => CopyLanUrlsToClipboard());
 
         _itemRestart = new ToolStripMenuItem("Reiniciar servidor", null, (_, _) => RestartServer());
         _itemStartStop = new ToolStripMenuItem("Parar servidor", null, (_, _) => ToggleServer());
@@ -100,8 +108,12 @@ internal sealed class TrayAppContext : ApplicationContext
 
         var menu = new ContextMenuStrip();
         menu.Items.Add(_itemStatus);
+        menu.Items.Add(_itemPairing);
         menu.Items.Add(_itemAgentes);
         menu.Items.Add(_itemOpenUsage);
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(itemPairBoard);
+        menu.Items.Add(itemCopyLanUrls);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(_itemRestart);
         menu.Items.Add(_itemStartStop);
@@ -427,8 +439,15 @@ internal sealed class TrayAppContext : ApplicationContext
             bool ouConnected = false;
             int ouAccounts = 0;
             string? ouError = null;
+            bool pairingConfigured = File.Exists(PairingPath);
             using (var pingDoc = JsonDocument.Parse(pingJson))
             {
+                if (pingDoc.RootElement.TryGetProperty("pairing", out var pairingEl) &&
+                    pairingEl.TryGetProperty("configured", out var confEl) &&
+                    confEl.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                {
+                    pairingConfigured = confEl.GetBoolean();
+                }
                 if (pingDoc.RootElement.TryGetProperty("openusage", out var ou))
                 {
                     ouConnected = ou.TryGetProperty("connected", out var c) && c.GetBoolean();
@@ -453,6 +472,7 @@ internal sealed class TrayAppContext : ApplicationContext
 
             int total = claude + codex + agy;
             string lanIp = GetLanIp();
+            _pairingConfigured = pairingConfigured;
             _notifyIcon.Icon = _iconOn;
             if (isManagedRunning)
             {
@@ -468,16 +488,13 @@ internal sealed class TrayAppContext : ApplicationContext
                 _itemRestart.Enabled = false;
                 _itemStatus.Text = $"● Ativo (externo) · LAN {lanIp}:{ServerPort}";
             }
+            _itemPairing.Text = pairingConfigured ? "Pareamento: configurado" : "Pareamento: pendente";
             _itemAgentes.Text = $"Agentes: {total} ativo(s) (Claude {claude} · Codex {codex} · Agy {agy})";
-            _itemOpenUsage.Text = ouConnected
-                ? $"OpenUsage: conectado ({ouAccounts} contas)"
-                : string.Equals(ouError, "not_checked", StringComparison.Ordinal)
-                    ? "OpenUsage: verificando..."
-                    : "OpenUsage: fechado (fallback ativo)";
+            _itemOpenUsage.Text = PairingHelpers.FormatOpenUsageStatus(ouConnected, ouAccounts, ouError);
 
             string tip = $"Placa Programação · Ativo ({total} agente(s))";
             _notifyIcon.Text = tip.Length > 63 ? tip[..63] : tip;
-            _lastSummary = $"LAN {lanIp}:{ServerPort}\n{_itemAgentes.Text}\n{_itemOpenUsage.Text}";
+            _lastSummary = $"LAN {lanIp}:{ServerPort}\n{_itemPairing.Text}\n{_itemAgentes.Text}\n{_itemOpenUsage.Text}";
         }
         catch (Exception ex)
         {
@@ -559,10 +576,49 @@ internal sealed class TrayAppContext : ApplicationContext
         _itemRestart.Enabled = true;
         _notifyIcon.Icon = _iconOff;
         _itemStatus.Text = $"● Offline · {reason}";
+        _itemPairing.Text = "Pareamento: —";
         _itemAgentes.Text = "Agentes: —";
         _itemOpenUsage.Text = "OpenUsage: —";
         _notifyIcon.Text = "Placa Programação · Offline";
         _lastSummary = reason;
+    }
+
+    private void CopyLanUrlsToClipboard()
+    {
+        try
+        {
+            var (_, _, combined) = PairingHelpers.FormatLanUrls(GetLanIp(), ServerPort);
+            Clipboard.SetText(combined);
+            _notifyIcon.ShowBalloonTip(
+                3000,
+                "Programação Placa",
+                "URLs da rede local copiadas para a área de transferência.",
+                ToolTipIcon.Info);
+        }
+        catch
+        {
+            _notifyIcon.ShowBalloonTip(
+                4000,
+                "Programação Placa",
+                "Não foi possível copiar as URLs da rede local.",
+                ToolTipIcon.Warning);
+        }
+    }
+
+    private void OpenPairingDialog()
+    {
+        using var dialog = new PairingDialog(GetLanIp(), ServerPort, _pairingConfigured, PairingPath);
+        if (dialog.ShowDialog() == DialogResult.OK)
+        {
+            _pairingConfigured = true;
+            _itemPairing.Text = "Pareamento: configurado";
+            _notifyIcon.ShowBalloonTip(
+                3000,
+                "Programação Placa",
+                "Chave de pareamento salva. Pareamento: configurado.",
+                ToolTipIcon.Info);
+            _ = RefreshStatusAsync();
+        }
     }
 
     private void OpenUrl(string target)
@@ -652,5 +708,416 @@ internal sealed class TrayAppContext : ApplicationContext
         _http.Dispose();
         CloseServerLog();
         ExitThread();
+    }
+}
+
+internal static class PairingHelpers
+{
+    public static (string TokenserverUrl, string BridgeUrl, string CombinedText) FormatLanUrls(string lanIp, int port)
+    {
+        string ip = string.IsNullOrWhiteSpace(lanIp) ? "127.0.0.1" : lanIp.Trim();
+        string bridgeUrl = $"http://{ip}:{port}";
+        string tokenserverUrl = $"{bridgeUrl}/api/tokens";
+        string combined = $"{tokenserverUrl}\r\n{bridgeUrl}";
+        return (tokenserverUrl, bridgeUrl, combined);
+    }
+
+    public static bool IsValidHexKey(string? value)
+    {
+        if (string.IsNullOrEmpty(value) || value.Length != 64)
+        {
+            return false;
+        }
+        foreach (char c in value)
+        {
+            bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex) return false;
+        }
+        return true;
+    }
+
+    public static bool TryExtractPairingKey(string? rawInput, out string hexKey)
+    {
+        hexKey = string.Empty;
+        if (string.IsNullOrWhiteSpace(rawInput))
+        {
+            return false;
+        }
+
+        string trimmed = rawInput.Trim();
+        if (IsValidHexKey(trimmed))
+        {
+            hexKey = trimmed.ToLowerInvariant();
+            return true;
+        }
+
+        if (trimmed.StartsWith('{'))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(trimmed);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (string field in new[] { "k", "pairing_key", "key" })
+                    {
+                        if (doc.RootElement.TryGetProperty(field, out var prop) &&
+                            prop.ValueKind == JsonValueKind.String)
+                        {
+                            string candidate = (prop.GetString() ?? string.Empty).Trim();
+                            if (IsValidHexKey(candidate))
+                            {
+                                hexKey = candidate.ToLowerInvariant();
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            catch (JsonException)
+            {
+                return false;
+            }
+        }
+
+        return false;
+    }
+
+    public static void SavePairingKeyAtomic(string targetPath, string hexKey)
+    {
+        if (!IsValidHexKey(hexKey))
+        {
+            throw new ArgumentException("Formato de chave de pareamento inválido.", nameof(hexKey));
+        }
+        string? dir = Path.GetDirectoryName(targetPath);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+        string payload = JsonSerializer.Serialize(new Dictionary<string, string>
+        {
+            ["k"] = hexKey.ToLowerInvariant()
+        });
+        string tempPath = targetPath + ".tmp";
+        File.WriteAllText(tempPath, payload, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        File.Move(tempPath, targetPath, overwrite: true);
+    }
+
+    public static string FormatOpenUsageStatus(bool connected, int accounts, string? error)
+    {
+        if (connected)
+        {
+            return $"OpenUsage: conectado ({accounts} contas)";
+        }
+
+        return error switch
+        {
+            "not_checked" => "OpenUsage: verificando...",
+            "not_paired" => "OpenUsage: não pareado (fallback ativo)",
+            "http_401" => "OpenUsage: token inválido (HTTP 401)",
+            "bridge_unavailable" => "OpenUsage: bridge indisponível (fallback ativo)",
+            "too_large" => "OpenUsage: resposta muito grande (fallback ativo)",
+            string s when s.StartsWith("http_", StringComparison.Ordinal) => $"OpenUsage: erro HTTP ({s[5..]})",
+            _ => "OpenUsage: indisponível (fallback ativo)"
+        };
+    }
+}
+
+internal sealed class PairingDialog : Form
+{
+    private readonly string _pairingPath;
+    private readonly TextBox _txtKey;
+    private readonly Label _lblValidation;
+    private readonly Button _btnSave;
+    private string _validatedKey = string.Empty;
+
+    private static readonly Color BgSurface = Color.FromArgb(0x1F, 0x1F, 0x23);
+    private static readonly Color BgLowest = Color.FromArgb(0x0E, 0x0E, 0x12);
+    private static readonly Color BgLow = Color.FromArgb(0x1B, 0x1B, 0x1F);
+    private static readonly Color BorderColor = Color.FromArgb(0x53, 0x44, 0x34);
+    private static readonly Color TextPrimary = Color.FromArgb(0xE4, 0xE1, 0xE7);
+    private static readonly Color TextMuted = Color.FromArgb(0xD8, 0xC3, 0xAD);
+    private static readonly Color AccentAmber = Color.FromArgb(0xF5, 0x9E, 0x0B);
+    private static readonly Color AccentTextDark = Color.FromArgb(0x2A, 0x17, 0x00);
+    private static readonly Color ValidColor = Color.FromArgb(0xFF, 0xC1, 0x74);
+    private static readonly Color ErrorColor = Color.FromArgb(0xFF, 0xB4, 0xAB);
+
+    public PairingDialog(string lanIp, int port, bool isPaired, string pairingPath)
+    {
+        _pairingPath = pairingPath;
+        var (tokenUrl, bridgeUrl, combinedUrls) = PairingHelpers.FormatLanUrls(lanIp, port);
+
+        Text = "Parear placa na rede local";
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        StartPosition = FormStartPosition.CenterScreen;
+        MaximizeBox = false;
+        MinimizeBox = false;
+        ShowInTaskbar = false;
+        BackColor = BgSurface;
+        ForeColor = TextPrimary;
+        ClientSize = new Size(540, 442);
+        Font = new Font("Segoe UI", 9.5f);
+
+        var monoFont = new Font("Consolas", 9.5f);
+        var titleFont = new Font("Segoe UI", 11.5f, FontStyle.Bold);
+        var sectionFont = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+        var smallFont = new Font("Segoe UI", 8.5f);
+
+        // Header
+        var lblTitle = new Label
+        {
+            Text = "Parear placa na rede local",
+            Font = titleFont,
+            ForeColor = TextPrimary,
+            AutoSize = true,
+            Location = new Point(20, 16)
+        };
+        var lblSub = new Label
+        {
+            Text = $"LAN {lanIp}:{port} · {(isPaired ? "Pareamento configurado" : "Pareamento pendente")}",
+            Font = new Font("Consolas", 8.5f),
+            ForeColor = TextMuted,
+            AutoSize = true,
+            Location = new Point(20, 40)
+        };
+        var headerLine = CreateDivider(66);
+
+        // Step 1
+        var lblStep1 = new Label
+        {
+            Text = "1. Endereços do PC para o portal da placa",
+            Font = sectionFont,
+            ForeColor = TextPrimary,
+            AutoSize = true,
+            Location = new Point(20, 82)
+        };
+
+        var lblToken = new Label
+        {
+            Text = "Tokenserver do PC",
+            Font = smallFont,
+            ForeColor = TextMuted,
+            AutoSize = true,
+            Location = new Point(20, 108)
+        };
+        var txtToken = CreateReadOnlyUrlBox(tokenUrl, monoFont, new Point(20, 126), 416);
+        var btnCopyToken = CreateSecondaryButton("Copiar", new Point(444, 125), 76);
+        btnCopyToken.Click += (_, _) => CopyWithFeedback(tokenUrl, btnCopyToken, "Copiar");
+
+        var lblBridge = new Label
+        {
+            Text = "Ponte Lumen do PC",
+            Font = smallFont,
+            ForeColor = TextMuted,
+            AutoSize = true,
+            Location = new Point(20, 162)
+        };
+        var txtBridge = CreateReadOnlyUrlBox(bridgeUrl, monoFont, new Point(20, 180), 416);
+        var btnCopyBridge = CreateSecondaryButton("Copiar", new Point(444, 179), 76);
+        btnCopyBridge.Click += (_, _) => CopyWithFeedback(bridgeUrl, btnCopyBridge, "Copiar");
+
+        var btnCopyBoth = CreateSecondaryButton("Copiar ambas as URLs", new Point(20, 218), 184);
+        btnCopyBoth.Click += (_, _) => CopyWithFeedback(combinedUrls, btnCopyBoth, "Copiar ambas as URLs");
+
+        var midLine = CreateDivider(262);
+
+        // Step 2
+        var lblStep2 = new Label
+        {
+            Text = "2. Chave de pareamento da placa",
+            Font = sectionFont,
+            ForeColor = TextPrimary,
+            AutoSize = true,
+            Location = new Point(20, 276)
+        };
+        var lblHelp = new Label
+        {
+            Text = "Abra Pareamento na placa (sem precisar de MQTT) ou copie a chave no portal da placa.",
+            Font = smallFont,
+            ForeColor = TextMuted,
+            Size = new Size(500, 18),
+            Location = new Point(20, 298)
+        };
+
+        _txtKey = new TextBox
+        {
+            Location = new Point(20, 322),
+            Size = new Size(500, 28),
+            BackColor = BgLowest,
+            ForeColor = TextPrimary,
+            BorderStyle = BorderStyle.FixedSingle,
+            Font = monoFont,
+            PasswordChar = '•',
+            MaxLength = 1024,
+            PlaceholderText = "Cole a chave de 64 caracteres ou o JSON do QR"
+        };
+        _txtKey.TextChanged += (_, _) => ValidateInput();
+
+        _lblValidation = new Label
+        {
+            Text = "Cole a chave hexadecimal de 64 caracteres ou o JSON do QR",
+            Font = smallFont,
+            ForeColor = TextMuted,
+            Size = new Size(500, 18),
+            Location = new Point(20, 354)
+        };
+
+        // Footer
+        var footerPanel = new Panel
+        {
+            Dock = DockStyle.Bottom,
+            Height = 58,
+            BackColor = BgLow
+        };
+        var footerLine = new Panel
+        {
+            Dock = DockStyle.Top,
+            Height = 1,
+            BackColor = BorderColor
+        };
+        var btnCancel = CreateSecondaryButton("Cancelar", new Point(20, 14), 104);
+        btnCancel.DialogResult = DialogResult.Cancel;
+
+        _btnSave = new Button
+        {
+            Text = "Salvar chave",
+            Location = new Point(406, 14),
+            Size = new Size(114, 30),
+            FlatStyle = FlatStyle.Flat,
+            BackColor = AccentAmber,
+            ForeColor = AccentTextDark,
+            Font = sectionFont,
+            Enabled = false,
+            Cursor = Cursors.Hand
+        };
+        _btnSave.FlatAppearance.BorderSize = 0;
+        _btnSave.Click += (_, _) => SaveKey();
+
+        footerPanel.Controls.Add(footerLine);
+        footerPanel.Controls.Add(btnCancel);
+        footerPanel.Controls.Add(_btnSave);
+
+        Controls.AddRange(new Control[]
+        {
+            lblTitle, lblSub, headerLine,
+            lblStep1, lblToken, txtToken, btnCopyToken,
+            lblBridge, txtBridge, btnCopyBridge, btnCopyBoth,
+            midLine,
+            lblStep2, lblHelp, _txtKey, _lblValidation,
+            footerPanel
+        });
+
+        CancelButton = btnCancel;
+        AcceptButton = _btnSave;
+    }
+
+    private static Panel CreateDivider(int y) => new()
+    {
+        Location = new Point(0, y),
+        Size = new Size(540, 1),
+        BackColor = BorderColor
+    };
+
+    private static TextBox CreateReadOnlyUrlBox(string text, Font font, Point location, int width) => new()
+    {
+        Text = text,
+        ReadOnly = true,
+        Location = location,
+        Size = new Size(width, 26),
+        BackColor = BgLowest,
+        ForeColor = TextPrimary,
+        BorderStyle = BorderStyle.FixedSingle,
+        Font = font
+    };
+
+    private static Button CreateSecondaryButton(string text, Point location, int width)
+    {
+        var btn = new Button
+        {
+            Text = text,
+            Location = location,
+            Size = new Size(width, 28),
+            FlatStyle = FlatStyle.Flat,
+            BackColor = BgLow,
+            ForeColor = TextPrimary,
+            Cursor = Cursors.Hand
+        };
+        btn.FlatAppearance.BorderColor = BorderColor;
+        btn.FlatAppearance.BorderSize = 1;
+        return btn;
+    }
+
+    private static void CopyWithFeedback(string text, Button button, string originalLabel)
+    {
+        try
+        {
+            Clipboard.SetText(text);
+            button.Text = "Copiado";
+            var timer = new System.Windows.Forms.Timer { Interval = 1300 };
+            timer.Tick += (_, _) =>
+            {
+                timer.Stop();
+                timer.Dispose();
+                if (!button.IsDisposed)
+                {
+                    button.Text = originalLabel;
+                }
+            };
+            timer.Start();
+        }
+        catch
+        {
+        }
+    }
+
+    private void ValidateInput()
+    {
+        string raw = _txtKey.Text;
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            _validatedKey = string.Empty;
+            _btnSave.Enabled = false;
+            _lblValidation.Text = "Cole a chave hexadecimal de 64 caracteres ou o JSON do QR";
+            _lblValidation.ForeColor = TextMuted;
+            return;
+        }
+
+        if (PairingHelpers.TryExtractPairingKey(raw, out string hexKey))
+        {
+            _validatedKey = hexKey;
+            _btnSave.Enabled = true;
+            _lblValidation.Text = "Formato válido · pronto para salvar";
+            _lblValidation.ForeColor = ValidColor;
+        }
+        else
+        {
+            _validatedKey = string.Empty;
+            _btnSave.Enabled = false;
+            _lblValidation.Text = "Formato inválido · informe 64 caracteres hex ou o JSON do QR";
+            _lblValidation.ForeColor = ErrorColor;
+        }
+    }
+
+    private void SaveKey()
+    {
+        if (string.IsNullOrEmpty(_validatedKey))
+        {
+            return;
+        }
+        try
+        {
+            PairingHelpers.SavePairingKeyAtomic(_pairingPath, _validatedKey);
+            DialogResult = DialogResult.OK;
+            Close();
+        }
+        catch
+        {
+            // Never expose the pairing key in any error dialog.
+            MessageBox.Show(
+                this,
+                "Não foi possível salvar o arquivo pairing.json. Verifique as permissões da pasta de dados.",
+                "Programação Placa",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error);
+        }
     }
 }

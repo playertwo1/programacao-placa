@@ -14,7 +14,7 @@ Baseado no [VibePulse](https://github.com/niclasvestlund-YT/vibepulse) (licença
 ### Auto-teste (`--self-test`)
 
 ```powershell
-C:\Users\notefael\.espressif\python_env\idf6.1_py3.12_env\Scripts\python.exe tools/tokenserver/tokenserver.py --self-test
+python tools/tokenserver/tokenserver.py --self-test
 ```
 
 ### Servidor local (`U1` / `V8`)
@@ -48,7 +48,7 @@ Sem `--once`, publica periodicamente a cada 300 s.
 | `GET /api/agent-status` | Status v2 dos agentes locais (`claude`, `codex`, `antigravity`) e objeto `pending` v2 (`request_id`, `view_sha256`, `provider`, `expires_at`, `can_approve`, `hold_ms`) quando há pedido ativo. |
 | `POST /api/interaction/<id>` | Recebe veredito assinado da placa (`approve` → `allow`, `deny` → `deny`, `terminal` → `terminal`) com HMAC-SHA256 sobre `v2\|<provider>\|<id>\|<view_sha256>\|<verdict>\|<ts>`, janela de ±90 s, conferência de `view_sha256` e uso único (`401`/`403`/`409`). |
 | `POST /api/panic` | Recebe negação de pânico assinada (`verdict: "deny"`, HMAC-SHA256 sobre `panic\|deny\|<ts>`, janela de ±90 s) e nega qualquer pedido pendente ativo. |
-| `GET /v1/ping` / `GET /api/ping` | Healthcheck LAN para a placa manter o modo conectado sem backoff. |
+| `GET /v1/ping` / `GET /api/ping` | Healthcheck LAN para a placa e o app da bandeja; inclui estado de pareamento (`pairing.configured` e `pairing.source`, sem expor segredos) e status do OpenUsage. |
 | `GET /api/tokens` | Cota Claude e Codex (`5h` e `7d`, minutos até reset, flags `...Stale` e `updatedAt`). |
 | `GET /api/agents` | Estado legado de vez (`yourTurn`, `turnSeq`, `agent`, `project`, `pendingApproval`, `updatedAt`). |
 | `POST /api/agents/event` | Recebe eventos `stop`, `notify`, `permission` ou `clear`. |
@@ -58,14 +58,26 @@ Sem `--once`, publica periodicamente a cada 300 s.
 
 ## Chave de pareamento (HMAC)
 
-Para aceitar decisões em `POST /api/interaction/<id>` e `POST /api/panic`, o `tokenserver.py` carrega a chave hexadecimal de 64 caracteres exibida no QR de pareamento da placa (campo `k`) na seguinte ordem:
+### Fluxo padrão na rede local (app da bandeja do Windows)
+
+Não é necessário configurar um broker MQTT nem editar arquivos JSON manualmente:
+
+1. No ícone **Programação Placa** da bandeja do Windows, clique em **Parear placa...** (ou em **Copiar URLs da rede local** para copiar os endereços do PC).
+2. Na placa, abra **Configurações → Pareamento** para ver o QR code e a chave resumida, ou abra **Wi-Fi → Configurar pelo celular**, informe o código de 6 dígitos da tela e clique em **Revelar chave de pareamento** para copiar a chave.
+3. Cole a chave hexadecimal de 64 caracteres (ou o JSON completo do QR) no diálogo **Parear placa...** e clique em **Salvar chave**.
+
+O app da bandeja grava `%LOCALAPPDATA%\ProgramacaoPlaca\pairing.json` e o `tokenserver.py` recarrega a chave automaticamente quando o arquivo é atualizado — sem reiniciar o servidor. O menu da bandeja passa a exibir `Pareamento: configurado`.
+
+### Ordem de resolução e alternativas avançadas
+
+Para aceitar decisões em `POST /api/interaction/<id>` e `POST /api/panic`, o `tokenserver.py` carrega (e recarrega automaticamente em caso de alteração no arquivo) a chave hexadecimal de 64 caracteres (campo `k`) na seguinte ordem:
 
 1. Variável de ambiente `TOKENSERVER_PAIRING_KEY` (valor direto da chave).
 2. Argumento `--pairing-key-file <caminho>` ou variável de ambiente `TOKENSERVER_KEY_FILE`.
 3. Arquivo local `tools/tokenserver/pairing.state.json` (ignorado pelo Git).
-4. `%LOCALAPPDATA%\ProgramacaoPlaca\pairing.json` (Windows).
+4. `%LOCALAPPDATA%\ProgramacaoPlaca\pairing.json` (Windows, gravado pelo app da bandeja).
 
-O arquivo aceita o JSON completo do QR de pareamento (`{"t":"sm-mqtt","v":1,...,"k":"<64 hex>"}`), um objeto simples `{"k":"<64 hex>"}` / `{"pairing_key":"<64 hex>"}`, ou a chave em texto puro. Sem chave configurada, requisições para `/api/interaction/<id>` e `/api/panic` são recusadas com HTTP `401`.
+O arquivo aceita o JSON completo do QR de pareamento (`{"t":"sm-mqtt","v":1,...,"k":"<64 hex>"}`), um objeto simples `{"k":"<64 hex>"}` / `{"pairing_key":"<64 hex>"}`, ou a chave em texto puro. Sem chave configurada, requisições para `/api/interaction/<id>` e `/api/panic` são recusadas com HTTP `401` e registradas em `stderr` (`tokenserver.log`) de forma redigida (sem chaves, cabeçalhos ou corpo da requisição).
 
 ## Hook (`hook.py`)
 
@@ -79,7 +91,7 @@ Exemplo de configuração manual no Claude Code (`~/.claude/settings.json` — n
         "hooks": [
           {
             "type": "command",
-            "command": "python C:/Users/notefael/projetos/esp32-s3-amoled-2-16/tools/tokenserver/hook.py"
+            "command": "python <CAMINHO_DO_REPO>/tools/tokenserver/hook.py"
           }
         ]
       }
@@ -89,7 +101,7 @@ Exemplo de configuração manual no Claude Code (`~/.claude/settings.json` — n
         "hooks": [
           {
             "type": "command",
-            "command": "python C:/Users/notefael/projetos/esp32-s3-amoled-2-16/tools/tokenserver/hook.py"
+            "command": "python <CAMINHO_DO_REPO>/tools/tokenserver/hook.py"
           }
         ]
       }
@@ -99,7 +111,7 @@ Exemplo de configuração manual no Claude Code (`~/.claude/settings.json` — n
         "hooks": [
           {
             "type": "command",
-            "command": "python C:/Users/notefael/projetos/esp32-s3-amoled-2-16/tools/tokenserver/hook.py",
+            "command": "python <CAMINHO_DO_REPO>/tools/tokenserver/hook.py",
             "timeout": 120
           }
         ]

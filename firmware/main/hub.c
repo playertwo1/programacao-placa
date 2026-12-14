@@ -1110,7 +1110,9 @@ static void enviar_decisao(void)
         }
     }
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_resultado = publicado ? 2 : (status >= 200 && status < 300 ? 1 : -1);
+    s_resultado = publicado ? 2
+                : (status >= 200 && status < 300 ? 1
+                : (status == 401 ? -2 : -1));
     s_decisao = s_panico_na_fila ? PANICO : SEM_DECISAO;
     if (s_panico_na_fila) s_resultado = 0;
     s_panico_na_fila = false;
@@ -2918,14 +2920,20 @@ static void desenhar_pedido(void)
         cabecalho_v2(s_agent_panel, "Enviando…", sub, COL_MUTED, false);
         texto_corpo("Aguardando a confirmação.", 142);
     } else {
+        bool nao_pareada = (s_resultado == -2) && !s_previa_pedido;
         bool confira = (s_resultado < 0 || s_resultado == 2) && !s_previa_pedido;
-        char titulo[40];
-        if (confira) strlcpy(titulo, "Confira no PC", sizeof(titulo));
-        else if (s_decisao_ui == TERMINAL) strlcpy(titulo, "Deixado no PC", sizeof(titulo));
-        else if (s_decisao_ui == PANICO) strlcpy(titulo, "Pedido negado", sizeof(titulo));
-        else snprintf(titulo, sizeof(titulo), "Enviado ao %s", nome);
-        cabecalho_v2(s_agent_panel, titulo, confira ? "Resposta não confirmada" : "Decisão enviada", COL_MUTED, false);
-        texto_corpo("Voltando à tela anterior.", 142);
+        if (nao_pareada) {
+            cabecalho_v2(s_agent_panel, "Placa não pareada", "Pareie no app da bandeja", COL_AMBER, false);
+            texto_corpo("Abra Parear placa... na bandeja do PC e salve a chave desta placa.", 142);
+        } else {
+            char titulo[40];
+            if (confira) strlcpy(titulo, "Confira no PC", sizeof(titulo));
+            else if (s_decisao_ui == TERMINAL) strlcpy(titulo, "Deixado no PC", sizeof(titulo));
+            else if (s_decisao_ui == PANICO) strlcpy(titulo, "Pedido negado", sizeof(titulo));
+            else snprintf(titulo, sizeof(titulo), "Enviado ao %s", nome);
+            cabecalho_v2(s_agent_panel, titulo, confira ? "Resposta não confirmada" : "Decisão enviada", COL_MUTED, false);
+            texto_corpo("Voltando à tela anterior.", 142);
+        }
     }
 }
 
@@ -3042,7 +3050,7 @@ static void atualizar_pedido(void)
     if (lv_obj_get_child(lv_layer_top(), -1) != s_agent_panel) lv_obj_move_foreground(s_agent_panel);
     if (s_etapa == ENVIANDO && resultado) {
         s_etapa = FEITO;
-        s_prazo_ui = agora_us + 2500000;
+        s_prazo_ui = agora_us + (resultado == -2 ? 4000000 : 2500000);
         desenhar_pedido();
     }
     if (s_etapa == FEITO || s_etapa == VENCIDO) {
@@ -3140,12 +3148,17 @@ static void ao_pedir_revogar(lv_event_t *e)
     lv_obj_set_ext_click_area(revogar, 8);
 }
 
+static const char *estado_pareamento_texto(void)
+{
+    return mqtt_link_has_broker() ? mqtt_link_state_text() : "Somente rede local";
+}
+
 static void on_pair_tick(lv_timer_t *t)
 {
     (void)t;
     if (s_pair_state) {
         char s[96];
-        snprintf(s, sizeof(s), "Sala %s · %s", s_pair_sala, mqtt_link_state_text());
+        snprintf(s, sizeof(s), "Sala %s · %s", s_pair_sala, estado_pareamento_texto());
         if (strcmp(lv_label_get_text(s_pair_state), s)) lv_label_set_text(s_pair_state, s);
     }
 }
@@ -3168,36 +3181,52 @@ void hub_pair_ui_open(void)
 
     mqtt_link_room(s_pair_sala, sizeof(s_pair_sala));
     char sub[96];
-    snprintf(sub, sizeof(sub), "Sala %s · %s", s_pair_sala, mqtt_link_state_text());
+    snprintf(sub, sizeof(sub), "Sala %s · %s", s_pair_sala, estado_pareamento_texto());
     s_pair_state = cabecalho_v2(s_pair_panel, "Pareamento", sub, COL_MUTED, nav_in_detail());
 
-    if (mqtt_link_has_broker()) {
-        char *pj = heap_caps_malloc(512, MALLOC_CAP_SPIRAM);
-        if (pj && mqtt_link_get_pair_json(pj, 512)) {
-            lv_obj_t *qr = lv_qrcode_create(s_pair_panel);
+    char *pj = heap_caps_malloc(512, MALLOC_CAP_SPIRAM);
+    if (pj && mqtt_link_get_pair_json(pj, 512)) {
+        lv_obj_t *qr = lv_qrcode_create(s_pair_panel);
 #ifdef CONFIG_APP_PROGRAMACAO
-            lv_qrcode_set_size(qr, 208);
+        lv_qrcode_set_size(qr, 208);
 #else
-            lv_qrcode_set_size(qr, 232);
+        lv_qrcode_set_size(qr, 232);
 #endif
-            lv_qrcode_set_dark_color(qr, lv_color_black());
-            lv_qrcode_set_light_color(qr, lv_color_hex(COL_IVORY));
-            lv_qrcode_update(qr, pj, strlen(pj));
-            lv_obj_set_style_border_color(qr, lv_color_hex(COL_IVORY), 0);  // margem clara para a leitura
-            lv_obj_set_style_border_width(qr, 6, 0);
-            lv_obj_align(qr, LV_ALIGN_TOP_MID, 0, 114);
-            lv_obj_t *dica = ui_label(s_pair_panel, &font_inter_20, COL_MUTED, "Leia no Lumen e no celular");
-            lv_obj_align(dica, LV_ALIGN_TOP_MID, 0, 336);
+        lv_qrcode_set_dark_color(qr, lv_color_black());
+        lv_qrcode_set_light_color(qr, lv_color_hex(COL_IVORY));
+        lv_qrcode_update(qr, pj, strlen(pj));
+        lv_obj_set_style_border_color(qr, lv_color_hex(COL_IVORY), 0);  // margem clara para a leitura
+        lv_obj_set_style_border_width(qr, 6, 0);
+        lv_obj_align(qr, LV_ALIGN_TOP_MID, 0, 114);
+
+        char chave[72] = "";
+        mqtt_link_key(chave, sizeof(chave));
+        size_t klen = strlen(chave);
+        char dica_txt[96];
+        if (klen >= 8) {
+            snprintf(dica_txt, sizeof(dica_txt), "Chave %.4s…%s · Pareie no PC ou celular",
+                     chave, chave + klen - 4);
+        } else {
+            strlcpy(dica_txt, "Leia no PC ou celular", sizeof(dica_txt));
         }
-        free(pj);
+        lv_obj_t *dica = ui_label(s_pair_panel, &font_inter_20, COL_MUTED, dica_txt);
+#ifdef CONFIG_APP_PROGRAMACAO
+        lv_obj_align(dica, LV_ALIGN_TOP_MID, 0, 336);
+        lv_obj_t *portal_dica = ui_label(s_pair_panel, &font_inter_20, COL_MUTED,
+                                         "Portal: Wi-Fi > Configurar pelo celular");
+        lv_obj_align(portal_dica, LV_ALIGN_TOP_MID, 0, 364);
+#else
+        lv_obj_align(dica, LV_ALIGN_TOP_MID, 0, 364);
+#endif
     } else {
         lv_obj_t *h = ui_label(s_pair_panel, &font_inter_24, COL_MUTED,
-                               "Configure o broker no portal em Wi-Fi > Celular");
+                               "Abra o portal em Wi-Fi > Configurar pelo celular");
         lv_obj_set_width(h, 400);
         lv_label_set_long_mode(h, LV_LABEL_LONG_MODE_WRAP);
         lv_obj_set_style_text_align(h, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_align(h, LV_ALIGN_TOP_MID, 0, 200);
     }
+    free(pj);
     s_pair_timer = lv_timer_create(on_pair_tick, 1000, NULL);
 
     // Revogar: discreto, no canto, longe do QR.
