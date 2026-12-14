@@ -250,22 +250,24 @@ static void send_save_error(httpd_req_t *req, bool as_json, const char *status,
     }
 
     char m_esc[256] = {0};
-    char html[1024];
+    char html[1152];
     html_escape(msg ? msg : "Erro ao salvar.", m_esc, sizeof(m_esc));
     snprintf(html, sizeof(html),
              "<!DOCTYPE html><html lang=\"pt-BR\"><head>"
              "<meta charset=\"utf-8\">"
              "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-             "<title>Programação Placa</title>"
+             "<title>Erro ao salvar - Programação Placa</title>"
              "<style>"
              "body{margin:0;padding:24px;background:#000;color:#F3EEE6;font-family:system-ui,sans-serif;text-align:center;}"
+             "h1{font-size:18px;margin:0 0 8px;font-weight:700;}"
              ".err{max-width:380px;margin:0 auto;padding:14px;border-radius:8px;background:#2A1212;border:1px solid #C94A4A;color:#FFD6D6;}"
              "a{display:inline-block;margin-top:16px;padding:10px 18px;border-radius:8px;"
              "background:#E99A3D;color:#000;text-decoration:none;font-weight:700;}"
-             "</style></head><body>"
-             "<div class=\"err\"><p>%s</p></div>"
+             "a:focus-visible{outline:2px solid #E99A3D;outline-offset:2px;}"
+             "</style></head><body><main>"
+             "<div class=\"err\" role=\"alert\"><h1>Não foi possível salvar</h1><p>%s</p></div>"
              "<a href=\"/\">Voltar</a>"
-             "</body></html>",
+             "</main></body></html>",
              m_esc);
     if (status) httpd_resp_set_status(req, status);
     httpd_resp_set_type(req, "text/html; charset=utf-8");
@@ -343,7 +345,7 @@ static esp_err_t handle_get_root(httpd_req_t *req)
         "<!DOCTYPE html><html lang=\"pt-BR\"><head>"
         "<meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-        "<title>Programação Placa</title>"
+        "<title>Programação Placa - Configuração</title>"
         "<style>"
         "body{margin:0;padding:24px 18px 32px;background:#000;color:#F3EEE6;font-family:system-ui,sans-serif;}"
         ".wrap{max-width:400px;margin:0 auto;}"
@@ -355,10 +357,12 @@ static esp_err_t handle_get_root(httpd_req_t *req)
         ".msg.ok{background:#122618;border:1px solid #3B9C5A;color:#CFF5D9;}"
         ".msg.info{background:#1E1A12;border:1px solid #E99A3D;color:#F7DFB9;}"
         "label{display:block;font-size:13px;margin:12px 0 4px;color:#F3EEE6;}"
-        "input{width:100%%;box-sizing:border-box;padding:10px 11px;border-radius:8px;"
-        "border:1px solid #333;background:#141414;color:#F3EEE6;font-size:14px;}"
+        "input,select{width:100%%;box-sizing:border-box;padding:10px 11px;border-radius:8px;"
+        "border:1px solid #8E8E8E;background:#141414;color:#F3EEE6;font-size:14px;}"
+        "input::placeholder{color:#A8A29E;opacity:1;}"
+        "input:focus-visible,select:focus-visible,button:focus-visible,summary:focus-visible{outline:2px solid #E99A3D;outline-offset:2px;}"
         "input.err{border-color:#E05A5A;background:#221212;}"
-        "details{margin-top:18px;border:1px solid #262626;border-radius:10px;padding:10px 12px;background:#0B0B0B;}"
+        "details{margin-top:18px;border:1px solid #6E6E6E;border-radius:10px;padding:10px 12px;background:#0B0B0B;}"
         "summary{cursor:pointer;font-size:14px;font-weight:600;color:#E99A3D;list-style:none;}"
         "summary::-webkit-details-marker{display:none;}"
         "summary::before{content:'▸ ';}"
@@ -366,7 +370,7 @@ static esp_err_t handle_get_root(httpd_req_t *req)
         "button{margin-top:18px;width:100%%;padding:12px;border:0;border-radius:8px;"
         "background:#E99A3D;color:#000;font-weight:700;font-size:15px;cursor:pointer;}"
         "button:disabled{opacity:.6;cursor:wait;}"
-        "</style></head><body><div class=\"wrap\">"
+        "</style></head><body><main class=\"wrap\">"
         "<h1>Programação Placa</h1>"
         "<p class=\"sub\">Configure o Wi-Fi e a conexão com o seu PC na rede local.</p>"
         "<div id=\"msg\" class=\"msg\" role=\"status\" aria-live=\"polite\"></div>"
@@ -434,7 +438,7 @@ static esp_err_t handle_get_root(httpd_req_t *req)
             "<input id=\"ha_token\" name=\"ha_token\" type=\"password\" maxlength=\"255\" placeholder=\"Deixe vazio para manter\">"
             "</details>"
             "<button id=\"btn\" type=\"submit\">Salvar</button>"
-            "</form></div>"
+            "</form></main>"
             "<script>"
             "(function(){"
             "var f=document.getElementById('f'),m=document.getElementById('msg'),"
@@ -701,15 +705,17 @@ static esp_err_t handle_post_save(httpd_req_t *req)
         "<!DOCTYPE html><html lang=\"pt-BR\"><head>"
         "<meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-        "<title>Programação Placa</title>"
+        "<title>Configurações salvas - Programação Placa</title>"
         "<style>"
         "body{margin:0;padding:24px;background:#000;color:#F3EEE6;font-family:system-ui,sans-serif;text-align:center;}"
+        "h1{font-size:20px;margin:0 0 8px;font-weight:700;}"
         "a{display:inline-block;margin-top:16px;padding:10px 18px;border-radius:8px;"
         "background:#E99A3D;color:#000;text-decoration:none;font-weight:700;}"
-        "</style></head><body>"
-        "<p>Configurações salvas na placa!</p>"
+        "a:focus-visible{outline:2px solid #E99A3D;outline-offset:2px;}"
+        "</style></head><body><main>"
+        "<h1>Configurações salvas na placa!</h1>"
         "<a href=\"/\">Voltar</a>"
-        "</body></html>";
+        "</main></body></html>";
 
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_send(req, resp_html, HTTPD_RESP_USE_STRLEN);
