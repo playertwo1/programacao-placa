@@ -86,15 +86,14 @@ def test_sala_e_navegacao():
     limpar(CAP_DIR)
     snap = lambda nome: f"snap capturas/programacao-e2e/{nome}.bmp"
     cmds = [
-        "esperar 2500",
-        snap("01_clawd_tela_cheia"),
-        "toque 240 455",               # toque fora do Clawd mostra a barra do topo
+        "esperar 1500",
+        snap("01_clawd_tela_cheia"),   # barra aparece por 5 s ao ligar
+        "esperar 4200",                # some sozinha depois de 5 s
+        snap("03_barra_sumiu"),
+        "toque 160 250",               # toque no Clawd: ele reage e revela a barra
         "esperar 400",
         snap("02_barra_visivel"),
-        "esperar 5600",                # some sozinha depois de 5 s
-        snap("03_barra_sumiu"),
-        "toque 160 250",               # toque no Clawd: ele reage
-        "esperar 500",
+        "esperar 200",
         snap("03b_reacao_toque"),
         "botao lateral",               # Programação não tem voz (D7)
         "esperar 300",
@@ -138,11 +137,11 @@ def test_sala_e_navegacao():
     pngs = convert_bmps(CAP_DIR)
     assert len(pngs) == 12, pngs
 
-    # Tela cheia: só o Clawd; o toque fora dele mostra a barra, que some depois.
+    # Tela cheia: o Clawd aparece com a barra visível ao ligar por 5 s, depois some e reaparece ao tocar no Clawd.
     assert acesos(CAP_DIR, "01_clawd_tela_cheia", CLAWD) > 2000, "o Clawd não apareceu"
-    assert acesos(CAP_DIR, "01_clawd_tela_cheia", TOPO) == 0, "a barra devia começar escondida"
-    assert acesos(CAP_DIR, "02_barra_visivel", TOPO) > 50, "o toque não mostrou a barra"
+    assert acesos(CAP_DIR, "01_clawd_tela_cheia", TOPO) > 50, "a barra devia aparecer por 5 s ao ligar"
     assert acesos(CAP_DIR, "03_barra_sumiu", TOPO) == 0, "a barra não sumiu"
+    assert acesos(CAP_DIR, "02_barra_visivel", TOPO) > 50, "o toque no Clawd não mostrou a barra"
     assert acesos(CAP_DIR, "06_ponta_direita", CLAWD) > 2000, "deslizar para a esquerda saiu do Clawd"
     grid = make_grid(CAP_DIR, pngs, 4, "_prancha_e2e.png")
     print(f"   OK: {len(pngs)} capturas ({grid})")

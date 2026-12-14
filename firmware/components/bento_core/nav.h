@@ -65,6 +65,7 @@ lv_obj_t *nav_dots_create(lv_obj_t *parent, nav_page_t p, bool on_light);
 typedef void (*nav_back_fn)(void);
 void nav_push_back(nav_back_fn fn);
 void nav_pop_back(nav_back_fn fn);   // remove a entrada mais recente igual a fn
+bool nav_back(void);                 // desempilha e chama a funcao de volta atual
 bool nav_in_detail(void);
 
 // Sobreposicoes que tomam a tela inteira e tem gestos proprios (P2, Conversa,

@@ -1590,13 +1590,10 @@ static lv_obj_t *rotulo_dots(lv_obj_t *pai, const lv_font_t *fonte, uint32_t cor
     return l;
 }
 
-// Título (24,31) 36 px, subtítulo (24,81) 20 px e divisor em y=114.
-static lv_obj_t *cabecalho_v2(lv_obj_t *pai, const char *titulo, const char *sub, uint32_t cor_sub)
+// Cabeçalho padrão v2: usa ui_header() compartilhado (com botão Voltar quando empilhado).
+static lv_obj_t *cabecalho_v2(lv_obj_t *pai, const char *titulo, const char *sub, uint32_t cor_sub, bool com_voltar)
 {
-    rotulo_dots(pai, &font_inter_36, COL_IVORY, titulo, 24, 31, 432);
-    lv_obj_t *s = rotulo_dots(pai, &font_inter_20, cor_sub, sub, 24, 81, 432);
-    ui_divider(pai, 24, 114, 432);
-    return s;
+    return ui_header(pai, titulo, sub, cor_sub, com_voltar);
 }
 
 static bool pedido_privado(const pedido_t *p) { return !p->aprovar && !p->pergunta[0]; }
@@ -1906,7 +1903,7 @@ static void renderizar_agentes(void)
         resumo_agentes(v, resumo, sizeof(resumo));
     }
     const char *titulo = filtro >= 0 ? NOME_AGENTE[filtro] : "Agentes";
-    cabecalho_v2(s_painel_agentes, titulo, resumo, COL_MUTED);
+    cabecalho_v2(s_painel_agentes, titulo, resumo, COL_MUTED, false);
     lv_obj_t *historico = ui_button(s_painel_agentes, 161, 52, 14, COL_SURFACE, COL_DIVIDER, 1,
                                     &font_inter_20, COL_IVORY, "Histórico", abrir_historico_agentes, NULL);
     lv_obj_set_pos(historico, 295, 25);
@@ -2054,7 +2051,7 @@ static void renderizar_detalhe_agente(void)
     s_det_sig = sig;
     lv_obj_clean(s_detalhe_agente);
     s_det_contagem = NULL;
-    cabecalho_v2(s_detalhe_agente, "Detalhe", sub, COL_MUTED);
+    cabecalho_v2(s_detalhe_agente, "Detalhe", sub, COL_MUTED, nav_in_detail());
     rotulo_dots(s_detalhe_agente, &font_inter_36, COL_IVORY, j->projeto[0] ? j->projeto : "Projeto", 24, 138, 432);
     lv_obj_set_pos(ui_label(s_detalhe_agente, &font_inter_24, cor_job(j),
                             NOME_AGENTE[j->provedor < AGENTES ? j->provedor : 0]), 24, 204);
@@ -2612,7 +2609,7 @@ static void renderizar_historico(void)
     lv_obj_clean(s_painel_historico);
     cabecalho_v2(s_painel_historico, "Histórico",
                  hist.disponivel && hist.antigo ? "Últimas 20 semanas · desatualizado" : "Últimas 20 semanas",
-                 COL_MUTED);
+                 COL_MUTED, nav_in_detail());
     aba_historico(false, !s_historico_codex);
     aba_historico(true, s_historico_codex);
 
@@ -2875,7 +2872,7 @@ static void desenhar_pedido(void)
         const char *titulo = privado ? "Pedido privado" : s_exibido.opcoes ? "Pergunta" : "Permissão";
         if (privado) snprintf(sub, sizeof(sub), "%s · Conteúdo oculto", nome);
         else if (so_pc) snprintf(sub, sizeof(sub), "%s · Aprovação no PC", nome);
-        cabecalho_v2(s_agent_panel, titulo, sub, COL_MUTED);
+        cabecalho_v2(s_agent_panel, titulo, sub, COL_MUTED, false);
         if (privado) {
             texto_corpo("Confira o pedido no PC.", 142);
         } else if (so_pc) {
@@ -2914,11 +2911,11 @@ static void desenhar_pedido(void)
             botao_pedido("Deixar no PC", 248, 361, 208, TERMINAL, COL_IVORY, NULL);
         }
     } else if (s_etapa == VENCIDO) {
-        cabecalho_v2(s_agent_panel, "Prazo encerrado", "Pedido vencido", COL_MUTED);
+        cabecalho_v2(s_agent_panel, "Prazo encerrado", "Pedido vencido", COL_MUTED, false);
         texto_corpo("Voltou para o terminal.", 142);
         botao_pedido("Fechar", 24, 376, 432, SEM_DECISAO, COL_IVORY, fechar_vencido);
     } else if (s_etapa == ENVIANDO) {
-        cabecalho_v2(s_agent_panel, "Enviando…", sub, COL_MUTED);
+        cabecalho_v2(s_agent_panel, "Enviando…", sub, COL_MUTED, false);
         texto_corpo("Aguardando a confirmação.", 142);
     } else {
         bool confira = (s_resultado < 0 || s_resultado == 2) && !s_previa_pedido;
@@ -2927,7 +2924,7 @@ static void desenhar_pedido(void)
         else if (s_decisao_ui == TERMINAL) strlcpy(titulo, "Deixado no PC", sizeof(titulo));
         else if (s_decisao_ui == PANICO) strlcpy(titulo, "Pedido negado", sizeof(titulo));
         else snprintf(titulo, sizeof(titulo), "Enviado ao %s", nome);
-        cabecalho_v2(s_agent_panel, titulo, confira ? "Resposta não confirmada" : "Decisão enviada", COL_MUTED);
+        cabecalho_v2(s_agent_panel, titulo, confira ? "Resposta não confirmada" : "Decisão enviada", COL_MUTED, false);
         texto_corpo("Voltando à tela anterior.", 142);
     }
 }
@@ -3126,7 +3123,7 @@ static void ao_pedir_revogar(lv_event_t *e)
     lv_obj_set_clickable(s_pair_conf, true);
     s_pair_conf_bloq = true;
     nav_block(true);
-    cabecalho_v2(s_pair_conf, "Revogar chave?", "Pareamento atual", COL_MUTED);
+    cabecalho_v2(s_pair_conf, "Revogar chave?", "Pareamento atual", COL_MUTED, false);
     lv_obj_t *corpo = ui_label(s_pair_conf, &font_inter_24, COL_IVORY,
                                "O Lumen e o celular perderão a conexão até lerem o novo QR.");
     lv_obj_set_size(corpo, 432, 110);
@@ -3172,7 +3169,7 @@ void hub_pair_ui_open(void)
     mqtt_link_room(s_pair_sala, sizeof(s_pair_sala));
     char sub[96];
     snprintf(sub, sizeof(sub), "Sala %s · %s", s_pair_sala, mqtt_link_state_text());
-    s_pair_state = cabecalho_v2(s_pair_panel, "Pareamento", sub, COL_MUTED);
+    s_pair_state = cabecalho_v2(s_pair_panel, "Pareamento", sub, COL_MUTED, nav_in_detail());
 
     if (mqtt_link_has_broker()) {
         char *pj = heap_caps_malloc(512, MALLOC_CAP_SPIRAM);

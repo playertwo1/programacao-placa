@@ -304,11 +304,8 @@ static lv_obj_t *nova_tela(const char *titulo, const char *resumo, lv_obj_t **re
     lv_obj_t *p = ui_panel_fullscreen(lv_layer_top());
     lv_obj_add_flag(p, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(p, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_pos(ui_label(p, &font_inter_36, COL_IVORY, titulo), 24, 31);
-    lv_obj_t *r = ui_label(p, &font_inter_20, COL_MUTED, resumo);
-    lv_obj_set_pos(r, 24, 81);
+    lv_obj_t *r = ui_header(p, titulo, resumo, COL_MUTED, true);
     if (resumo_lbl) *resumo_lbl = r;
-    ui_divider(p, 24, 114, 432);
     return p;
 }
 
@@ -711,10 +708,6 @@ static void open_con_panel(void)
 #else
     s_con_panel = nova_tela("Conexões", "", &s_con_lbl[0]);
 #endif
-    // O host do broker e longo: uma linha com reticencias, sem passar da borda.
-    lv_obj_set_width(s_con_lbl[0], 432);
-    lv_label_set_long_mode(s_con_lbl[0], LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_height(s_con_lbl[0], lv_font_get_line_height(&font_inter_20));
     nova_linha(s_con_panel, 134, "", "", &s_con_lbl[1], &s_con_lbl[4]);
     nova_linha(s_con_panel, 214, "", "", &s_con_lbl[2], &s_con_lbl[5]);
     nova_linha(s_con_panel, 294, "", "", &s_con_lbl[3], &s_con_lbl[6]);
