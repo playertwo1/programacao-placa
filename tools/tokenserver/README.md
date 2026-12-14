@@ -50,10 +50,7 @@ Sem `--once`, publica periodicamente a cada 300 s.
 | `POST /api/panic` | Recebe negação de pânico assinada (`verdict: "deny"`, HMAC-SHA256 sobre `panic\|deny\|<ts>`, janela de ±90 s) e nega qualquer pedido pendente ativo. |
 | `GET /v1/ping` / `GET /api/ping` | Healthcheck LAN para a placa e o app da bandeja; inclui estado de pareamento (`pairing.configured` e `pairing.source`, sem expor segredos) e status do OpenUsage. |
 | `GET /api/tokens` | Cota Claude e Codex (`5h` e `7d`, minutos até reset, flags `...Stale` e `updatedAt`). |
-| `GET /api/agents` | Estado legado de vez (`yourTurn`, `turnSeq`, `agent`, `project`, `pendingApproval`, `updatedAt`). |
 | `POST /api/agents/event` | Recebe eventos `stop`, `notify`, `permission` ou `clear`. |
-| `POST /api/agents/turn/dismiss` | Marca `yourTurn=false`. |
-| `POST /api/agents/decide` | Endpoint legado: aplica `{id, decision: "allow" \| "deny"}` em uso único dentro de 115 s (`409` se expirado ou repetido). |
 | `GET /api/agents/decision?id=<id>` | Consulta o status de uma decisão (`pending`, `allow`, `deny`, `terminal`, `expired`). |
 
 ## Chave de pareamento (HMAC)

@@ -41,9 +41,6 @@
 #include <string.h>
 #include <time.h>
 
-#if !defined(CONFIG_APP_TRABALHO) && !defined(CONFIG_APP_PROGRAMACAO)
-#include "ai.h"
-#endif
 #include "audio.h"
 #include "cJSON.h"
 #include "esp_attr.h"
@@ -67,7 +64,6 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lvgl.h"
-#include "mbedtls/base64.h"
 #include "net.h"
 #include "nav.h"
 #include "settings_ui.h"
@@ -78,7 +74,6 @@
 #define NVS_NS           "hub"
 #define DANGER_HOLD_MS   2000
 #define HTTP_SMALL_MAX   4096
-#define HTTP_VOICE_MAX   (96 * 1024)
 
 static const char *TAG = "hub";
 
@@ -1203,10 +1198,6 @@ static void hub_task(void *arg)
         enviar_decisao();
 
         if (!net_connected() || portal_active()) continue;
-#if !defined(CONFIG_APP_TRABALHO) && !defined(CONFIG_APP_PROGRAMACAO)
-        ai_state_t ast = ai_state();
-        if (ast == AI_TRANSCRIBING || ast == AI_THINKING || ast == AI_SPEAKING) continue;
-#endif
 
         int64_t now = esp_timer_get_time();
         bool mqtt = mqtt_assumiu();
@@ -1328,104 +1319,6 @@ const char *hub_bridge_mode_label(void)
 {
     if (s_bridge_mode == HUB_BRIDGE_LAN) return "Lumen LAN";
     return "Sozinha";
-}
-
-static bool play_wav_from_b64(const char *wav_b64, int fallback_sr)
-{
-    if (!wav_b64 || !wav_b64[0]) return false;
-    size_t blen = strlen(wav_b64);
-    size_t max_raw = (blen * 3) / 4 + 16;
-    uint8_t *raw = heap_caps_malloc(max_raw, MALLOC_CAP_SPIRAM);
-    if (!raw) return false;
-    size_t raw_len = 0;
-    int rc = mbedtls_base64_decode(raw, max_raw, &raw_len,
-                                   (const unsigned char *)wav_b64, blen);
-    if (rc != 0 || raw_len <= 44) {
-        free(raw);
-        return false;
-    }
-    int sr = fallback_sr > 0 ? fallback_sr : 22050;
-    int offset = 0;
-    if (memcmp(raw, "RIFF", 4) == 0 && memcmp(raw + 8, "WAVE", 4) == 0) {
-        uint32_t hdr_sr = (uint32_t)raw[24] | ((uint32_t)raw[25] << 8) |
-                          ((uint32_t)raw[26] << 16) | ((uint32_t)raw[27] << 24);
-        if (hdr_sr >= 8000 && hdr_sr <= 48000) sr = (int)hdr_sr;
-        offset = 44;
-    }
-    int samples = (int)((raw_len - (size_t)offset) / 2);
-    bool played = audio_play_pcm16((const int16_t *)(raw + offset), samples, sr);
-    free(raw);
-    return played;
-}
-
-static bool bridge_voice_request(const char *ctype, const char *body, int body_len,
-                                 char *out_heard, size_t hl,
-                                 char *out_ans, size_t al)
-{
-    if (s_bridge_mode != HUB_BRIDGE_LAN) return false;
-    char b_url[128], b_key[80];
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    strlcpy(b_url, s_bridge_url, sizeof(b_url));
-    strlcpy(b_key, s_bridge_key, sizeof(b_key));  // chave antiga (legado), se houver
-    xSemaphoreGive(s_lock);
-    if (!b_url[0]) return false;
-    if (!b_key[0]) {
-        char rk[72];
-        mqtt_link_key(rk, sizeof(rk));
-        sm_hmac_hex(rk, "voice", b_key);  // 65 bytes cabem em b_key[80]
-        if (!b_key[0]) return false;
-    }
-
-    char url[160];
-    snprintf(url, sizeof(url), "%s/v1/voice", b_url);
-    char *resp = NULL;
-    int st = http_request_psram(url, HTTP_METHOD_POST, b_key, ctype,
-                            body, body_len, 12000, &resp, HTTP_VOICE_MAX);
-    if (st != 200 || !resp) {
-        free(resp);
-        s_bridge_mode = HUB_BRIDGE_ALONE;
-        return false;
-    }
-
-    cJSON *j = cJSON_Parse(resp);
-    free(resp);
-    if (!j) return false;
-    bool ok = cJSON_IsTrue(cJSON_GetObjectItem(j, "ok"));
-    const char *hd = cJSON_GetStringValue(cJSON_GetObjectItem(j, "heard"));
-    const char *an = cJSON_GetStringValue(cJSON_GetObjectItem(j, "answer"));
-    const char *wb = cJSON_GetStringValue(cJSON_GetObjectItem(j, "wav_b64"));
-    cJSON *sr_j = cJSON_GetObjectItem(j, "sample_rate");
-    int sr = cJSON_IsNumber(sr_j) ? sr_j->valueint : 22050;
-    if (ok && an && an[0]) {
-        if (out_heard && hl && hd && hd[0]) strlcpy(out_heard, hd, hl);
-        if (out_ans && al) strlcpy(out_ans, an, al);
-        if (wb && wb[0]) play_wav_from_b64(wb, sr);
-        cJSON_Delete(j);
-        return true;
-    }
-    cJSON_Delete(j);
-    return false;
-}
-
-bool hub_bridge_ask_wav(const uint8_t *wav, int wav_len,
-                        char *out_heard, size_t hl,
-                        char *out_ans, size_t al)
-{
-    return wav && wav_len > 44 &&
-           bridge_voice_request("audio/wav", (const char *)wav, wav_len, out_heard, hl, out_ans, al);
-}
-
-bool hub_bridge_ask_text(const char *prompt, char *out_ans, size_t al)
-{
-    if (!prompt || !prompt[0]) return false;
-    cJSON *req = cJSON_CreateObject();
-    cJSON_AddStringToObject(req, "text", prompt);
-    char *body = cJSON_PrintUnformatted(req);
-    cJSON_Delete(req);
-    if (!body) return false;
-    bool ok = bridge_voice_request("application/json", body, (int)strlen(body), NULL, 0, out_ans, al);
-    free(body);
-    return ok;
 }
 
 bool hub_usage_snapshot(hub_usage_t *out)
@@ -1744,19 +1637,11 @@ static lv_obj_t *envoltorio_linha(lv_obj_t *lista, int altura)
     return w;
 }
 
-#ifdef CONFIG_APP_PROGRAMACAO
 #define HUB_PRESSED_BG  0x302638
 #define HUB_SLOT_VAZIO  0x302638
 #define HUB_SEM_USO_BG  0x141318
 #define HUB_ATTN_BG     0x24232A
 #define HUB_ATTN_BORDA  COL_AMBER
-#else
-#define HUB_PRESSED_BG  0x2C2A27
-#define HUB_SLOT_VAZIO  0x2B2A28
-#define HUB_SEM_USO_BG  0x141413
-#define HUB_ATTN_BG     0x21190F
-#define HUB_ATTN_BORDA  0x604622
-#endif
 
 static lv_obj_t *cartao_base(lv_obj_t *pai, int y, int altura, uint32_t fundo, uint32_t borda, lv_event_cb_t cb, void *dados)
 {
@@ -2970,7 +2855,7 @@ void hub_needs_you_preview(unsigned modo)
 {
     pedido_t pedido = {
         .vence = time(NULL) + 118, .codex = modo == 1, .aprovar = modo != 2 && modo != 3,
-        .opcoes = modo == 0 ? 2 : 0, .projeto = "Segunda Mente",
+        .opcoes = modo == 0 ? 2 : 0, .projeto = "Programação",
         .hold_ms = modo == 4 ? DANGER_HOLD_MS : 0,
     };
     strlcpy(pedido.titulo, modo == 0 ? "Autenticação" : "Permissão de execução", sizeof(pedido.titulo));
@@ -3187,11 +3072,7 @@ void hub_pair_ui_open(void)
     char *pj = heap_caps_malloc(512, MALLOC_CAP_SPIRAM);
     if (pj && mqtt_link_get_pair_json(pj, 512)) {
         lv_obj_t *qr = lv_qrcode_create(s_pair_panel);
-#ifdef CONFIG_APP_PROGRAMACAO
         lv_qrcode_set_size(qr, 208);
-#else
-        lv_qrcode_set_size(qr, 232);
-#endif
         lv_qrcode_set_dark_color(qr, lv_color_black());
         lv_qrcode_set_light_color(qr, lv_color_hex(COL_IVORY));
         lv_qrcode_update(qr, pj, strlen(pj));
@@ -3210,14 +3091,10 @@ void hub_pair_ui_open(void)
             strlcpy(dica_txt, "Leia no PC ou celular", sizeof(dica_txt));
         }
         lv_obj_t *dica = ui_label(s_pair_panel, &font_inter_20, COL_MUTED, dica_txt);
-#ifdef CONFIG_APP_PROGRAMACAO
         lv_obj_align(dica, LV_ALIGN_TOP_MID, 0, 336);
         lv_obj_t *portal_dica = ui_label(s_pair_panel, &font_inter_20, COL_MUTED,
                                          "Portal: Wi-Fi > Configurar pelo celular");
         lv_obj_align(portal_dica, LV_ALIGN_TOP_MID, 0, 364);
-#else
-        lv_obj_align(dica, LV_ALIGN_TOP_MID, 0, 364);
-#endif
     } else {
         lv_obj_t *h = ui_label(s_pair_panel, &font_inter_24, COL_MUTED,
                                "Abra o portal em Wi-Fi > Configurar pelo celular");
@@ -3331,41 +3208,6 @@ static esp_err_t h_ping(httpd_req_t *r)
     return ESP_OK;
 }
 
-static esp_err_t h_voice(httpd_req_t *r)
-{
-    char *b = heap_caps_malloc(512, MALLOC_CAP_SPIRAM);
-    if (b) { httpd_req_recv(r, b, 511); free(b); }
-
-    // Gera WAV PCM16 22050 Hz de 80 ms na PSRAM para testar audio_play_pcm16().
-    const int ns = 1764;
-    size_t wlen = 44 + (size_t)ns * 2;
-    uint8_t *w = heap_caps_malloc(wlen, MALLOC_CAP_SPIRAM);
-    char *b64 = heap_caps_malloc(8192, MALLOC_CAP_SPIRAM);
-    char *resp = heap_caps_malloc(9000, MALLOC_CAP_SPIRAM);
-    if (!w || !b64 || !resp) {
-        free(w); free(b64); free(resp);
-        httpd_resp_send_err(r, HTTPD_500_INTERNAL_SERVER_ERROR, "mem");
-        return ESP_OK;
-    }
-    uint32_t data = (uint32_t)(ns * 2);
-    memcpy(w, "RIFF", 4); *(uint32_t *)(w + 4) = 36 + data; memcpy(w + 8, "WAVEfmt ", 8);
-    *(uint32_t *)(w + 16) = 16; *(uint16_t *)(w + 20) = 1; *(uint16_t *)(w + 22) = 1;
-    *(uint32_t *)(w + 24) = 22050; *(uint32_t *)(w + 28) = 44100;
-    *(uint16_t *)(w + 32) = 2; *(uint16_t *)(w + 34) = 16;
-    memcpy(w + 36, "data", 4); *(uint32_t *)(w + 40) = data;
-    int16_t *pcm = (int16_t *)(w + 44);
-    for (int i = 0; i < ns; i++) pcm[i] = (int16_t)(9000 * sinf(2.0f * (float)M_PI * 880.0f * i / 22050.0f));
-    size_t olen = 0;
-    mbedtls_base64_encode((unsigned char *)b64, 8192, &olen, w, wlen);
-    free(w);
-    snprintf(resp, 9000, "{\"ok\":true,\"heard\":\"oi\",\"answer\":\"Resposta Lumen\",\"sample_rate\":22050,\"wav_b64\":\"%s\"}", b64);
-    free(b64);
-    httpd_resp_set_type(r, "application/json");
-    httpd_resp_sendstr(r, resp);
-    free(resp);
-    return ESP_OK;
-}
-
 bool hub_run_self_test(char *report, size_t len)
 {
     if (portal_active()) {
@@ -3386,7 +3228,6 @@ bool hub_run_self_test(char *report, size_t len)
         {"/api/tokens", HTTP_GET, h_tokens, NULL},
         {"/v1/agenda", HTTP_GET, h_agenda, NULL},
         {"/v1/ping", HTTP_GET, h_ping, NULL},
-        {"/v1/voice", HTTP_POST, h_voice, NULL},
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
         httpd_register_uri_handler(s_test_srv, &uris[i]);
@@ -3420,9 +3261,6 @@ bool hub_run_self_test(char *report, size_t len)
     char abuf[96] = "";
     hub_agenda_idle(abuf, sizeof(abuf));
 
-    char vans[128] = "";
-    bool voice_ok = hub_bridge_ask_text("Oi", vans, sizeof(vans)) && strstr(vans, "Lumen") != NULL;
-
     httpd_stop(s_test_srv);
     s_test_srv = NULL;
 
@@ -3430,7 +3268,6 @@ bool hub_run_self_test(char *report, size_t len)
     hub_usage_t us_off;
     hub_usage_snapshot(&us_off);
     bool off_ok = !us_off.online;
-    bool fb_ok = !hub_bridge_ask_text("Oi", vans, sizeof(vans));
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
     strlcpy(s_usage_url, prev_u, sizeof(s_usage_url));
@@ -3445,10 +3282,9 @@ bool hub_run_self_test(char *report, size_t len)
     xSemaphoreGive(s_lock);
 
     snprintf(report, len,
-             "gate=%d ping=%d usage=%d agenda=%d hmac=%d voice=%d off=%d fb=%d bridge=%s",
+             "gate=%d ping=%d usage=%d agenda=%d hmac=%d off=%d",
              gate_ok ? 1 : 0, ping_ok ? 1 : 0, (us.claude_5h_pct == 42 && us.codex_wk_pct == 70) ? 1 : 0,
-             strstr(abuf, "15:30") != NULL ? 1 : 0, hmac_ok ? 1 : 0,
-             voice_ok ? 1 : 0, off_ok ? 1 : 0, fb_ok ? 1 : 0, vans);
-    return gate_ok && ping_ok && (us.claude_5h_pct == 42) && hmac_ok && voice_ok && off_ok && fb_ok;
+             strstr(abuf, "15:30") != NULL ? 1 : 0, hmac_ok ? 1 : 0, off_ok ? 1 : 0);
+    return gate_ok && ping_ok && (us.claude_5h_pct == 42) && hmac_ok && off_ok;
 }
 #endif

@@ -75,18 +75,8 @@ static const esp_partition_t *resolver_alvo(troca_alvo_t pedido, char *em_uso, s
                                             size_t np, const char **prod_alt)
 {
     if (prod_alt) *prod_alt = NULL;
-#ifdef CONFIG_APP_TRABALHO
-    snprintf(em_uso, ne, "Trabalho");
-    if (pedido == TROCA_ALVO_PADRAO) pedido = TROCA_ALVO_PROGRAMACAO;
-#elif defined(CONFIG_APP_PROGRAMACAO)
     snprintf(em_uso, ne, "Programação");
     if (pedido == TROCA_ALVO_PADRAO) pedido = TROCA_ALVO_TRABALHO;
-#else
-    snprintf(em_uso, ne, "Legado");
-    snprintf(alvo_nome, na, "Outro firmware");
-    if (np) prod_esperado[0] = '\0';
-    return NULL;
-#endif
     switch (pedido) {
     case TROCA_ALVO_TRABALHO:
         snprintf(alvo_nome, na, "Trabalho");

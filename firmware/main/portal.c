@@ -12,13 +12,8 @@
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "extras.h"
-#ifndef CONFIG_APP_TRABALHO
 #include "hub.h"
 #include "mqtt_link.h"
-#endif
-#ifndef CONFIG_APP_PROGRAMACAO
-#include "orbit.h"
-#endif
 #include "net.h"
 #include "sdkconfig.h"
 #include "weather.h"
@@ -300,11 +295,7 @@ static esp_err_t handle_get_status(httpd_req_t *req)
     net_ip(ip, sizeof(ip));
     json_escape(ssid, ssid_esc, sizeof(ssid_esc));
     json_escape(ip, ip_esc, sizeof(ip_esc));
-#ifndef CONFIG_APP_TRABALHO
     json_escape(hub_bridge_mode_label(), mode_esc, sizeof(mode_esc));
-#else
-    json_escape("none", mode_esc, sizeof(mode_esc));
-#endif
 
     char buf[256];
     snprintf(buf, sizeof(buf),
@@ -325,14 +316,6 @@ static esp_err_t handle_get_root(httpd_req_t *req)
     char ha_url[128] = {0}, ha_esc[256] = {0};
     net_ssid(ssid, sizeof(ssid));
     html_escape(ssid, ssid_esc, sizeof(ssid_esc));
-#ifndef CONFIG_APP_PROGRAMACAO
-    char city[64] = {0}, city_esc[192] = {0};
-    char o_url[128] = {0}, o_esc[256] = {0};
-    weather_get_city(city, sizeof(city));
-    html_escape(city, city_esc, sizeof(city_esc));
-    orbit_obter_url(o_url, sizeof(o_url));
-    html_escape(o_url, o_esc, sizeof(o_esc));
-#endif
     extras_get_ha_url(ha_url, sizeof(ha_url));
     html_escape(ha_url, ha_esc, sizeof(ha_esc));
 
@@ -340,7 +323,6 @@ static esp_err_t handle_get_root(httpd_req_t *req)
     const char *wifi_saved = net_configured() ? badge_saved : "";
     const char *ha_saved = extras_has_ha_token() ? badge_saved : "";
 
-#ifndef CONFIG_APP_TRABALHO
     char u_url[128] = {0}, b_url[128] = {0}, r_url[128] = {0};
     char u_esc[256] = {0}, b_esc[256] = {0}, r_esc[256] = {0};
     char m_uri[128] = {0}, m_user[64] = {0}, m_uri_esc[256] = {0}, m_user_esc[128] = {0};
@@ -353,7 +335,6 @@ static esp_err_t handle_get_root(httpd_req_t *req)
     html_escape(m_user, m_user_esc, sizeof(m_user_esc));
     const char *relay_saved = hub_has_relay_key() ? badge_saved : "";
     const char *mqtt_saved = mqtt_link_has_pass() ? badge_saved : "";
-#endif
 
     char *html = heap_caps_malloc(PORTAL_HTML_BUF_SIZE, MALLOC_CAP_SPIRAM);
     if (!html) {
@@ -418,7 +399,6 @@ static esp_err_t handle_get_root(httpd_req_t *req)
         "<input id=\"pass\" name=\"pass\" type=\"password\" maxlength=\"64\" placeholder=\"Deixe vazio para manter\">",
         ssid_esc, wifi_saved);
 
-#ifndef CONFIG_APP_TRABALHO
     if (n > 0 && n < PORTAL_HTML_BUF_SIZE) {
         n += snprintf(
             html + n, (size_t)(PORTAL_HTML_BUF_SIZE - n),
@@ -438,27 +418,12 @@ static esp_err_t handle_get_root(httpd_req_t *req)
             "</div>",
             u_esc, b_esc);
     }
-#endif
-#ifndef CONFIG_APP_PROGRAMACAO
-    if (n > 0 && n < PORTAL_HTML_BUF_SIZE) {
-        n += snprintf(
-            html + n, (size_t)(PORTAL_HTML_BUF_SIZE - n),
-            "<label for=\"orbit_url\">Orbit no notebook</label>"
-            "<input id=\"orbit_url\" name=\"orbit_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://192.168.1.10:8090\">"
-            "<label for=\"orbit_key\">Chave do Orbit</label>"
-            "<input id=\"orbit_key\" name=\"orbit_key\" type=\"password\" maxlength=\"95\" placeholder=\"Deixe vazio para manter\">"
-            "<label for=\"city\">Cidade do clima</label>"
-            "<input id=\"city\" name=\"city\" maxlength=\"63\" value=\"%s\">",
-            o_esc, city_esc);
-    }
-#endif
     if (n > 0 && n < PORTAL_HTML_BUF_SIZE) {
         n += snprintf(
             html + n, (size_t)(PORTAL_HTML_BUF_SIZE - n),
             "</section>"
             "<details id=\"adv\"><summary>Integrações opcionais</summary>");
     }
-#ifndef CONFIG_APP_TRABALHO
     if (n > 0 && n < PORTAL_HTML_BUF_SIZE) {
         n += snprintf(
             html + n, (size_t)(PORTAL_HTML_BUF_SIZE - n),
@@ -474,7 +439,6 @@ static esp_err_t handle_get_root(httpd_req_t *req)
             "<input id=\"mqtt_pass\" name=\"mqtt_pass\" type=\"password\" maxlength=\"95\" placeholder=\"Deixe vazio para manter\">",
             r_esc, relay_saved, m_uri_esc, m_user_esc, mqtt_saved);
     }
-#endif
     if (n > 0 && n < PORTAL_HTML_BUF_SIZE) {
         n += snprintf(
             html + n, (size_t)(PORTAL_HTML_BUF_SIZE - n),
@@ -519,7 +483,6 @@ static esp_err_t handle_get_root(httpd_req_t *req)
             "var cs=["
             "['usage_url',0,'Tokenserver: use https:// ou http:// só com endereço da rede local'],"
             "['bridge_url',0,'Ponte Lumen: use https:// ou http:// só com endereço da rede local'],"
-            "['orbit_url',0,'Orbit: use https:// ou http:// só com endereço da rede local'],"
             "['relay_url',2,'Relay precisa começar com https://'],"
             "['mqtt_uri',1,'Servidor MQTT precisa começar com mqtts://'],"
             "['ha_url',0,'Home Assistant: use https:// ou http:// só com endereço da rede local']"
@@ -671,9 +634,6 @@ static esp_err_t handle_post_save(httpd_req_t *req)
         char b_url[128];
         char r_url[128];
         char r_key[128];
-        char o_url[128];
-        char o_key[96];
-        char c_o_url[128];
         char ha_url[128];
         char ha_tok[256];
         char code[16];
@@ -690,7 +650,7 @@ static esp_err_t handle_post_save(httpd_req_t *req)
         return ESP_OK;
     }
 
-    bool has_hub_fields = false, has_ha_fields = false, has_mqtt = false, has_orbit = false;
+    bool has_hub_fields = false, has_ha_fields = false, has_mqtt = false;
     char *saveptr = NULL;
     for (char *pair = strtok_r(body, "&", &saveptr);
          pair != NULL;
@@ -711,8 +671,6 @@ static esp_err_t handle_post_save(httpd_req_t *req)
         else if (strcmp(key, "mqtt_pass") == 0) strlcpy(campos->m_pass, val, sizeof(campos->m_pass));
         else if (strcmp(key, "usage_url") == 0) { strlcpy(campos->u_url, val, sizeof(campos->u_url)); has_hub_fields = true; }
         else if (strcmp(key, "bridge_url") == 0) { strlcpy(campos->b_url, val, sizeof(campos->b_url)); has_hub_fields = true; }
-        else if (strcmp(key, "orbit_url") == 0) { strlcpy(campos->o_url, val, sizeof(campos->o_url)); has_orbit = true; }
-        else if (strcmp(key, "orbit_key") == 0) { strlcpy(campos->o_key, val, sizeof(campos->o_key)); has_orbit = true; }
         else if (strcmp(key, "relay_url") == 0) { strlcpy(campos->r_url, val, sizeof(campos->r_url)); has_hub_fields = true; }
         else if (strcmp(key, "relay_key") == 0) { strlcpy(campos->r_key, val, sizeof(campos->r_key)); has_hub_fields = true; }
         else if (strcmp(key, "ha_url") == 0) { strlcpy(campos->ha_url, val, sizeof(campos->ha_url)); has_ha_fields = true; }
@@ -738,17 +696,11 @@ static esp_err_t handle_post_save(httpd_req_t *req)
 
     // So valida o que mudou: valores antigos ja guardados nao travam o salvar.
     extras_get_ha_url(campos->c_ha_url, sizeof(campos->c_ha_url));
-#ifndef CONFIG_APP_PROGRAMACAO
-    orbit_obter_url(campos->c_o_url, sizeof(campos->c_o_url));
-#endif
-#ifndef CONFIG_APP_TRABALHO
     mqtt_link_get_broker(campos->c_m_uri, sizeof(campos->c_m_uri), NULL, 0);
     hub_get_urls(campos->c_u_url, sizeof(campos->c_u_url), campos->c_b_url, sizeof(campos->c_b_url),
                  campos->c_r_url, sizeof(campos->c_r_url));
-#endif
     const char *bad = NULL;
     const char *bad_field = "";
-#ifndef CONFIG_APP_TRABALHO
     if (strcmp(campos->m_uri, campos->c_m_uri) && !url_valida(campos->m_uri, 1)) {
         bad = "Servidor MQTT precisa começar com mqtts://";
         bad_field = "mqtt_uri";
@@ -761,15 +713,7 @@ static esp_err_t handle_post_save(httpd_req_t *req)
     } else if (strcmp(campos->u_url, campos->c_u_url) && !url_valida(campos->u_url, 0)) {
         bad = "Tokenserver: use https:// ou http:// só com endereço da rede local";
         bad_field = "usage_url";
-    } else
-#endif
-#ifndef CONFIG_APP_PROGRAMACAO
-    if (strcmp(campos->o_url, campos->c_o_url) && campos->o_url[0] && !url_valida(campos->o_url, 0)) {
-        bad = "Orbit: use https:// ou http:// só com endereço da rede local";
-        bad_field = "orbit_url";
-    } else
-#endif
-    if (strcmp(campos->ha_url, campos->c_ha_url) && !url_valida(campos->ha_url, 0)) {
+    } else if (strcmp(campos->ha_url, campos->c_ha_url) && !url_valida(campos->ha_url, 0)) {
         bad = "Home Assistant: use https:// ou http:// só com endereço da rede local";
         bad_field = "ha_url";
     }
@@ -781,20 +725,10 @@ static esp_err_t handle_post_save(httpd_req_t *req)
     }
 
     if (campos->city[0]) weather_request_city(campos->city);
-#ifndef CONFIG_APP_TRABALHO
     if (has_mqtt) mqtt_link_set_broker(campos->m_uri[0] ? campos->m_uri : NULL, campos->m_user, campos->m_pass);  // uri/senha vazias mantem as atuais
     if (has_hub_fields) {
         hub_set_urls(campos->u_url, campos->b_url, campos->r_url, campos->r_key[0] ? campos->r_key : NULL);
     }
-#else
-    (void)has_mqtt;
-    (void)has_hub_fields;
-#endif
-#ifndef CONFIG_APP_PROGRAMACAO
-    if (has_orbit) orbit_definir_acesso(campos->o_url, campos->o_key[0] ? campos->o_key : NULL);
-#else
-    (void)has_orbit;
-#endif
     if (has_ha_fields) {
         extras_set_ha(campos->ha_url, campos->ha_tok[0] ? campos->ha_tok : NULL);
     }
@@ -853,7 +787,6 @@ static esp_err_t handle_post_save(httpd_req_t *req)
     return ESP_OK;
 }
 
-#ifndef CONFIG_APP_TRABALHO
 static esp_err_t handle_post_pairing_key(httpd_req_t *req)
 {
     s_last_req_us = esp_timer_get_time();
@@ -933,7 +866,6 @@ static esp_err_t handle_post_pairing_key(httpd_req_t *req)
     send_json_resp(req, "200 OK", resp);
     return ESP_OK;
 }
-#endif
 
 bool portal_start(bool with_softap)
 {
@@ -980,14 +912,12 @@ bool portal_start(bool with_softap)
     httpd_register_uri_handler(s_srv, &get_root);
     httpd_register_uri_handler(s_srv, &post_save);
     httpd_register_uri_handler(s_srv, &get_status);
-#ifndef CONFIG_APP_TRABALHO
     const httpd_uri_t post_pairing_key = {
         .uri = "/pairing-key",
         .method = HTTP_POST,
         .handler = handle_post_pairing_key,
     };
     httpd_register_uri_handler(s_srv, &post_pairing_key);
-#endif
 
     if (s_idle_tmr) esp_timer_start_periodic(s_idle_tmr, 10 * 1000000);
     ESP_LOGI(TAG, "portal ativo (softap=%d)", with_softap ? 1 : 0);

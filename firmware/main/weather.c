@@ -5,9 +5,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if !defined(CONFIG_APP_TRABALHO) && !defined(CONFIG_APP_PROGRAMACAO)
-#include "ai.h"
-#endif
 #include "cJSON.h"
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
@@ -161,15 +158,7 @@ static void nvs_load(void)
 
 static bool ai_is_idle(void)
 {
-#if !defined(CONFIG_APP_TRABALHO) && !defined(CONFIG_APP_PROGRAMACAO)
-    ai_state_t st = ai_state();
-    return st != AI_TRANSCRIBING &&
-           st != AI_THINKING &&
-           st != AI_SPEAKING &&
-           !ai_memory_busy();
-#else
     return true;
-#endif
 }
 
 static void wait_net_and_ai_idle(void)
