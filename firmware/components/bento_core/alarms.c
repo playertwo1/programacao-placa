@@ -1261,9 +1261,6 @@ static void render_list(void)
     }
 
     make_btn(128, 354, 224, "Novo alarme", COL_IVORY, on_new_btn, NULL);
-#ifndef CONFIG_APP_PROGRAMACAO
-    nav_dots_create(s_panel, NAV_ALARMES, false);
-#endif
 }
 
 static void render_detail(const alarm_item_t *a, bool confirm)

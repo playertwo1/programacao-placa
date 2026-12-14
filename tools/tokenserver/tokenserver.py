@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import math
 import os
@@ -550,44 +551,26 @@ def load_pairing_key(key_file: Path | None = None) -> str:
 
 
 class AgentState:
-    """Thread-safe state for V8 agent turn alerts and single-use permission approvals."""
+    """Thread-safe state for single-use v2 permission approvals."""
 
     def __init__(self, approval_ttl_sec: float = APPROVAL_TTL_SEC) -> None:
         self._lock = threading.Lock()
         self._approval_ttl_sec = float(approval_ttl_sec)
-        self._your_turn = False
-        self._turn_seq = 0
         self._agent = ""
         self._project = ""
-        self._pending: dict[str, object] | None = None
         self._pending_v2: dict[str, object] | None = None
         self._pending_mono: float = 0.0
         self._decisions: dict[str, tuple[str, float]] = {}
 
     def _prune_locked(self, now_mono: float) -> None:
-        if self._pending is not None and (now_mono - self._pending_mono) >= self._approval_ttl_sec:
-            req_id = str(self._pending["id"])
+        if self._pending_v2 is not None and (now_mono - self._pending_mono) >= self._approval_ttl_sec:
+            req_id = str(self._pending_v2["request_id"])
             self._decisions[req_id] = ("expired", now_mono)
-            self._pending = None
             self._pending_v2 = None
         cutoff = now_mono - 600.0
         stale_ids = [k for k, (_, ts) in self._decisions.items() if ts < cutoff]
         for k in stale_ids:
             del self._decisions[k]
-
-    def get_snapshot(self) -> dict[str, object]:
-        now_mono = time.monotonic()
-        now_epoch = int(time.time())
-        with self._lock:
-            self._prune_locked(now_mono)
-            return {
-                "yourTurn": self._your_turn,
-                "turnSeq": self._turn_seq,
-                "agent": self._agent,
-                "project": self._project,
-                "pendingApproval": dict(self._pending) if self._pending is not None else None,
-                "updatedAt": now_epoch,
-            }
 
     def get_pending_v2(self) -> dict[str, object] | None:
         now_mono = time.monotonic()
@@ -613,24 +596,16 @@ class AgentState:
             if project:
                 self._project = project
 
-            if event in ("stop", "notify"):
-                self._your_turn = True
-                self._turn_seq += 1
-                return 200, {
-                    "ok": True,
-                    "yourTurn": self._your_turn,
-                    "turnSeq": self._turn_seq,
-                    "agent": self._agent,
-                    "project": self._project,
-                }
+            if event in ("stop", "notify", "clear"):
+                return 200, {"ok": True}
 
             if event == "permission":
                 tool = str(body.get("tool") or "").strip()
                 command = str(body.get("command") or "")
                 req_id = str(body.get("id") or "").strip() or uuid.uuid4().hex
 
-                if self._pending is not None:
-                    prev_id = str(self._pending["id"])
+                if self._pending_v2 is not None:
+                    prev_id = str(self._pending_v2["request_id"])
                     if prev_id != req_id:
                         self._decisions[prev_id] = ("expired", now_mono)
 
@@ -694,53 +669,16 @@ class AgentState:
                 pending_v2 = dict(view_fields)
                 pending_v2["view_sha256"] = view_sha256
 
-                approval = {
-                    "id": req_id,
-                    "agent": agent or self._agent,
-                    "tool": tool,
-                    "command": command,
-                    "dangerous": dangerous,
-                    "createdAt": now_epoch,
-                }
-                self._pending = approval
                 self._pending_v2 = pending_v2
                 self._pending_mono = now_mono
                 self._decisions[req_id] = ("pending", now_mono)
                 return 200, {
                     "ok": True,
                     "id": req_id,
-                    "pendingApproval": dict(approval),
                     "pending": dict(pending_v2),
                 }
 
-            if event == "clear":
-                self._your_turn = False
-                return 200, {"ok": True, "yourTurn": False, "turnSeq": self._turn_seq}
-
             return 400, {"ok": False, "error": "unknown event"}
-
-    def dismiss_turn(self) -> dict[str, object]:
-        with self._lock:
-            self._your_turn = False
-            return {"ok": True, "yourTurn": False, "turnSeq": self._turn_seq}
-
-    def decide(self, body: dict) -> tuple[int, dict[str, object]]:
-        if not isinstance(body, dict):
-            return 400, {"ok": False, "error": "invalid json"}
-        req_id = str(body.get("id") or "").strip()
-        decision = str(body.get("decision") or "").strip().lower()
-        if not req_id or decision not in ("allow", "deny"):
-            return 400, {"ok": False, "error": "invalid id or decision"}
-
-        now_mono = time.monotonic()
-        with self._lock:
-            self._prune_locked(now_mono)
-            if self._pending is None or self._pending.get("id") != req_id:
-                return 409, {"ok": False, "error": "expired or unknown id"}
-            self._pending = None
-            self._pending_v2 = None
-            self._decisions[req_id] = (decision, now_mono)
-            return 200, {"ok": True, "id": req_id, "decision": decision}
 
     def resolve_interaction(
         self,
@@ -761,7 +699,7 @@ class AgentState:
         now_mono = time.monotonic()
         with self._lock:
             self._prune_locked(now_mono)
-            if self._pending is None or self._pending_v2 is None or self._pending.get("id") != request_id:
+            if self._pending_v2 is None or self._pending_v2.get("request_id") != request_id:
                 return 409, {"ok": False, "error": "expired, resolved, or unknown request_id"}
             if self._pending_v2.get("provider") != provider:
                 return 403, {"ok": False, "error": "provider mismatch"}
@@ -771,7 +709,6 @@ class AgentState:
             if verdict == "approve" and not bool(self._pending_v2.get("can_approve")):
                 return 403, {"ok": False, "error": "approval not allowed for this request"}
 
-            self._pending = None
             self._pending_v2 = None
             self._decisions[request_id] = (mapped, now_mono)
             return 200, {"ok": True, "id": request_id, "verdict": verdict, "decision": mapped}
@@ -780,9 +717,8 @@ class AgentState:
         now_mono = time.monotonic()
         with self._lock:
             self._prune_locked(now_mono)
-            if self._pending is not None:
-                req_id = str(self._pending["id"])
-                self._pending = None
+            if self._pending_v2 is not None:
+                req_id = str(self._pending_v2["request_id"])
                 self._pending_v2 = None
                 self._decisions[req_id] = ("deny", now_mono)
                 return 200, {"ok": True, "denied": True, "id": req_id}
@@ -795,12 +731,27 @@ class AgentState:
         now_mono = time.monotonic()
         with self._lock:
             self._prune_locked(now_mono)
-            if self._pending is not None and self._pending.get("id") == clean_id:
+            if self._pending_v2 is not None and self._pending_v2.get("request_id") == clean_id:
                 status = "pending"
             else:
                 entry = self._decisions.get(clean_id)
                 status = entry[0] if entry is not None else "expired"
             return 200, {"id": clean_id, "decision": status, "status": status}
+
+
+def is_loopback_peer(client_address: object) -> bool:
+    if not isinstance(client_address, tuple) or not client_address:
+        return False
+    host = client_address[0]
+    if not isinstance(host, str) or not host:
+        return False
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr == ipaddress.IPv4Address("127.0.0.1") or addr == ipaddress.IPv6Address("::1")
 
 
 def make_handler(
@@ -848,6 +799,12 @@ def make_handler(
                 return None
             return parsed if isinstance(parsed, dict) else None
 
+        def _require_loopback(self) -> bool:
+            if is_loopback_peer(self.client_address):
+                return True
+            self._send_json(403, {"ok": False, "error": "loopback only"})
+            return False
+
         def do_GET(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
@@ -877,11 +834,9 @@ def make_handler(
                 self._send_json(200, data)
                 return
 
-            if path == "/api/agents":
-                self._send_json(200, agent_state.get_snapshot())
-                return
-
             if path == "/api/agents/decision":
+                if not self._require_loopback():
+                    return
                 qs = urllib.parse.parse_qs(parsed.query)
                 req_id = (qs.get("id") or [""])[0]
                 status, body = agent_state.get_decision(req_id)
@@ -969,32 +924,32 @@ def make_handler(
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
 
-            if path == "/api/agents/turn/dismiss":
-                self._send_json(200, agent_state.dismiss_turn())
-                return
-
-            body = self._read_json_body()
-            if body is None:
-                self._send_json(400, {"ok": False, "error": "invalid json body"})
-                return
-
             if path == "/api/agents/event":
+                if not self._require_loopback():
+                    return
+                body = self._read_json_body()
+                if body is None:
+                    self._send_json(400, {"ok": False, "error": "invalid json body"})
+                    return
                 status, resp = agent_state.handle_event(body)
                 self._send_json(status, resp)
                 return
 
-            if path == "/api/agents/decide":
-                status, resp = agent_state.decide(body)
-                self._send_json(status, resp)
-                return
-
             if path == "/api/panic":
+                body = self._read_json_body()
+                if body is None:
+                    self._send_json(400, {"ok": False, "error": "invalid json body"})
+                    return
                 self._handle_panic(body)
                 return
 
             if path.startswith("/api/interaction/"):
                 request_id = path[len("/api/interaction/"):]
                 if request_id and "/" not in request_id:
+                    body = self._read_json_body()
+                    if body is None:
+                        self._send_json(400, {"ok": False, "error": "invalid json body"})
+                        return
                     self._handle_interaction(request_id, body)
                     return
 
@@ -1126,8 +1081,10 @@ def run_self_test() -> int:
         assert codex_stale["codexStale"] is True, codex_stale
         print("1) Codex rollout parser OK")
 
-        # 2) Agent panel cycle on ephemeral port 127.0.0.1:0
+        # 2) Removed legacy routes return 404, hook events succeed, and missing key fails closed
         state = AgentState()
+        for removed_attr in ("_pending", "_your_turn", "_turn_seq", "get_snapshot", "dismiss_turn", "decide"):
+            assert not hasattr(state, removed_attr), f"Unexpected legacy member: {removed_attr}"
         handler_cls = make_handler(
             state,
             sessions_dir=tmp / "codex_sessions",
@@ -1139,13 +1096,13 @@ def run_self_test() -> int:
         thread.start()
         try:
             base = f"http://127.0.0.1:{port}"
-            st, ev_stop = _http_json(
-                f"{base}/api/agents/event",
-                method="POST",
-                body={"event": "stop", "agent": "claude", "cwd": r"C:\secret\path\meu-projeto"},
-            )
-            assert st == 200 and ev_stop["yourTurn"] is True and ev_stop["turnSeq"] == 1
-            assert ev_stop["project"] == "meu-projeto", ev_stop
+            for ev_name in ("stop", "notify", "clear"):
+                st, ev_resp = _http_json(
+                    f"{base}/api/agents/event",
+                    method="POST",
+                    body={"event": ev_name, "agent": "claude", "cwd": r"C:\secret\path\meu-projeto"},
+                )
+                assert st == 200 and ev_resp == {"ok": True}, (ev_name, st, ev_resp)
 
             st, ev_perm = _http_json(
                 f"{base}/api/agents/event",
@@ -1159,34 +1116,67 @@ def run_self_test() -> int:
                     "id": "req-1",
                 },
             )
-            assert st == 200 and ev_perm["pendingApproval"]["dangerous"] is True, ev_perm
+            assert st == 200 and ev_perm["ok"] is True and ev_perm["id"] == "req-1", ev_perm
+            assert "pendingApproval" not in ev_perm, ev_perm
+            assert ev_perm["pending"]["request_id"] == "req-1", ev_perm
+            assert ev_perm["pending"]["project"] == "meu-projeto", ev_perm
+            assert ev_perm["pending"]["hold_ms"] == DANGER_HOLD_MS, ev_perm
 
-            st, agents = _http_json(f"{base}/api/agents")
-            assert st == 200 and agents["project"] == "meu-projeto"
-            assert agents["pendingApproval"]["id"] == "req-1"
+            st, _ = _http_json(f"{base}/api/agents")
+            assert st == 404, f"Expected 404 on GET /api/agents, got {st}"
 
-            st, dec1 = _http_json(
+            # Legacy /api/agents/decide route must be retired (404) and never mutate pending state
+            st, _ = _http_json(
                 f"{base}/api/agents/decide",
                 method="POST",
                 body={"id": "req-1", "decision": "allow"},
             )
-            assert st == 200 and dec1["decision"] == "allow", dec1
-
-            st2, _ = _http_json(
-                f"{base}/api/agents/decide",
-                method="POST",
-                body={"id": "req-1", "decision": "allow"},
-            )
-            assert st2 == 409, f"Expected 409 on reuse, got {st2}"
-
-            st, poll = _http_json(f"{base}/api/agents/decision?id=req-1")
-            assert st == 200 and poll["decision"] == "allow", poll
+            assert st == 404, f"Expected 404 on POST /api/agents/decide, got {st}"
 
             st, _ = _http_json(f"{base}/api/agents/turn/dismiss", method="POST", body={})
-            assert st == 200
-            st, agents_after = _http_json(f"{base}/api/agents")
-            assert st == 200 and agents_after["yourTurn"] is False
-            print("2) Agent event/decide cycle OK")
+            assert st == 404, f"Expected 404 on POST /api/agents/turn/dismiss, got {st}"
+
+            # Legacy route attempts leave pending state untouched
+            st, poll = _http_json(f"{base}/api/agents/decision?id=req-1")
+            assert st == 200 and poll["decision"] == "pending", poll
+
+            # Missing pairing key fails closed (401)
+            st, _ = _http_json(
+                f"{base}/api/interaction/req-1",
+                method="POST",
+                body={
+                    "provider": "claude",
+                    "view_sha256": ev_perm["pending"]["view_sha256"],
+                    "verdict": "approve",
+                    "ts": int(time.time()),
+                    "hmac": "0" * 64,
+                },
+            )
+            assert st == 401, f"Expected 401 without pairing key on /api/interaction, got {st}"
+
+            st, _ = _http_json(
+                f"{base}/api/panic",
+                method="POST",
+                body={"verdict": "deny", "ts": int(time.time()), "hmac": "0" * 64},
+            )
+            assert st == 401, f"Expected 401 without pairing key on /api/panic, got {st}"
+
+            # New permission event expires previous pending request_id
+            st, ev_perm2 = _http_json(
+                f"{base}/api/agents/event",
+                method="POST",
+                body={
+                    "event": "permission",
+                    "agent": "claude",
+                    "tool": "Bash",
+                    "command": "echo hi",
+                    "id": "req-2",
+                },
+            )
+            assert st == 200 and ev_perm2["id"] == "req-2", ev_perm2
+            st, poll_old = _http_json(f"{base}/api/agents/decision?id=req-1")
+            assert st == 200 and poll_old["decision"] == "expired", poll_old
+            print("2) Legacy routes 404 & hook event cycle OK")
         finally:
             server.shutdown()
             server.server_close()
@@ -1552,6 +1542,119 @@ def run_self_test() -> int:
         st, dec_exp = exp_state.get_decision(str(ev_exp["id"]))
         assert st == 200 and dec_exp["decision"] == "expired", dec_exp
         print("9) Pending expiry rule OK")
+
+        # 10) Loopback enforcement on local-only routes & LAN access on ESP32 routes
+        assert is_loopback_peer(("127.0.0.1", 12345)) is True
+        assert is_loopback_peer(("::1", 12345, 0, 0)) is True
+        assert is_loopback_peer(("::ffff:127.0.0.1", 12345, 0, 0)) is True
+        assert is_loopback_peer(("192.168.1.50", 12345)) is False
+        assert is_loopback_peer(("10.0.0.5", 12345)) is False
+        assert is_loopback_peer(("fe80::1", 12345, 0, 0)) is False
+        assert is_loopback_peer(("0.0.0.0", 12345)) is False
+        assert is_loopback_peer(("", 12345)) is False
+
+        lan_state = AgentState()
+        st, lan_ev = lan_state.handle_event(
+            {
+                "event": "permission",
+                "agent": "claude",
+                "cwd": r"C:\Users\test\projetos\meu-app",
+                "tool": "Bash",
+                "command": "pytest -q",
+            }
+        )
+        assert st == 200, lan_ev
+        lan_req_id = str(lan_ev["id"])
+        lan_view_hash = str(lan_ev["pending"]["view_sha256"])
+
+        base_lan_handler = make_handler(
+            lan_state,
+            sessions_dir=tmp / "codex_sessions",
+            credentials_path=tmp / "missing_credentials.json",
+            scanner=test_scanner,
+            pairing_key=test_key,
+        )
+
+        class SimulatedLanHandler(base_lan_handler):
+            def __init__(self, request, client_address, server):
+                super().__init__(request, ("192.168.1.50", client_address[1]), server)
+
+        lan_server = ThreadingHTTPServer(("127.0.0.1", 0), SimulatedLanHandler)
+        lan_port = lan_server.server_address[1]
+        lan_thread = threading.Thread(target=lan_server.serve_forever, daemon=True)
+        lan_thread.start()
+        try:
+            lan_base = f"http://127.0.0.1:{lan_port}"
+
+            # Local-only routes must reject non-loopback peers with HTTP 403
+            st, _ = _http_json(
+                f"{lan_base}/api/agents/event",
+                method="POST",
+                body={"event": "stop", "agent": "claude", "cwd": r"C:\secret\app"},
+            )
+            assert st == 403, f"Expected 403 for LAN POST /api/agents/event, got {st}"
+
+            st, _ = _http_json(f"{lan_base}/api/agents/decision?id={lan_req_id}")
+            assert st == 403, f"Expected 403 for LAN GET /api/agents/decision, got {st}"
+
+            st, _ = _http_json(f"{lan_base}/api/agents/turn/dismiss", method="POST", body={})
+            assert st == 404, f"Expected 404 for retired LAN POST /api/agents/turn/dismiss, got {st}"
+
+            st, _ = _http_json(f"{lan_base}/api/agents")
+            assert st == 404, f"Expected 404 for retired LAN GET /api/agents, got {st}"
+
+            # Retired legacy decide route must return 404 from LAN peer and leave pending untouched
+            st, _ = _http_json(
+                f"{lan_base}/api/agents/decide",
+                method="POST",
+                body={"id": lan_req_id, "decision": "allow"},
+            )
+            assert st == 404, f"Expected 404 for LAN POST /api/agents/decide, got {st}"
+            assert lan_state.get_decision(lan_req_id)[1]["decision"] == "pending"
+
+            # LAN-facing ESP32 routes must remain accessible
+            st, ping_res = _http_json(f"{lan_base}/api/ping")
+            assert st == 200 and ping_res["ok"] is True, (st, ping_res)
+
+            st, v1_ping_res = _http_json(f"{lan_base}/v1/ping")
+            assert st == 200 and v1_ping_res["ok"] is True, (st, v1_ping_res)
+
+            st, tok_res = _http_json(f"{lan_base}/api/tokens")
+            assert st == 200 and "updatedAt" in tok_res, (st, tok_res)
+
+            st, status_res = _http_json(f"{lan_base}/api/agent-status")
+            assert st == 200 and status_res["pending"]["request_id"] == lan_req_id, (st, status_res)
+
+            # Signed POST /api/interaction/<id> from LAN peer succeeds
+            ts_lan = int(time.time())
+            hmac_lan = compute_hmac_hex(
+                test_key, f"v2|claude|{lan_req_id}|{lan_view_hash}|approve|{ts_lan}"
+            )
+            st, inter_res = _http_json(
+                f"{lan_base}/api/interaction/{lan_req_id}",
+                method="POST",
+                body={
+                    "provider": "claude",
+                    "view_sha256": lan_view_hash,
+                    "verdict": "approve",
+                    "ts": ts_lan,
+                    "hmac": hmac_lan,
+                },
+            )
+            assert st == 200 and inter_res["decision"] == "allow", (st, inter_res)
+
+            # Signed POST /api/panic from LAN peer succeeds
+            hmac_lan_panic = compute_hmac_hex(test_key, f"panic|deny|{ts_lan}")
+            st, panic_res = _http_json(
+                f"{lan_base}/api/panic",
+                method="POST",
+                body={"verdict": "deny", "ts": ts_lan, "hmac": hmac_lan_panic},
+            )
+            assert st == 200 and panic_res["ok"] is True, (st, panic_res)
+            print("10) Loopback enforcement & LAN ESP32 routes OK")
+        finally:
+            lan_server.shutdown()
+            lan_server.server_close()
 
     print("SELF-TEST OK")
     return 0
