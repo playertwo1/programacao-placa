@@ -1,4 +1,4 @@
-set(fontes_app "main.c" "wifi_ui.c" "memory.c" "weather.c" "portal.c" "extras.c"
+set(fontes_app "main.c" "wifi_ui.c" "weather.c" "portal.c" "extras.c"
                "lv_mem_psram.c" "produto_ganchos.c"
                "hub.c" "mqtt_link.c" "clawd.c" "clawd_quadros.c" "historico_agentes.c")
 if(CONFIG_APP_DEV_TOOLS)
