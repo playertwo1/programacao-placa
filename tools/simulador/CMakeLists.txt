@@ -20,7 +20,7 @@ target_link_libraries(lvgl PUBLIC PkgConfig::SDL2)
 
 # Telas e lógica reais do firmware Programação (Clawd).
 set(CORE_C ui_common.c nav.c settings_ui.c tasks_ui.c alarms.c descanso_eco.c notif_ui.c util.c produto.c troca.c agenda_ui.c)
-set(MAIN_C main.c extras.c memory.c wifi_ui.c produto_ganchos.c
+set(MAIN_C main.c extras.c wifi_ui.c produto_ganchos.c
            hub.c clawd.c clawd_quadros.c historico_agentes.c)
 list(TRANSFORM CORE_C PREPEND ${CORE}/)
 list(TRANSFORM MAIN_C PREPEND ${FW}/)
@@ -39,7 +39,7 @@ target_include_directories(simulador PRIVATE
     ${RAIZ}/firmware/managed_components/espressif__cjson/cJSON)
 # O app_main do firmware vira firmware_app_main; o main() é do simulador.
 set_source_files_properties(${FW}/main.c PROPERTIES COMPILE_DEFINITIONS "app_main=firmware_app_main")
-target_compile_definitions(simulador PRIVATE SIMULADOR=1 CONFIG_APP_PROGRAMACAO=1 CONFIG_APP_PRODUTO="programacao")
+target_compile_definitions(simulador PRIVATE SIMULADOR=1 CONFIG_APP_PRODUTO="programacao")
 target_compile_options(simulador PRIVATE -include ${CMAKE_CURRENT_LIST_DIR}/compat/sdkconfig.h
     -Wno-unused-function -Wno-unused-variable -Wno-format-truncation -Wno-stringop-truncation)
 target_link_libraries(simulador PRIVATE lvgl PkgConfig::SDL2 z)
