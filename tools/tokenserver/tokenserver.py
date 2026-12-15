@@ -82,6 +82,27 @@ ALLOWED_USAGE_KEYS = (
 _claude_cache_lock = threading.Lock()
 _claude_cache: dict[str, object] = {"ts": 0.0, "ttl": 0.0, "data": None}
 
+CODEX_READ_CHUNK_BYTES = 65536
+_CODEX_MAX_WATCHED_FILES = 32
+_CODEX_QUOTA_KEYS = (
+    "codexSessionPct",
+    "codexSessionResetMin",
+    "codexWeekPct",
+    "codexWeekResetMin",
+    "codexStale",
+)
+
+_codex_cache_lock = threading.Lock()
+_codex_cache: dict[str, object] = {
+    "sessions_dir": None,
+    "path": None,
+    "parent_mtime_ns": None,
+    "file_stat": None,
+    "dir_mtimes": (),
+    "watched_files": (),
+    "rl": None,
+}
+
 
 def _clean_pct(value: object) -> int | float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -173,63 +194,7 @@ def default_claude_credentials_path() -> Path:
     return base / ".claude" / ".credentials.json"
 
 
-def read_codex_quota(
-    sessions_dir: Path | None = None,
-    now: float | None = None,
-) -> dict[str, object]:
-    """Read latest Codex primary (5h) and secondary (7d) rate limits from rollout JSONL files."""
-    now_ts = time.time() if now is None else float(now)
-    root = default_codex_sessions_dir() if sessions_dir is None else Path(sessions_dir)
-    empty = {
-        "codexSessionPct": None,
-        "codexSessionResetMin": None,
-        "codexWeekPct": None,
-        "codexWeekResetMin": None,
-        "codexStale": True,
-    }
-    if not root.exists():
-        return empty
-
-    try:
-        files = sorted(
-            root.rglob("*.jsonl"),
-            key=lambda p: p.stat().st_mtime_ns,
-            reverse=True,
-        )
-    except OSError:
-        return empty
-
-    selected_rl: dict | None = None
-    fallback_rl: dict | None = None
-
-    for path in files:
-        try:
-            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
-        except OSError:
-            continue
-        for line in reversed(lines):
-            if "rate_limits" not in line:
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            rl = _extract_codex_rate_limits(obj)
-            if not rl or not _has_primary_and_secondary(rl):
-                continue
-            limit_id = rl.get("limit_id")
-            if limit_id in (None, "codex"):
-                selected_rl = rl
-                break
-            if fallback_rl is None:
-                fallback_rl = rl
-        if selected_rl is not None:
-            break
-
-    rl = selected_rl if selected_rl is not None else fallback_rl
-    if rl is None:
-        return empty
-
+def _format_codex_quota(rl: dict, now_ts: float) -> dict[str, object]:
     primary = rl["primary"]
     secondary = rl["secondary"]
 
@@ -253,6 +218,281 @@ def read_codex_quota(
         "codexWeekResetMin": week_min,
         "codexStale": stale,
     }
+
+
+def _scan_numeric_subdirs(parent: Path, width: int) -> list[Path]:
+    dirs: list[tuple[str, Path]] = []
+    try:
+        with os.scandir(parent) as it:
+            for entry in it:
+                name = entry.name
+                if len(name) != width or not name.isdigit():
+                    continue
+                try:
+                    if entry.is_dir():
+                        dirs.append((name, Path(entry.path)))
+                except OSError:
+                    continue
+    except OSError:
+        return []
+    dirs.sort(key=lambda item: item[0], reverse=True)
+    return [path for _, path in dirs]
+
+
+def _iter_dated_day_dirs(root: Path):
+    for year_dir in _scan_numeric_subdirs(root, 4):
+        for month_dir in _scan_numeric_subdirs(year_dir, 2):
+            for day_dir in _scan_numeric_subdirs(month_dir, 2):
+                yield day_dir
+
+
+def _list_jsonl_in_dir(day_dir: Path) -> list[tuple[int, int, Path]]:
+    items: list[tuple[int, int, Path]] = []
+    try:
+        with os.scandir(day_dir) as it:
+            for entry in it:
+                if not entry.name.endswith(".jsonl"):
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                    st = entry.stat()
+                except OSError:
+                    continue
+                items.append((st.st_mtime_ns, st.st_size, Path(entry.path)))
+    except OSError:
+        return []
+    items.sort(key=lambda item: item[0], reverse=True)
+    return items
+
+
+def _iter_codex_jsonl_candidates(root: Path, scan_meta: dict[str, object] | None = None):
+    """Yield (st_mtime_ns, st_size, path) in descending recency order."""
+    day_iter = _iter_dated_day_dirs(root)
+    first_day = next(day_iter, None)
+    if first_day is not None:
+        second_day = next(day_iter, None)
+        recent_files = _list_jsonl_in_dir(first_day)
+        recent_dirs = [first_day]
+        if second_day is not None:
+            recent_dirs.append(second_day)
+            recent_files.extend(_list_jsonl_in_dir(second_day))
+            recent_files.sort(key=lambda item: item[0], reverse=True)
+        if scan_meta is not None:
+            scan_meta["recent_dirs"] = recent_dirs
+            scan_meta["recent_files"] = recent_files
+        for mtime_ns, size, path in recent_files:
+            yield mtime_ns, size, path
+        for older_day in day_iter:
+            for mtime_ns, size, path in _list_jsonl_in_dir(older_day):
+                yield mtime_ns, size, path
+        return
+
+    fallback_files: list[tuple[int, int, Path]] = []
+    try:
+        for path in root.rglob("*.jsonl"):
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            fallback_files.append((st.st_mtime_ns, st.st_size, path))
+    except OSError:
+        return
+    fallback_files.sort(key=lambda item: item[0], reverse=True)
+    if scan_meta is not None:
+        scan_meta["recent_dirs"] = []
+        scan_meta["recent_files"] = fallback_files
+    for mtime_ns, size, path in fallback_files:
+        yield mtime_ns, size, path
+
+
+def _iter_lines_reversed(path: Path, chunk_size: int = CODEX_READ_CHUNK_BYTES):
+    """Yield complete raw lines from end of file using backward chunked reads."""
+    with path.open("rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        pos = fh.tell()
+        carry = b""
+        while pos > 0:
+            read_size = chunk_size if pos >= chunk_size else pos
+            pos -= read_size
+            fh.seek(pos)
+            chunk = fh.read(read_size)
+            buf = chunk + carry
+            parts = buf.split(b"\n")
+            carry = parts[0]
+            for idx in range(len(parts) - 1, 0, -1):
+                raw_line = parts[idx]
+                if raw_line.endswith(b"\r"):
+                    raw_line = raw_line[:-1]
+                if raw_line:
+                    yield raw_line
+        if carry:
+            raw_line = carry[:-1] if carry.endswith(b"\r") else carry
+            if raw_line:
+                yield raw_line
+
+
+def _collect_watched_dirs(
+    root: Path,
+    matched_path: Path,
+    recent_dirs: list[Path],
+) -> tuple[tuple[Path, int], ...]:
+    seen: set[Path] = set()
+    dirs_to_watch: list[Path] = []
+
+    def _add_ancestors(start: Path) -> None:
+        cur = start
+        while True:
+            if cur not in seen:
+                seen.add(cur)
+                dirs_to_watch.append(cur)
+            if cur == root or cur.parent == cur:
+                break
+            cur = cur.parent
+
+    _add_ancestors(matched_path.parent)
+    for dpath in recent_dirs:
+        _add_ancestors(dpath)
+
+    result: list[tuple[Path, int]] = []
+    for dpath in dirs_to_watch:
+        try:
+            result.append((dpath, os.stat(dpath).st_mtime_ns))
+        except OSError:
+            return ()
+    return tuple(result)
+
+
+def _get_cached_codex_rl(root_key: str) -> dict | None:
+    with _codex_cache_lock:
+        if _codex_cache.get("sessions_dir") != root_key:
+            return None
+        cached_rl = _codex_cache.get("rl")
+        cached_path = _codex_cache.get("path")
+        cached_file_stat = _codex_cache.get("file_stat")
+        cached_parent_mtime_ns = _codex_cache.get("parent_mtime_ns")
+        dir_mtimes = _codex_cache.get("dir_mtimes")
+        watched_files = _codex_cache.get("watched_files")
+
+    if (
+        not isinstance(cached_rl, dict)
+        or not isinstance(cached_path, Path)
+        or not isinstance(cached_file_stat, tuple)
+        or not isinstance(cached_parent_mtime_ns, int)
+        or not isinstance(dir_mtimes, tuple)
+        or not dir_mtimes
+        or not isinstance(watched_files, tuple)
+        or not watched_files
+    ):
+        return None
+
+    try:
+        if os.stat(cached_path.parent).st_mtime_ns != cached_parent_mtime_ns:
+            return None
+        for dpath, expected_mtime_ns in dir_mtimes:
+            if os.stat(dpath).st_mtime_ns != expected_mtime_ns:
+                return None
+        for fpath, expected_mtime_ns, expected_size in watched_files:
+            st = os.stat(fpath)
+            if (st.st_mtime_ns, st.st_size) != (expected_mtime_ns, expected_size):
+                return None
+    except OSError:
+        return None
+
+    return cached_rl
+
+
+def read_codex_quota(
+    sessions_dir: Path | None = None,
+    now: float | None = None,
+) -> dict[str, object]:
+    """Read latest Codex primary (5h) and secondary (7d) rate limits from rollout JSONL files."""
+    now_ts = time.time() if now is None else float(now)
+    root = default_codex_sessions_dir() if sessions_dir is None else Path(sessions_dir)
+    empty = {
+        "codexSessionPct": None,
+        "codexSessionResetMin": None,
+        "codexWeekPct": None,
+        "codexWeekResetMin": None,
+        "codexStale": True,
+    }
+    if not root.exists():
+        return empty
+
+    root_key = os.path.normpath(os.fspath(root))
+    cached_rl = _get_cached_codex_rl(root_key)
+    if cached_rl is not None:
+        return _format_codex_quota(cached_rl, now_ts)
+
+    selected_rl: dict | None = None
+    selected_meta: tuple[Path, int, int] | None = None
+    fallback_rl: dict | None = None
+    fallback_meta: tuple[Path, int, int] | None = None
+    checked_files: list[tuple[Path, int, int]] = []
+    scan_meta: dict[str, object] = {}
+
+    for mtime_ns, size, path in _iter_codex_jsonl_candidates(root, scan_meta):
+        if len(checked_files) <= _CODEX_MAX_WATCHED_FILES:
+            checked_files.append((path, mtime_ns, size))
+        try:
+            for raw_line in _iter_lines_reversed(path):
+                if b"rate_limits" not in raw_line:
+                    continue
+                try:
+                    obj = json.loads(raw_line.decode("utf-8", errors="ignore"))
+                except json.JSONDecodeError:
+                    continue
+                rl = _extract_codex_rate_limits(obj)
+                if not rl or not _has_primary_and_secondary(rl):
+                    continue
+                limit_id = rl.get("limit_id")
+                if limit_id in (None, "codex"):
+                    selected_rl = rl
+                    selected_meta = (path, mtime_ns, size)
+                    break
+                if fallback_rl is None:
+                    fallback_rl = rl
+                    fallback_meta = (path, mtime_ns, size)
+        except OSError:
+            continue
+        if selected_rl is not None:
+            break
+
+    rl = selected_rl if selected_rl is not None else fallback_rl
+    meta = selected_meta if selected_rl is not None else fallback_meta
+    if rl is None:
+        return empty
+
+    if meta is not None:
+        matched_path, matched_mtime_ns, matched_size = meta
+        recent_dirs = scan_meta.get("recent_dirs")
+        recent_files = scan_meta.get("recent_files")
+        recent_dir_list = recent_dirs if isinstance(recent_dirs, list) else []
+        watched_by_path: dict[Path, tuple[Path, int, int]] = {
+            fpath: (fpath, fmtime, fsize) for fpath, fmtime, fsize in checked_files
+        }
+        if isinstance(recent_files, list):
+            for fmtime, fsize, fpath in recent_files:
+                if fpath not in watched_by_path:
+                    watched_by_path[fpath] = (fpath, fmtime, fsize)
+        if len(watched_by_path) <= _CODEX_MAX_WATCHED_FILES:
+            dir_mtimes = _collect_watched_dirs(root, matched_path, recent_dir_list)
+            if dir_mtimes:
+                try:
+                    parent_mtime_ns = os.stat(matched_path.parent).st_mtime_ns
+                except OSError:
+                    parent_mtime_ns = None
+                if parent_mtime_ns is not None:
+                    with _codex_cache_lock:
+                        _codex_cache["sessions_dir"] = root_key
+                        _codex_cache["path"] = matched_path
+                        _codex_cache["parent_mtime_ns"] = parent_mtime_ns
+                        _codex_cache["file_stat"] = (matched_mtime_ns, matched_size)
+                        _codex_cache["dir_mtimes"] = dir_mtimes
+                        _codex_cache["watched_files"] = tuple(watched_by_path.values())
+                        _codex_cache["rl"] = rl
+
+    return _format_codex_quota(rl, now_ts)
 
 
 def _empty_claude_quota() -> dict[str, object]:
@@ -384,7 +624,16 @@ def read_tokens(
         now=now_ts,
         use_cache=use_claude_cache,
     )
-    codex = read_codex_quota(sessions_dir=sessions_dir, now=now_ts)
+    ou_has_fresh_codex = (
+        bool(ou)
+        and (ou.get("codexSessionPct") is not None or ou.get("codexWeekPct") is not None)
+        and not ou.get("codexStale")
+        and all(k in ou for k in _CODEX_QUOTA_KEYS)
+    )
+    if ou_has_fresh_codex:
+        codex = {k: ou[k] for k in _CODEX_QUOTA_KEYS}
+    else:
+        codex = read_codex_quota(sessions_dir=sessions_dir, now=now_ts)
 
     merged: dict[str, object] = {
         "claudeSessionPct": claude["claudeSessionPct"],
@@ -1180,7 +1429,212 @@ def run_self_test() -> int:
         codex_stale = read_codex_quota(sessions_dir=tmp / "codex_sessions", now=float(now_s))
         assert codex_stale["codexSessionResetMin"] == 0, codex_stale
         assert codex_stale["codexStale"] is True, codex_stale
-        print("1) Codex rollout parser OK")
+
+        # 1b) 64 KiB chunk boundary lines (split UTF-8 & >64 KiB line)
+        boundary_root = tmp / "codex_boundary"
+        boundary_dir = boundary_root / "2026" / "11" / "27"
+        boundary_dir.mkdir(parents=True, exist_ok=True)
+        boundary_file = boundary_dir / "rollout-boundary.jsonl"
+        utf8_padding = "é🚀" * 18000  # > 64 KiB multi-byte UTF-8 line crossing chunk boundaries
+        boundary_event = {
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "note": utf8_padding,
+                "rate_limits": {
+                    "limit_id": "codex",
+                    "primary": {"used_percent": 17.5, "resets_at": now_s + 2400},
+                    "secondary": {"used_percent": 44.0, "resets_at": now_s + 14400},
+                },
+            },
+        }
+        tail_filler = json.dumps({"type": "filler", "text": "a" * 30000}) + "\n"
+        boundary_file.write_text(
+            "not-json-at-all\n"
+            + json.dumps(boundary_event, ensure_ascii=False)
+            + "\n"
+            + tail_filler
+            + tail_filler
+            + tail_filler,
+            encoding="utf-8",
+        )
+        codex_boundary = read_codex_quota(sessions_dir=boundary_root, now=float(now_s))
+        assert codex_boundary["codexSessionPct"] == 17.5, codex_boundary
+        assert codex_boundary["codexSessionResetMin"] == 40, codex_boundary
+        assert codex_boundary["codexWeekPct"] == 44, codex_boundary
+        assert codex_boundary["codexWeekResetMin"] == 240, codex_boundary
+        assert codex_boundary["codexStale"] is False, codex_boundary
+
+        # 1c) Cache reuse recomputes reset minutes/stale from caller now, and invalidates on new files
+        codex_later = read_codex_quota(sessions_dir=boundary_root, now=float(now_s + 600))
+        assert codex_later["codexSessionResetMin"] == 30, codex_later
+        assert codex_later["codexStale"] is False, codex_later
+        codex_expired = read_codex_quota(sessions_dir=boundary_root, now=float(now_s + 3000))
+        assert codex_expired["codexSessionResetMin"] == 0, codex_expired
+        assert codex_expired["codexStale"] is True, codex_expired
+
+        newer_file = boundary_dir / "rollout-newer.jsonl"
+        newer_event = {
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "rate_limits": {
+                    "limit_id": "codex",
+                    "primary": {"used_percent": 82.0, "resets_at": now_s + 1200},
+                    "secondary": {"used_percent": 91.0, "resets_at": now_s + 7200},
+                },
+            },
+        }
+        newer_file.write_text(json.dumps(newer_event) + "\n", encoding="utf-8")
+        os.utime(newer_file, (now_s + 10, now_s + 10))
+        codex_new_file = read_codex_quota(sessions_dir=boundary_root, now=float(now_s))
+        assert codex_new_file["codexSessionPct"] == 82, codex_new_file
+        assert codex_new_file["codexWeekPct"] == 91, codex_new_file
+
+        # New day directory invalidates cache
+        next_day_dir = boundary_root / "2026" / "11" / "28"
+        next_day_dir.mkdir(parents=True, exist_ok=True)
+        next_day_file = next_day_dir / "rollout-next-day.jsonl"
+        next_day_event = {
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "rate_limits": {
+                    "limit_id": "codex",
+                    "primary": {"used_percent": 11.0, "resets_at": now_s + 1800},
+                    "secondary": {"used_percent": 22.0, "resets_at": now_s + 3600},
+                },
+            },
+        }
+        next_day_file.write_text(json.dumps(next_day_event) + "\n", encoding="utf-8")
+        os.utime(next_day_file, (now_s + 20, now_s + 20))
+        codex_next_day = read_codex_quota(sessions_dir=boundary_root, now=float(now_s))
+        assert codex_next_day["codexSessionPct"] == 11, codex_next_day
+        assert codex_next_day["codexWeekPct"] == 22, codex_next_day
+
+        # Midnight rollover: yesterday's file written after today's file wins
+        os.utime(newer_file, (now_s + 30, now_s + 30))
+        codex_rollover = read_codex_quota(sessions_dir=boundary_root, now=float(now_s))
+        assert codex_rollover["codexSessionPct"] == 82, codex_rollover
+
+        # 1d) limit_id preference and fallback_rl across files
+        limit_root = tmp / "codex_limit_id"
+        limit_day = limit_root / "2026" / "11" / "27"
+        limit_day.mkdir(parents=True, exist_ok=True)
+        other_only_file = limit_day / "rollout-newest-other.jsonl"
+        other_event = {
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "rate_limits": {
+                    "limit_id": "other_limit",
+                    "primary": {"used_percent": 99.0, "resets_at": now_s + 1800},
+                    "secondary": {"used_percent": 98.0, "resets_at": now_s + 3600},
+                },
+            },
+        }
+        other_only_file.write_text(json.dumps(other_event) + "\n", encoding="utf-8")
+        os.utime(other_only_file, (now_s + 100, now_s + 100))
+        codex_fallback_only = read_codex_quota(sessions_dir=limit_root, now=float(now_s))
+        assert codex_fallback_only["codexSessionPct"] == 99, codex_fallback_only
+
+        older_codex_file = limit_day / "rollout-older-codex.jsonl"
+        older_codex_event = {
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "rate_limits": {
+                    "limit_id": "codex",
+                    "primary": {"used_percent": 25.0, "resets_at": now_s + 1800},
+                    "secondary": {"used_percent": 33.0, "resets_at": now_s + 3600},
+                },
+            },
+        }
+        older_codex_file.write_text(json.dumps(older_codex_event) + "\n", encoding="utf-8")
+        os.utime(older_codex_file, (now_s + 50, now_s + 50))
+        codex_preferred = read_codex_quota(sessions_dir=limit_root, now=float(now_s))
+        assert codex_preferred["codexSessionPct"] == 25, codex_preferred
+        assert codex_preferred["codexWeekPct"] == 33, codex_preferred
+
+        # 1e) Non-dated directory fallback (flat .jsonl files)
+        flat_root = tmp / "codex_flat"
+        flat_root.mkdir(parents=True, exist_ok=True)
+        flat_file = flat_root / "rollout-flat.jsonl"
+        flat_file.write_text(json.dumps(valid_event) + "\n", encoding="utf-8")
+        codex_flat = read_codex_quota(sessions_dir=flat_root, now=float(now_s))
+        assert codex_flat["codexSessionPct"] == 35, codex_flat
+        assert codex_flat["codexWeekPct"] == 60, codex_flat
+
+        # 1f) OpenUsage short-circuit skips read_codex_quota when fresh & complete
+        orig_read_ou = globals()["read_openusage_quotas"]
+        orig_read_codex = globals()["read_codex_quota"]
+        codex_calls = 0
+
+        def _counting_codex(*args, **kwargs):
+            nonlocal codex_calls
+            codex_calls += 1
+            return orig_read_codex(*args, **kwargs)
+
+        try:
+            globals()["read_codex_quota"] = _counting_codex
+            globals()["read_openusage_quotas"] = lambda **kwargs: {
+                "codexSessionPct": 12,
+                "codexSessionResetMin": 45,
+                "codexWeekPct": 24,
+                "codexWeekResetMin": 900,
+                "codexStale": False,
+            }
+            tok_short = read_tokens(
+                sessions_dir=flat_root,
+                credentials_path=tmp / "missing_credentials.json",
+                now=float(now_s),
+                use_claude_cache=False,
+                use_openusage=True,
+            )
+            assert codex_calls == 0, f"Expected read_codex_quota skip, got {codex_calls} calls"
+            assert tok_short["codexSessionPct"] == 12, tok_short
+            assert tok_short["codexWeekPct"] == 24, tok_short
+            assert tok_short["codexStale"] is False, tok_short
+
+            # Stale OpenUsage must still invoke read_codex_quota
+            globals()["read_openusage_quotas"] = lambda **kwargs: {
+                "codexSessionPct": 12,
+                "codexSessionResetMin": 0,
+                "codexWeekPct": 24,
+                "codexWeekResetMin": 0,
+                "codexStale": True,
+            }
+            tok_stale_ou = read_tokens(
+                sessions_dir=flat_root,
+                credentials_path=tmp / "missing_credentials.json",
+                now=float(now_s),
+                use_claude_cache=False,
+                use_openusage=True,
+            )
+            assert codex_calls == 1, f"Expected read_codex_quota call on stale OU, got {codex_calls}"
+            assert tok_stale_ou["codexSessionPct"] == 35, tok_stale_ou
+            assert tok_stale_ou["codexStale"] is False, tok_stale_ou
+
+            # Incomplete OpenUsage (missing a key) must still invoke read_codex_quota
+            globals()["read_openusage_quotas"] = lambda **kwargs: {
+                "codexSessionPct": 19,
+                "codexStale": False,
+            }
+            tok_partial_ou = read_tokens(
+                sessions_dir=flat_root,
+                credentials_path=tmp / "missing_credentials.json",
+                now=float(now_s),
+                use_claude_cache=False,
+                use_openusage=True,
+            )
+            assert codex_calls == 2, f"Expected read_codex_quota call on partial OU, got {codex_calls}"
+            assert tok_partial_ou["codexSessionPct"] == 19, tok_partial_ou
+            assert tok_partial_ou["codexWeekPct"] == 60, tok_partial_ou
+        finally:
+            globals()["read_openusage_quotas"] = orig_read_ou
+            globals()["read_codex_quota"] = orig_read_codex
+
+        print("1) Codex rollout parser, cache & OpenUsage short-circuit OK")
 
         # 2) Removed legacy routes return 404, hook events succeed, and missing key fails closed
         state = AgentState()
