@@ -19,7 +19,9 @@
 #include "net.h"
 #include "persist.h"
 #include "sdcard_store.h"
+#include "settings_ui.h"
 #include "ui_common.h"
+#include "wifi_ui.h"
 
 #define CAPACIDADE 64
 #define JANELA_S 86400
@@ -42,7 +44,7 @@ static bool garantir_lock(void)
 }
 static EXT_RAM_BSS_ATTR snapshot_t s_cache;
 static char s_identidade[65];
-static bool s_online, s_gravado, s_fonte_ausente;
+static bool s_online, s_gravado, s_fonte_ausente, s_lan_online;
 static unsigned s_revisao;
 static lv_obj_t *s_painel, *s_lista, *s_status, *s_atualizado;
 static unsigned s_render_revisao;
@@ -255,11 +257,51 @@ void hist_ag_presenca(bool online)
     if (!s_lock) return;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_fonte_ausente = !online;
-    if (!online && s_online) {
+    if (!online && !s_lan_online && s_online) {
         s_online = false;
         s_revisao++;
     }
     xSemaphoreGive(s_lock);
+}
+
+void hist_ag_presenca_lan(bool online)
+{
+    if (!garantir_lock()) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_lan_online != online) {
+        s_lan_online = online;
+        if (!online && !mqtt_link_connected() && s_online) {
+            s_online = false;
+        }
+        s_revisao++;
+    }
+    xSemaphoreGive(s_lock);
+}
+
+bool hist_ag_receber_json(const char *json)
+{
+    if (!json || !json[0] || !garantir_lock()) return false;
+    snapshot_t *snap = heap_caps_calloc(1, sizeof(*snap), MALLOC_CAP_SPIRAM);
+    if (!snap) return false;
+    bool ok = ler(json, snap);
+    time_t agora = time(NULL);
+    if (!ok || (agora >= DATA_MINIMA && (snap->gerado > agora + 300 || snap->gerado <= agora - JANELA_S))) {
+        free(snap);
+        return false;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool mesma_janela = s_cache.gerado && s_cache.total == snap->total && s_cache.parcial == snap->parcial &&
+                        !memcmp(s_cache.itens, snap->itens, snap->total * sizeof(hist_registro_t));
+    if (s_cache.gerado <= snap->gerado && (s_cache.gerado != snap->gerado || mesma_janela)) {
+        bool mudou = !mesma_janela || s_cache.gerado != snap->gerado || !s_online || !s_lan_online;
+        s_cache = *snap;
+        s_online = true;
+        s_lan_online = true;
+        if (mudou) s_revisao++;
+    }
+    xSemaphoreGive(s_lock);
+    free(snap);
+    return true;
 }
 
 static void escrever_hora(char *buf, size_t len, uint32_t ts, const char *fmt)
@@ -430,6 +472,14 @@ static void linha_registro(const hist_registro_t *r, unsigned idx)
     lv_obj_align(ch, LV_ALIGN_RIGHT_MID, -14, 12);
 }
 
+static void ao_recuperar_historico(lv_event_t *e)
+{
+    (void)e;
+    if (nav_gesture_consumed()) return;
+    if (!net_connected()) wifi_ui_open();
+    else settings_conexoes_open();
+}
+
 static void renderizar(time_t agora, bool online)
 {
     int rolagem = lv_obj_get_scroll_y(s_lista);
@@ -440,7 +490,33 @@ static void renderizar(time_t agora, bool online)
         return;
     }
     if (!s_render.gerado) {
-        lv_label_set_text(s_status, mqtt_link_connected() ? "Histórico indisponível neste Lumen" : "Aguardando conexão");
+        bool wifi_ok = net_connected();
+        bool conectado = mqtt_link_connected() || s_lan_online;
+        if (!wifi_ok) {
+            lv_label_set_text(s_status, "Sem Wi-Fi");
+        } else if (conectado) {
+            lv_label_set_text(s_status, "Histórico indisponível neste Lumen");
+        } else {
+            lv_label_set_text(s_status, "Sem conexão com o PC");
+        }
+        if (!conectado) {
+            lv_obj_t *vazio = lv_obj_create(s_lista);
+            lv_obj_remove_style_all(vazio);
+            lv_obj_set_size(vazio, 432, 290);
+            lv_obj_set_scrollable(vazio, false);
+            lv_obj_t *msg = ui_label(vazio, &font_inter_20, COL_MUTED,
+                                     wifi_ok ? "Conecte o Lumen para carregar o histórico de 24 h."
+                                             : "Conecte ao Wi-Fi para carregar o histórico de 24 h.");
+            lv_obj_set_width(msg, 432);
+            lv_label_set_long_mode(msg, LV_LABEL_LONG_MODE_WRAP);
+            lv_obj_set_style_text_align(msg, LV_TEXT_ALIGN_CENTER, 0);
+            lv_obj_align(msg, LV_ALIGN_TOP_MID, 0, 80);
+            lv_obj_t *btn = ui_button(vazio, 432, 58, 14, COL_SURFACE, COL_DIVIDER, 1,
+                                      &font_inter_24, COL_AMBER,
+                                      wifi_ok ? "Abrir Saúde" : "Abrir Wi-Fi",
+                                      ao_recuperar_historico, NULL);
+            lv_obj_align(btn, LV_ALIGN_BOTTOM_MID, 0, -4);
+        }
         return;
     }
     char hora[25], label[76];
@@ -479,13 +555,16 @@ void hist_ag_tick(void)
     time_t agora = net_time_synced() ? time(NULL) : 0;
     bool online = false;
     unsigned revisao = 0;
-    bool conectado = mqtt_link_connected();
-    static bool anterior_conectado;
+    bool wifi_ok = net_connected();
+    bool conectado = mqtt_link_connected() || s_lan_online;
+    static bool anterior_conectado, anterior_wifi;
     if (lv_obj_is_scrolling(s_lista)) return;
     if (s_lock) {
         if (xSemaphoreTake(s_lock, 0) != pdTRUE) return;
         revisao = s_revisao;
-        if (s_render_revisao == revisao && s_render_minuto == agora / 60 && anterior_conectado == conectado) {
+        conectado = mqtt_link_connected() || s_lan_online;
+        if (s_render_revisao == revisao && s_render_minuto == agora / 60 &&
+            anterior_conectado == conectado && anterior_wifi == wifi_ok) {
             xSemaphoreGive(s_lock);
             return;
         }
@@ -500,12 +579,13 @@ void hist_ag_tick(void)
             online = s_online && conectado;
         }
         xSemaphoreGive(s_lock);
-    } else if (s_render_minuto == agora / 60 && anterior_conectado == conectado) {
+    } else if (s_render_minuto == agora / 60 && anterior_conectado == conectado && anterior_wifi == wifi_ok) {
         return;
     }
     s_render_revisao = revisao;
     s_render_minuto = agora / 60;
     anterior_conectado = conectado;
+    anterior_wifi = wifi_ok;
     renderizar(agora, online);
 }
 
@@ -597,6 +677,36 @@ bool hist_ag_teste(void)
          !abrir_envelope("outra chave", envelope, s);
     free(envelope);
     free(s);
+    if (ok && garantir_lock()) {
+        snapshot_t *backup = heap_caps_malloc(sizeof(*backup), MALLOC_CAP_SPIRAM);
+        if (backup) {
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            *backup = s_cache;
+            bool b_online = s_online, b_lan = s_lan_online;
+            unsigned b_rev = s_revisao;
+            memset(&s_cache, 0, sizeof(s_cache));
+            xSemaphoreGive(s_lock);
+
+            time_t agora = time(NULL);
+            uint32_t ts = agora >= DATA_MINIMA ? (uint32_t)agora : 1800000000u;
+            char lan_json[384];
+            snprintf(lan_json, sizeof(lan_json),
+                     "{\"v\":1,\"generated_at\":%" PRIu32 ",\"partial\":false,\"records\":["
+                     "{\"id\":\"0000000000000000000000aa\",\"provider\":\"codex\",\"state\":\"done\","
+                     "\"ended_at\":%" PRIu32 ",\"project\":\"LAN\",\"duration_s\":42}]}",
+                     ts, ts - 60);
+            ok = ok && hist_ag_receber_json(lan_json) && s_cache.total == 1 && s_lan_online;
+            ok = ok && !hist_ag_receber_json("{\"v\":2,\"records\":[]}");
+
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            s_cache = *backup;
+            s_online = b_online;
+            s_lan_online = b_lan;
+            s_revisao = b_rev;
+            xSemaphoreGive(s_lock);
+            free(backup);
+        }
+    }
     return ok;
 }
 

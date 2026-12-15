@@ -67,6 +67,7 @@
 #include "net.h"
 #include "nav.h"
 #include "settings_ui.h"
+#include "wifi_ui.h"
 #include "nvs.h"
 #include "portal.h"
 #include "sdkconfig.h"
@@ -1004,6 +1005,22 @@ static bool consultar_historico(void)
     return ok;
 }
 
+static bool consultar_historico_agentes(void)
+{
+    char base[128], url[160];
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    strlcpy(base, s_usage_url[0] ? s_usage_url : s_bridge_url, sizeof(base));
+    xSemaphoreGive(s_lock);
+    if (!base[0]) return false;
+    derive_url_from_usage(base, "/api/agent-history", url, sizeof(url));
+    char *resp = NULL;
+    int status = http_request_psram(url, HTTP_METHOD_GET, NULL, NULL, NULL, 0, 2200, &resp, HIST_AG_ENVELOPE_MAX);
+    bool ok = status == 200 && resp && hist_ag_receber_json(resp);
+    free(resp);
+    hist_ag_presenca_lan(ok || s_bridge_mode == HUB_BRIDGE_LAN);
+    return ok;
+}
+
 static bool poll_usage(void)
 {
     char u_url[160], b_url[128], r_url[128], r_key[128];
@@ -1161,6 +1178,7 @@ static void poll_bridge(void)
 
     if (!b_url[0]) {
         s_bridge_mode = HUB_BRIDGE_ALONE;
+        hist_ag_presenca_lan(false);
         return;
     }
     char url[160], *resp = NULL;
@@ -1168,6 +1186,7 @@ static void poll_bridge(void)
     int st = http_request_psram(url, HTTP_METHOD_GET, NULL, NULL, NULL, 0, 1200, &resp, 256);
     free(resp);
     s_bridge_mode = st == 200 ? HUB_BRIDGE_LAN : HUB_BRIDGE_ALONE;
+    hist_ag_presenca_lan(s_bridge_mode == HUB_BRIDGE_LAN);
 }
 
 static void hub_task(void *arg)
@@ -1184,6 +1203,8 @@ static void hub_task(void *arg)
     int espera_status_s = 1;
     int64_t proximo_historico_us = 0;
     int espera_historico_s = 300;
+    int64_t proximo_hist_ag_us = 0;
+    int espera_hist_ag_s = 60;
     char *cache = persist_load("max-tracker", HIST_JSON_MAX, NULL);
     historico_t historico_cache;
     if (cache && ler_historico(cache, &historico_cache)) {
@@ -1197,7 +1218,10 @@ static void hub_task(void *arg)
         vTaskDelay(pdMS_TO_TICKS(100));
         enviar_decisao();
 
-        if (!net_connected() || portal_active()) continue;
+        if (!net_connected() || portal_active()) {
+            if (!net_connected()) hist_ag_presenca_lan(false);
+            continue;
+        }
 
         int64_t now = esp_timer_get_time();
         bool mqtt = mqtt_assumiu();
@@ -1223,11 +1247,14 @@ static void hub_task(void *arg)
                 espera_usage_s = 30;
                 proximo_historico_us = 0;
                 espera_historico_s = 300;
+                proximo_hist_ag_us = 0;
+                espera_hist_ag_s = 60;
             }
             if (mqtt && lan && consultar_status_agentes()) {
                 mqtt = false;
                 proximo_usage_us = 0;
                 proximo_historico_us = 0;
+                proximo_hist_ag_us = 0;
             }
         }
         if (!mqtt && !mqtt_assumiu() && now >= proximo_usage_us) {
@@ -1240,6 +1267,11 @@ static void hub_task(void *arg)
             bool ok = consultar_historico();
             proximo_historico_us = esp_timer_get_time() + (ok ? 300 : espera_historico_s) * 1000000LL;
             espera_historico_s = ok ? 300 : LV_MIN(1800, espera_historico_s * 2);
+        }
+        if (!mqtt && !mqtt_assumiu() && now >= proximo_hist_ag_us) {
+            bool ok = consultar_historico_agentes();
+            proximo_hist_ag_us = esp_timer_get_time() + (ok ? 60 : espera_hist_ag_s) * 1000000LL;
+            espera_hist_ag_s = ok ? 60 : LV_MIN(300, espera_hist_ag_s < 15 ? 15 : espera_hist_ag_s * 2);
         }
         if (now - last_agenda >= 900000000LL) {
             last_agenda = now;
@@ -1586,6 +1618,7 @@ static uint32_t assinatura_agentes(const agentes_vista_t *v)
     snprintf(t, sizeof(t), "f%d", s_ag_filtro);
     h = hash_texto(h, t);
     h = hash_texto(h, v->antigo ? "a" : "n");
+    h = hash_texto(h, net_connected() ? "w1" : "w0");
     h = hash_texto(h, texto_fonte(v));
     if (v->pedido) {
         h = hash_texto(h, v->ped.id);
@@ -1762,6 +1795,14 @@ static void linha_sessao_encerrada(lv_obj_t *lista, const hist_registro_t *r)
 
 static void renderizar_agentes(void);
 
+static void ao_recuperar_conexao(lv_event_t *e)
+{
+    (void)e;
+    if (nav_gesture_consumed()) return;
+    if (!net_connected()) wifi_ui_open();
+    else settings_conexoes_open();
+}
+
 static void ao_limpar_filtro(lv_event_t *e)
 {
     (void)e;
@@ -1806,17 +1847,26 @@ static void renderizar_agentes(void)
 
     if (!jobs_vis && !pedido_vis && num_ultimas == 0) {
         // O rosto procedural do Bento é um singleton na raiz; aqui só texto.
+        bool sem_wifi = !net_connected();
+        bool offline = v->fonte == FONTE_NENHUMA;
         lv_obj_t *t = ui_label(s_painel_agentes, &font_inter_24, COL_IVORY, "Nenhum agente agora");
-        lv_obj_align(t, LV_ALIGN_TOP_MID, 0, filtro >= 0 ? 210 : 248);
-        lv_obj_t *s = ui_label(s_painel_agentes, &font_inter_20, COL_MUTED,
-                               v->fonte == FONTE_NENHUMA
-                                   ? "Sem conexão com o PC"
-                                   : "Eles aparecem aqui quando começarem");
-        lv_obj_align(s, LV_ALIGN_TOP_MID, 0, filtro >= 0 ? 250 : 290);
+        lv_obj_align(t, LV_ALIGN_TOP_MID, 0, filtro >= 0 ? 184 : (offline ? 210 : 248));
+        const char *sub_vazio = offline
+                                    ? (sem_wifi ? "Sem Wi-Fi" : "Sem conexão com o PC")
+                                    : "Eles aparecem aqui quando começarem";
+        lv_obj_t *s = ui_label(s_painel_agentes, &font_inter_20, COL_MUTED, sub_vazio);
+        lv_obj_align(s, LV_ALIGN_TOP_MID, 0, filtro >= 0 ? 224 : (offline ? 250 : 290));
         if (filtro >= 0) {
             lv_obj_t *b = ui_button(s_painel_agentes, 240, 56, 14, COL_SURFACE, COL_DIVIDER, 1,
                                     &font_inter_20, COL_AMBER, "Ver todos os agentes", ao_limpar_filtro, NULL);
-            lv_obj_align(b, LV_ALIGN_TOP_MID, 0, 316);
+            lv_obj_align(b, LV_ALIGN_TOP_MID, 0, 290);
+        }
+        if (offline) {
+            lv_obj_t *rec = ui_button(s_painel_agentes, 432, 58, 14, COL_SURFACE, COL_DIVIDER, 1,
+                                      &font_inter_24, COL_AMBER,
+                                      sem_wifi ? "Abrir Wi-Fi" : "Abrir Saúde",
+                                      ao_recuperar_conexao, NULL);
+            lv_obj_set_pos(rec, 24, 384);
         }
     } else {
         lv_obj_t *lista = lv_obj_create(s_painel_agentes);
@@ -2120,6 +2170,7 @@ void hub_preview_agente(unsigned agente, const char *modelo, const char *esforco
 #endif
 
 static EXT_RAM_BSS_ATTR hub_usage_t s_uso_exibido;
+static bool s_uso_wifi_exibido;
 static EXT_RAM_BSS_ATTR bool s_preview_ritmo;
 static lv_obj_t *s_cartao_pressionado;
 static lv_timer_t *s_timer_historico;
@@ -2222,14 +2273,16 @@ static bool texto_previsao(const hub_ritmo_t *ritmo, int mwk, char *texto, size_
     return false;
 }
 
-static void cartao_uso(lv_obj_t *pai, int y, unsigned provedor, bool tocavel, bool stale,
+static void cartao_uso(lv_obj_t *pai, int y, int altura, unsigned provedor, bool tocavel,
+                       bool online, bool stale,
                        int p5, int m5, int pw, int mw,
                        const hub_ritmo_t *ritmo, const hub_usage_t *modelo)
 {
     uint32_t cor = COR_AGENTE[provedor];
+    bool vazio = (p5 < 0 && pw < 0);
     lv_obj_t *card = lv_obj_create(pai);
     lv_obj_remove_style_all(card);
-    lv_obj_set_size(card, 432, 112);
+    lv_obj_set_size(card, 432, altura);
     lv_obj_set_pos(card, 24, y);
     lv_obj_set_scrollable(card, false);
     lv_obj_set_style_radius(card, 15, 0);
@@ -2242,14 +2295,17 @@ static void cartao_uso(lv_obj_t *pai, int y, unsigned provedor, bool tocavel, bo
         lv_obj_set_clickable(card, true);
         lv_obj_add_event_cb(card, ao_toque_cartao_uso, LV_EVENT_CLICKED, (void *)(uintptr_t)provedor);
         lv_obj_t *ch = ui_label(card, &font_inter_20, cor, LV_SYMBOL_RIGHT);
-        lv_obj_align(ch, LV_ALIGN_TOP_RIGHT, -16, 11);
+        if (vazio) lv_obj_align(ch, LV_ALIGN_RIGHT_MID, -16, 0);
+        else lv_obj_align(ch, LV_ALIGN_TOP_RIGHT, -16, 11);
     } else {
         lv_obj_set_clickable(card, false);
     }
-    lv_obj_set_pos(ui_label(card, &font_inter_24, COL_IVORY, NOME_AGENTE[provedor]), 16, 8);
+    lv_obj_set_pos(ui_label(card, &font_inter_24, COL_IVORY, NOME_AGENTE[provedor]), 16, vazio ? 14 : 8);
 
-    if (p5 < 0 && pw < 0) {
-        lv_obj_set_pos(ui_label(card, &font_inter_20, COL_MUTED, "Sem dados · Coletando"), 16, 44);
+    if (vazio) {
+        const char *msg = online ? "Sem dados · Coletando"
+                                 : (net_connected() ? "Sem conexão com o PC" : "Sem Wi-Fi");
+        lv_obj_set_pos(ui_label(card, &font_inter_20, COL_MUTED, msg), 16, 48);
         return;
     }
     if (stale) {
@@ -2294,24 +2350,58 @@ static void renderizar_uso(hub_usage_t u)
     lv_obj_clean(s_usage_panel);
     s_cartao_pressionado = NULL;
     s_uso_exibido = u;
+    bool wifi_ok = net_connected();
+    s_uso_wifi_exibido = wifi_ok;
 
     lv_obj_set_pos(ui_label(s_usage_panel, &font_inter_36, COL_IVORY, "Uso"), 24, 19);
-    const char *esq = !u.has_data ? (u.online ? "Coletando dados" : "Lumen desligado")
+    const char *esq = !wifi_ok && !u.online ? "Sem Wi-Fi"
+                      : !u.has_data ? (u.online ? "Coletando dados" : "Lumen desligado")
                       : !u.online ? "Dados desatualizados"
                       : u.via_mqtt ? "Fora de casa"
                       : u.via_relay ? "Via relay"
                                     : "PC na rede";
     const char *dir = !u.online ? "Sem conexão" : u.via_mqtt ? "MQTT" : u.via_relay ? "Relay" : "Lumen LAN";
-    lv_obj_set_pos(ui_label(s_usage_panel, &font_inter_20, u.online && u.has_data ? COL_AMBER : COL_MUTED, esq), 24, 65);
+    uint32_t cor_esq = (!u.online || u.has_data) ? COL_AMBER : COL_MUTED;
+    lv_obj_set_pos(ui_label(s_usage_panel, &font_inter_20, cor_esq, esq), 24, 65);
     lv_obj_t *origem = ui_label(s_usage_panel, &font_inter_20, COL_MUTED, dir);
     lv_obj_align(origem, LV_ALIGN_TOP_RIGHT, -24, 64);
 
-    cartao_uso(s_usage_panel, 92, 0, true, u.claude_stale,
-               u.claude_5h_pct, u.claude_5h_min, u.claude_wk_pct, u.claude_wk_min, &u.claude_ritmo, &u);
-    cartao_uso(s_usage_panel, 212, 1, true, u.codex_stale,
-               u.codex_5h_pct, u.codex_5h_min, u.codex_wk_pct, u.codex_wk_min, &u.codex_ritmo, NULL);
-    cartao_uso(s_usage_panel, 332, 2, false, u.ag_stale,
-               u.ag_5h_pct, u.ag_5h_min, u.ag_wk_pct, u.ag_wk_min, NULL, NULL);
+    if (!u.online && !u.has_data) {
+        cartao_uso(s_usage_panel, 96, 84, 0, true, false, u.claude_stale,
+                   u.claude_5h_pct, u.claude_5h_min, u.claude_wk_pct, u.claude_wk_min, &u.claude_ritmo, &u);
+        cartao_uso(s_usage_panel, 190, 84, 1, true, false, u.codex_stale,
+                   u.codex_5h_pct, u.codex_5h_min, u.codex_wk_pct, u.codex_wk_min, &u.codex_ritmo, NULL);
+        cartao_uso(s_usage_panel, 284, 84, 2, false, false, u.ag_stale,
+                   u.ag_5h_pct, u.ag_5h_min, u.ag_wk_pct, u.ag_wk_min, NULL, NULL);
+    } else if (!u.online) {
+        lv_obj_t *lista = lv_obj_create(s_usage_panel);
+        lv_obj_remove_style_all(lista);
+        lv_obj_set_size(lista, 480, 284);
+        lv_obj_set_pos(lista, 0, 92);
+        lv_obj_set_scroll_dir(lista, LV_DIR_VER);
+        lv_obj_set_scrollbar_mode(lista, LV_SCROLLBAR_MODE_OFF);
+        cartao_uso(lista, 0, 112, 0, true, false, u.claude_stale,
+                   u.claude_5h_pct, u.claude_5h_min, u.claude_wk_pct, u.claude_wk_min, &u.claude_ritmo, &u);
+        cartao_uso(lista, 120, 112, 1, true, false, u.codex_stale,
+                   u.codex_5h_pct, u.codex_5h_min, u.codex_wk_pct, u.codex_wk_min, &u.codex_ritmo, NULL);
+        cartao_uso(lista, 240, 112, 2, false, false, u.ag_stale,
+                   u.ag_5h_pct, u.ag_5h_min, u.ag_wk_pct, u.ag_wk_min, NULL, NULL);
+    } else {
+        cartao_uso(s_usage_panel, 92, 112, 0, true, true, u.claude_stale,
+                   u.claude_5h_pct, u.claude_5h_min, u.claude_wk_pct, u.claude_wk_min, &u.claude_ritmo, &u);
+        cartao_uso(s_usage_panel, 212, 112, 1, true, true, u.codex_stale,
+                   u.codex_5h_pct, u.codex_5h_min, u.codex_wk_pct, u.codex_wk_min, &u.codex_ritmo, NULL);
+        cartao_uso(s_usage_panel, 332, 112, 2, false, true, u.ag_stale,
+                   u.ag_5h_pct, u.ag_5h_min, u.ag_wk_pct, u.ag_wk_min, NULL, NULL);
+    }
+
+    if (!u.online) {
+        lv_obj_t *rec = ui_button(s_usage_panel, 432, 58, 14, COL_SURFACE, COL_DIVIDER, 1,
+                                  &font_inter_24, COL_AMBER,
+                                  wifi_ok ? "Abrir Saúde" : "Abrir Wi-Fi",
+                                  ao_recuperar_conexao, NULL);
+        lv_obj_set_pos(rec, 24, 384);
+    }
     nav_dots_create(s_usage_panel, NAV_USO, false);
 }
 
@@ -2501,8 +2591,20 @@ static void renderizar_historico(void)
     aba_historico(true, s_historico_codex);
 
     if (!hist.disponivel) {
-        lv_obj_t *m = ui_label(s_painel_historico, &font_inter_24, COL_MUTED, "Sem histórico do PC");
-        lv_obj_align(m, LV_ALIGN_TOP_MID, 0, 270);
+        bool wifi_ok = net_connected();
+        bool conectado = (s_bridge_mode == HUB_BRIDGE_LAN) || mqtt_link_connected();
+        const char *msg = !wifi_ok ? "Sem Wi-Fi"
+                          : !conectado ? "Sem conexão com o PC"
+                                       : "Sem histórico do PC";
+        lv_obj_t *m = ui_label(s_painel_historico, &font_inter_24, COL_MUTED, msg);
+        lv_obj_align(m, LV_ALIGN_TOP_MID, 0, 260);
+        if (!conectado) {
+            lv_obj_t *rec = ui_button(s_painel_historico, 432, 58, 14, COL_SURFACE, COL_DIVIDER, 1,
+                                      &font_inter_24, COL_AMBER,
+                                      wifi_ok ? "Abrir Saúde" : "Abrir Wi-Fi",
+                                      ao_recuperar_conexao, NULL);
+            lv_obj_set_pos(rec, 24, 384);
+        }
         return;
     }
     if (s_hist_legenda) {
@@ -3164,7 +3266,7 @@ void hub_tick_lvgl(void)
         !s_agent_panel && !s_pair_panel) {
         hub_usage_t uso = {0};
         hub_usage_snapshot(&uso);
-        if (!uso_igual(&uso, &s_uso_exibido)) renderizar_uso(uso);
+        if (!uso_igual(&uso, &s_uso_exibido) || s_uso_wifi_exibido != net_connected()) renderizar_uso(uso);
     }
     if (s_painel_historico && !s_historico_em_previa) {
         xSemaphoreTake(s_lock, portMAX_DELAY);

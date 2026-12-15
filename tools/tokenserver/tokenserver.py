@@ -1170,6 +1170,20 @@ def make_handler(
                 self._send_json(200, data)
                 return
 
+            if path == "/api/max-tracker":
+                tokens_data = read_tokens(
+                    sessions_dir=sessions_dir,
+                    credentials_path=credentials_path,
+                )
+                tracker = active_scanner.get_max_tracker_20w(current_tokens=tokens_data)
+                self._send_json(200, tracker)
+                return
+
+            if path == "/api/agent-history":
+                history = active_scanner.get_agent_history_24h()
+                self._send_json(200, history)
+                return
+
             if path == "/api/agents/decision":
                 if not self._require_loopback():
                     return
@@ -2179,6 +2193,53 @@ def run_self_test() -> int:
 
             st, status_res = _http_json(f"{lan_base}/api/agent-status")
             assert st == 200 and status_res["pending"]["request_id"] == lan_req_id, (st, status_res)
+
+            st, mt_res = _http_json(f"{lan_base}/api/max-tracker")
+            assert st == 200 and mt_res["v"] == 1 and mt_res["weeks"] == 20, (st, mt_res)
+            for prov in ("claude", "codex"):
+                days = mt_res[prov]["days"]
+                assert len(days) == 140, f"{prov} days len={len(days)}"
+                for peak, act in days:
+                    assert isinstance(peak, int) and -1 <= peak <= 100, (prov, peak)
+                    assert isinstance(act, int) and -1 <= act <= 2, (prov, act)
+            assert mt_res["codex"]["days"][-1][0] >= 35, mt_res["codex"]["days"][-1]
+
+            # Add finished sessions older than 95s to verify /api/agent-history 24h schema
+            old_ts = time.time() - 180
+            done_claude = tmp / "claude_projects" / "C--Users-test-projetos-bento" / "done-sess.jsonl"
+            done_claude.parent.mkdir(parents=True, exist_ok=True)
+            done_claude.write_text(
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "cwd": r"C:\Users\test\projetos\bento",
+                        "message": {
+                            "model": "claude-opus-4-6",
+                            "stop_reason": "end_turn",
+                            "content": [{"type": "text", "text": "Concluiu ajuste de teste"}],
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            os.utime(done_claude, (old_ts, old_ts))
+
+            st, hist_res = _http_json(f"{lan_base}/api/agent-history")
+            assert st == 200 and hist_res["v"] == 1 and isinstance(hist_res["partial"], bool), (st, hist_res)
+            gen_at = hist_res["generated_at"]
+            assert isinstance(gen_at, int) and gen_at >= 1_700_000_000, hist_res
+            recs = hist_res["records"]
+            assert len(recs) >= 1, hist_res
+            seen_ids = set()
+            for r in recs:
+                assert len(r["id"]) == 24 and all(c in "0123456789abcdef" for c in r["id"]), r
+                assert r["id"] not in seen_ids, r
+                seen_ids.add(r["id"])
+                assert r["provider"] in ("claude", "codex", "antigravity"), r
+                assert r["state"] in ("done", "interrupted", "canceled", "cancelled", "error", "failed"), r
+                assert gen_at - 86400 <= r["ended_at"] <= gen_at, r
+            assert any(r["provider"] == "claude" and r["project"] == "bento" for r in recs), recs
 
             # Signed POST /api/interaction/<id> from LAN peer succeeds
             ts_lan = int(time.time())

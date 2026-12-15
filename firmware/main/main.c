@@ -297,7 +297,6 @@ static void update_idle_widgets(bool preview_idle)
             lv_obj_set_style_text_color(s_weather_lbl, lv_color_hex(COL_MUTED), 0);
             lv_label_set_text(s_weather_lbl, "São Paulo · 22° Limpo");
         }
-        lv_label_set_text(s_wifi, LV_SYMBOL_WIFI);
         s_short_hint_shown = false;
     } else {
         time_t now = time(NULL);
@@ -330,8 +329,24 @@ static void update_idle_widgets(bool preview_idle)
                 lv_label_set_text(s_weather_lbl, wsum);
             }
         }
+    }
 
-        lv_label_set_text(s_wifi, net_connected() ? LV_SYMBOL_WIFI : "");
+    bool wifi_ok = preview_idle || net_connected();
+    if (wifi_ok) {
+        lv_obj_set_style_bg_opa(s_wifi_btn, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(s_wifi_btn, 0, 0);
+        lv_obj_set_style_text_color(s_wifi, lv_color_hex(COL_MUTED), 0);
+        set_text_if_changed(s_wifi, LV_SYMBOL_WIFI);
+        lv_obj_align(s_wifi, LV_ALIGN_LEFT_MID, 16, 0);
+    } else {
+        lv_obj_set_style_bg_color(s_wifi_btn, lv_color_hex(COL_SURFACE), 0);
+        lv_obj_set_style_bg_opa(s_wifi_btn, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_color(s_wifi_btn, lv_color_hex(COL_AMBER), 0);
+        lv_obj_set_style_border_width(s_wifi_btn, 1, 0);
+        lv_obj_set_style_radius(s_wifi_btn, 14, 0);
+        lv_obj_set_style_text_color(s_wifi, lv_color_hex(COL_AMBER), 0);
+        set_text_if_changed(s_wifi, LV_SYMBOL_WIFI " Off");
+        lv_obj_center(s_wifi);
     }
 
     battery_status_t b;
@@ -482,7 +497,8 @@ static void refresh_ui(lv_timer_t *t)
     set_visible(s_idle_view, is_idle && !economico);
     set_visible(s_err_view, is_err);
     set_visible(s_face, false);
-    bool barra = esp_timer_get_time() < s_barra_ate_us || hub_pedido_pendente();
+    bool sem_wifi = !MODO_PREVIA(UI_PREVIEW_IDLE) && !net_connected();
+    bool barra = esp_timer_get_time() < s_barra_ate_us || hub_pedido_pendente() || sem_wifi;
     set_visible(s_barra, barra);
     set_visible(s_hint_l, is_idle && !economico && barra);
     set_visible(s_hint_r, false);  // nada à direita do Clawd
@@ -563,15 +579,15 @@ static void build_idle_view(lv_obj_t *scr)
 {
     s_idle_view = make_view(scr);
 
-    // Esquerda: ícone de Wi-Fi (toque abre as redes).
+    // Esquerda: ícone/badge de Wi-Fi (toque abre as redes; permanece visível em âmbar quando desconectado).
     s_wifi_btn = lv_button_create(s_idle_view);
     lv_obj_remove_style_all(s_wifi_btn);
-    lv_obj_set_size(s_wifi_btn, 112, 60);
-    lv_obj_set_pos(s_wifi_btn, 0, 0);
+    lv_obj_set_size(s_wifi_btn, 118, 56);
+    lv_obj_set_pos(s_wifi_btn, 8, 2);
     lv_obj_set_ext_click_area(s_wifi_btn, 10);
     lv_obj_add_event_cb(s_wifi_btn, on_wifi, LV_EVENT_CLICKED, NULL);
     s_wifi = ui_label(s_wifi_btn, &font_inter_20, COL_MUTED, NULL);
-    lv_obj_set_pos(s_wifi, 24, 16);
+    lv_obj_align(s_wifi, LV_ALIGN_LEFT_MID, 16, 0);
 
     s_batt = ui_label(s_idle_view, &font_inter_20, COL_MUTED, NULL);
     lv_obj_align(s_batt, LV_ALIGN_TOP_RIGHT, -24, 16);
