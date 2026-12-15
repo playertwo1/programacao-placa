@@ -48,7 +48,7 @@ Sem `--once`, publica periodicamente a cada 300 s.
 | `GET /api/agent-status` | Status v2 dos agentes locais (`claude`, `codex`, `antigravity`) e objeto `pending` v2 (`request_id`, `view_sha256`, `provider`, `expires_at`, `can_approve`, `hold_ms`) quando há pedido ativo. |
 | `POST /api/interaction/<id>` | Recebe veredito assinado da placa (`approve` → `allow`, `deny` → `deny`, `terminal` → `terminal`) com HMAC-SHA256 sobre `v2\|<provider>\|<id>\|<view_sha256>\|<verdict>\|<ts>`, janela de ±90 s, conferência de `view_sha256` e uso único (`401`/`403`/`409`). |
 | `POST /api/panic` | Recebe negação de pânico assinada (`verdict: "deny"`, HMAC-SHA256 sobre `panic\|deny\|<ts>`, janela de ±90 s) e nega qualquer pedido pendente ativo. |
-| `GET /v1/ping` / `GET /api/ping` | Healthcheck LAN para a placa e o app da bandeja; inclui estado de pareamento (`pairing.configured` e `pairing.source`, sem expor segredos) e status do OpenUsage. |
+| `GET /v1/ping` / `GET /api/ping` | Healthcheck LAN para a placa e o app da bandeja; inclui estado de pareamento (`pairing.configured`, `pairing.source` e `pairing.shadowed_sources`, sem expor segredos) e status do OpenUsage. |
 | `GET /api/tokens` | Cota Claude e Codex (`5h` e `7d`, minutos até reset, flags `...Stale` e `updatedAt`). |
 | `POST /api/agents/event` | Somente loopback (`127.0.0.1` / `::1`, retorna `403` na LAN): recebe eventos `stop`, `notify`, `permission` ou `clear`. |
 | `GET /api/agents/decision?id=<id>` | Somente loopback (`127.0.0.1` / `::1`, retorna `403` na LAN): consulta o status de uma decisão (`pending`, `allow`, `deny`, `terminal`, `expired`). |
@@ -63,16 +63,16 @@ Não é necessário configurar um broker MQTT nem editar arquivos JSON manualmen
 2. Na placa, abra **Configurações → Pareamento** para ver o QR code e a chave resumida, ou abra **Wi-Fi → Configurar pelo celular**, informe o código de 6 dígitos da tela e clique em **Revelar chave de pareamento** para copiar a chave.
 3. Cole a chave hexadecimal de 64 caracteres (ou o JSON completo do QR) no diálogo **Parear placa...** e clique em **Salvar chave**.
 
-O app da bandeja grava `%LOCALAPPDATA%\ProgramacaoPlaca\pairing.json` e o `tokenserver.py` recarrega a chave automaticamente quando o arquivo é atualizado — sem reiniciar o servidor. O menu da bandeja passa a exibir `Pareamento: configurado`.
+O app da bandeja grava `%LOCALAPPDATA%\ProgramacaoPlaca\pairing.json` e o `tokenserver.py` recarrega a chave automaticamente quando o arquivo é atualizado — sem reiniciar o servidor. O menu da bandeja passa a exibir `Pareamento: configurado (bandeja)` (ou avisa quando uma variável de ambiente ou argumento externo estiver sobrescrevendo o arquivo).
 
 ### Ordem de resolução e alternativas avançadas
 
 Para aceitar decisões em `POST /api/interaction/<id>` e `POST /api/panic`, o `tokenserver.py` carrega (e recarrega automaticamente em caso de alteração no arquivo) a chave hexadecimal de 64 caracteres (campo `k`) na seguinte ordem:
 
-1. Variável de ambiente `TOKENSERVER_PAIRING_KEY` (valor direto da chave).
-2. Argumento `--pairing-key-file <caminho>` ou variável de ambiente `TOKENSERVER_KEY_FILE`.
-3. Arquivo local `tools/tokenserver/pairing.state.json` (ignorado pelo Git).
-4. `%LOCALAPPDATA%\ProgramacaoPlaca\pairing.json` (Windows, gravado pelo app da bandeja).
+1. Variável de ambiente `TOKENSERVER_PAIRING_KEY` (`env`, valor direto da chave).
+2. Argumento `--pairing-key-file <caminho>` (`cli_file`) ou variável de ambiente `TOKENSERVER_KEY_FILE` (`env_file`).
+3. `%LOCALAPPDATA%\ProgramacaoPlaca\pairing.json` (`app_data`, Windows, gravado pelo app da bandeja).
+4. Arquivo local `tools/tokenserver/pairing.state.json` (`local_state`, legado, ignorado pelo Git).
 
 O arquivo aceita o JSON completo do QR de pareamento (`{"t":"sm-mqtt","v":1,...,"k":"<64 hex>"}`), um objeto simples `{"k":"<64 hex>"}` / `{"pairing_key":"<64 hex>"}`, ou a chave em texto puro. Sem chave configurada, requisições para `/api/interaction/<id>` e `/api/panic` são recusadas com HTTP `401` e registradas em `stderr` (`tokenserver.log`) de forma redigida (sem chaves, cabeçalhos ou corpo da requisição).
 

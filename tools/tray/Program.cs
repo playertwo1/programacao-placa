@@ -55,8 +55,10 @@ internal sealed class TrayAppContext : ApplicationContext
     private bool _userStopped;
     private bool _externalServerActive;
     private bool _pairingConfigured;
+    private string _pairingSource = "none";
+    private string[] _pairingShadowedSources = Array.Empty<string>();
     private int _consecutiveFailures;
-    private bool _refreshing;
+    private Task? _inFlightRefresh;
     private long _startupDeadline;
     private DateTime _nextRestartAllowed = DateTime.MinValue;
     private string _lastSummary = "Iniciando servidor...";
@@ -81,7 +83,7 @@ internal sealed class TrayAppContext : ApplicationContext
         _itemAgentes = new ToolStripMenuItem("Agentes: aguardando...") { Enabled = false };
         _itemOpenUsage = new ToolStripMenuItem("OpenUsage: verificando...") { Enabled = false };
 
-        var itemPairBoard = new ToolStripMenuItem("Parear placa...", null, (_, _) => OpenPairingDialog());
+        var itemPairBoard = new ToolStripMenuItem("Parear placa...", null, async (_, _) => await OpenPairingDialogAsync());
         var itemCopyLanUrls = new ToolStripMenuItem("Copiar URLs da rede local", null, (_, _) => CopyLanUrlsToClipboard());
 
         _itemRestart = new ToolStripMenuItem("Reiniciar servidor", null, (_, _) => RestartServer());
@@ -418,10 +420,33 @@ internal sealed class TrayAppContext : ApplicationContext
         }
     }
 
-    private async Task RefreshStatusAsync()
+    private async Task RefreshStatusAsync(bool waitIfBusy = false)
     {
-        if (_refreshing || _userStopped) return;
-        _refreshing = true;
+        if (_userStopped) return;
+        if (_inFlightRefresh is { IsCompleted: false } inFlight)
+        {
+            if (!waitIfBusy) return;
+            try { await inFlight; } catch { }
+            if (_userStopped) return;
+        }
+        var refreshTask = RefreshStatusCoreAsync();
+        _inFlightRefresh = refreshTask;
+        try
+        {
+            await refreshTask;
+        }
+        finally
+        {
+            if (ReferenceEquals(_inFlightRefresh, refreshTask))
+            {
+                _inFlightRefresh = null;
+            }
+        }
+    }
+
+    private async Task RefreshStatusCoreAsync()
+    {
+        if (_userStopped) return;
         var current = _serverProcess;
         bool online = false;
         try
@@ -440,14 +465,12 @@ internal sealed class TrayAppContext : ApplicationContext
             int ouAccounts = 0;
             string? ouError = null;
             bool pairingConfigured = File.Exists(PairingPath);
+            string pairingSource = pairingConfigured ? "app_data" : "none";
+            string[] pairingShadowed = Array.Empty<string>();
             using (var pingDoc = JsonDocument.Parse(pingJson))
             {
-                if (pingDoc.RootElement.TryGetProperty("pairing", out var pairingEl) &&
-                    pairingEl.TryGetProperty("configured", out var confEl) &&
-                    confEl.ValueKind is JsonValueKind.True or JsonValueKind.False)
-                {
-                    pairingConfigured = confEl.GetBoolean();
-                }
+                (pairingConfigured, pairingSource, pairingShadowed) =
+                    PairingHelpers.ParsePairingPingStatus(pingDoc.RootElement, pairingConfigured);
                 if (pingDoc.RootElement.TryGetProperty("openusage", out var ou))
                 {
                     ouConnected = ou.TryGetProperty("connected", out var c) && c.GetBoolean();
@@ -473,6 +496,8 @@ internal sealed class TrayAppContext : ApplicationContext
             int total = claude + codex + agy;
             string lanIp = GetLanIp();
             _pairingConfigured = pairingConfigured;
+            _pairingSource = pairingSource;
+            _pairingShadowedSources = pairingShadowed;
             _notifyIcon.Icon = _iconOn;
             if (isManagedRunning)
             {
@@ -488,7 +513,7 @@ internal sealed class TrayAppContext : ApplicationContext
                 _itemRestart.Enabled = false;
                 _itemStatus.Text = $"● Ativo (externo) · LAN {lanIp}:{ServerPort}";
             }
-            _itemPairing.Text = pairingConfigured ? "Pareamento: configurado" : "Pareamento: pendente";
+            _itemPairing.Text = PairingHelpers.FormatPairingStatus(pairingConfigured, pairingSource);
             _itemAgentes.Text = $"Agentes: {total} ativo(s) (Claude {claude} · Codex {codex} · Agy {agy})";
             _itemOpenUsage.Text = PairingHelpers.FormatOpenUsageStatus(ouConnected, ouAccounts, ouError);
 
@@ -525,10 +550,6 @@ internal sealed class TrayAppContext : ApplicationContext
             }
             UpdateUiOffline("Sem resposta na porta 8737");
             Watchdog(ex.GetType().Name);
-        }
-        finally
-        {
-            _refreshing = false;
         }
     }
 
@@ -570,6 +591,9 @@ internal sealed class TrayAppContext : ApplicationContext
     private void UpdateUiOffline(string reason)
     {
         _externalServerActive = false;
+        _pairingConfigured = false;
+        _pairingSource = "none";
+        _pairingShadowedSources = Array.Empty<string>();
         bool isManagedRunning = _serverProcess is not null && !_serverProcess.HasExited;
         _itemStartStop.Text = isManagedRunning ? "Parar servidor" : "Iniciar servidor";
         _itemStartStop.Enabled = true;
@@ -605,19 +629,55 @@ internal sealed class TrayAppContext : ApplicationContext
         }
     }
 
-    private void OpenPairingDialog()
+    private async Task OpenPairingDialogAsync()
     {
-        using var dialog = new PairingDialog(GetLanIp(), ServerPort, _pairingConfigured, PairingPath);
-        if (dialog.ShowDialog() == DialogResult.OK)
+        using var dialog = new PairingDialog(
+            GetLanIp(),
+            ServerPort,
+            _pairingConfigured,
+            _pairingSource,
+            _pairingShadowedSources,
+            PairingPath);
+        if (dialog.ShowDialog() != DialogResult.OK)
         {
-            _pairingConfigured = true;
-            _itemPairing.Text = "Pareamento: configurado";
+            return;
+        }
+
+        if (_userStopped)
+        {
+            _notifyIcon.ShowBalloonTip(
+                3500,
+                "Programação Placa",
+                "Chave de pareamento salva em pairing.json. Inicie o servidor para aplicar.",
+                ToolTipIcon.Info);
+            return;
+        }
+
+        await RefreshStatusAsync(waitIfBusy: true);
+
+        if (PairingHelpers.IsOverrideSource(_pairingSource))
+        {
+            _notifyIcon.ShowBalloonTip(
+                5000,
+                "Programação Placa",
+                PairingHelpers.FormatPostSaveOverrideBalloon(_pairingSource),
+                ToolTipIcon.Warning);
+        }
+        else if (_pairingConfigured)
+        {
             _notifyIcon.ShowBalloonTip(
                 3000,
                 "Programação Placa",
-                "Chave de pareamento salva. Pareamento: configurado.",
+                $"Chave de pareamento salva. {_itemPairing.Text}.",
                 ToolTipIcon.Info);
-            _ = RefreshStatusAsync();
+        }
+        else
+        {
+            _notifyIcon.ShowBalloonTip(
+                4000,
+                "Programação Placa",
+                "Chave salva em pairing.json, mas não foi possível confirmar o pareamento no servidor.",
+                ToolTipIcon.Warning);
         }
     }
 
@@ -820,6 +880,90 @@ internal static class PairingHelpers
             _ => "OpenUsage: indisponível (fallback ativo)"
         };
     }
+
+    public static bool IsOverrideSource(string? source) =>
+        source is "env" or "env_file" or "cli_file";
+
+    public static string FormatPairingStatus(bool configured, string? source)
+    {
+        if (!configured)
+        {
+            return "Pareamento: pendente";
+        }
+
+        return source switch
+        {
+            "app_data" => "Pareamento: configurado (bandeja)",
+            "local_state" => "Pareamento: configurado (legado)",
+            "env" => "Pareamento: sobrescrito (variável de ambiente)",
+            "env_file" => "Pareamento: sobrescrito (variável de ambiente)",
+            "cli_file" => "Pareamento: sobrescrito (arquivo externo)",
+            "static" => "Pareamento: configurado (estático)",
+            _ => "Pareamento: configurado"
+        };
+    }
+
+    public static string? FormatOverrideWarning(string? source) => source switch
+    {
+        "env" => "Substituição externa ativa: TOKENSERVER_PAIRING_KEY tem prioridade sobre pairing.json. Remova a variável para usar a chave salva aqui.",
+        "env_file" => "Substituição externa ativa: TOKENSERVER_KEY_FILE tem prioridade sobre pairing.json. Remova a variável para usar a chave salva aqui.",
+        "cli_file" => "Substituição externa ativa: --pairing-key-file tem prioridade sobre pairing.json. Remova o argumento para usar a chave salva aqui.",
+        _ => null
+    };
+
+    public static string FormatPostSaveOverrideBalloon(string? source) => source switch
+    {
+        "env" => "Chave salva em pairing.json, mas TOKENSERVER_PAIRING_KEY tem prioridade. Remova a variável de ambiente para usar esta chave.",
+        "env_file" => "Chave salva em pairing.json, mas TOKENSERVER_KEY_FILE tem prioridade. Remova a variável de ambiente para usar esta chave.",
+        "cli_file" => "Chave salva em pairing.json, mas --pairing-key-file tem prioridade. Reinicie o servidor sem o argumento para usar esta chave.",
+        _ => "Chave salva em pairing.json, mas uma substituição externa continua ativa."
+    };
+
+    public static (bool Configured, string Source, string[] ShadowedSources) ParsePairingPingStatus(
+        JsonElement root,
+        bool fallbackConfigured)
+    {
+        bool configured = fallbackConfigured;
+        string source = fallbackConfigured ? "app_data" : "none";
+        var shadowed = new List<string>();
+
+        if (root.TryGetProperty("pairing", out var pairingEl) && pairingEl.ValueKind == JsonValueKind.Object)
+        {
+            if (pairingEl.TryGetProperty("configured", out var confEl) &&
+                confEl.ValueKind is JsonValueKind.True or JsonValueKind.False)
+            {
+                configured = confEl.GetBoolean();
+            }
+
+            if (pairingEl.TryGetProperty("source", out var srcEl) && srcEl.ValueKind == JsonValueKind.String)
+            {
+                string rawSource = (srcEl.GetString() ?? string.Empty).Trim();
+                source = string.IsNullOrEmpty(rawSource) ? (configured ? "unknown" : "none") : rawSource;
+            }
+            else
+            {
+                source = configured ? "unknown" : "none";
+            }
+
+            if (pairingEl.TryGetProperty("shadowed_sources", out var shadowedEl) &&
+                shadowedEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in shadowedEl.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.String)
+                    {
+                        string val = (item.GetString() ?? string.Empty).Trim();
+                        if (!string.IsNullOrEmpty(val))
+                        {
+                            shadowed.Add(val);
+                        }
+                    }
+                }
+            }
+        }
+
+        return (configured, source, shadowed.ToArray());
+    }
 }
 
 internal sealed class PairingDialog : Form
@@ -833,18 +977,30 @@ internal sealed class PairingDialog : Form
     private static readonly Color BgSurface = Color.FromArgb(0x1F, 0x1F, 0x23);
     private static readonly Color BgLowest = Color.FromArgb(0x0E, 0x0E, 0x12);
     private static readonly Color BgLow = Color.FromArgb(0x1B, 0x1B, 0x1F);
+    private static readonly Color BgWarningTint = Color.FromArgb(0x2F, 0x26, 0x1A);
     private static readonly Color BorderColor = Color.FromArgb(0x53, 0x44, 0x34);
+    private static readonly Color BorderAmber = Color.FromArgb(0xB4, 0x53, 0x09);
     private static readonly Color TextPrimary = Color.FromArgb(0xE4, 0xE1, 0xE7);
     private static readonly Color TextMuted = Color.FromArgb(0xD8, 0xC3, 0xAD);
     private static readonly Color AccentAmber = Color.FromArgb(0xF5, 0x9E, 0x0B);
     private static readonly Color AccentTextDark = Color.FromArgb(0x2A, 0x17, 0x00);
+    private static readonly Color WarningTextColor = Color.FromArgb(0xFD, 0xE6, 0x8A);
     private static readonly Color ValidColor = Color.FromArgb(0xFF, 0xC1, 0x74);
     private static readonly Color ErrorColor = Color.FromArgb(0xFF, 0xB4, 0xAB);
 
-    public PairingDialog(string lanIp, int port, bool isPaired, string pairingPath)
+    public PairingDialog(
+        string lanIp,
+        int port,
+        bool isPaired,
+        string pairingSource,
+        IReadOnlyList<string> shadowedSources,
+        string pairingPath)
     {
+        _ = shadowedSources;
         _pairingPath = pairingPath;
         var (tokenUrl, bridgeUrl, combinedUrls) = PairingHelpers.FormatLanUrls(lanIp, port);
+        string? overrideWarning = PairingHelpers.FormatOverrideWarning(pairingSource);
+        int bannerOffset = overrideWarning is not null ? 66 : 0;
 
         Text = "Parear placa na rede local";
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -854,7 +1010,7 @@ internal sealed class PairingDialog : Form
         ShowInTaskbar = false;
         BackColor = BgSurface;
         ForeColor = TextPrimary;
-        ClientSize = new Size(540, 442);
+        ClientSize = new Size(540, 442 + bannerOffset);
         Font = new Font("Segoe UI", 9.5f);
 
         var monoFont = new Font("Consolas", 9.5f);
@@ -873,7 +1029,7 @@ internal sealed class PairingDialog : Form
         };
         var lblSub = new Label
         {
-            Text = $"LAN {lanIp}:{port} · {(isPaired ? "Pareamento configurado" : "Pareamento pendente")}",
+            Text = $"LAN {lanIp}:{port} · {PairingHelpers.FormatPairingStatus(isPaired, pairingSource)}",
             Font = new Font("Consolas", 8.5f),
             ForeColor = TextMuted,
             AutoSize = true,
@@ -929,18 +1085,56 @@ internal sealed class PairingDialog : Form
             AutoSize = true,
             Location = new Point(20, 276)
         };
+
+        Panel? warningBanner = null;
+        if (overrideWarning is not null)
+        {
+            warningBanner = new Panel
+            {
+                Location = new Point(20, 300),
+                Size = new Size(500, 56),
+                BackColor = BgWarningTint
+            };
+            warningBanner.Paint += (_, e) =>
+            {
+                using var pen = new Pen(BorderAmber, 1f);
+                e.Graphics.DrawRectangle(pen, 0, 0, warningBanner.Width - 1, warningBanner.Height - 1);
+            };
+
+            var lblWarnIcon = new Label
+            {
+                Text = "⚠",
+                Font = new Font("Segoe UI", 11f, FontStyle.Bold),
+                ForeColor = AccentAmber,
+                AutoSize = true,
+                Location = new Point(10, 10),
+                BackColor = Color.Transparent
+            };
+            var lblWarnText = new Label
+            {
+                Text = overrideWarning,
+                Font = smallFont,
+                ForeColor = WarningTextColor,
+                Location = new Point(36, 10),
+                Size = new Size(452, 36),
+                BackColor = Color.Transparent
+            };
+            warningBanner.Controls.Add(lblWarnIcon);
+            warningBanner.Controls.Add(lblWarnText);
+        }
+
         var lblHelp = new Label
         {
             Text = "Abra Pareamento na placa (sem precisar de MQTT) ou copie a chave no portal da placa.",
             Font = smallFont,
             ForeColor = TextMuted,
             Size = new Size(500, 18),
-            Location = new Point(20, 298)
+            Location = new Point(20, 298 + bannerOffset)
         };
 
         _txtKey = new TextBox
         {
-            Location = new Point(20, 322),
+            Location = new Point(20, 322 + bannerOffset),
             Size = new Size(500, 28),
             BackColor = BgLowest,
             ForeColor = TextPrimary,
@@ -958,7 +1152,7 @@ internal sealed class PairingDialog : Form
             Font = smallFont,
             ForeColor = TextMuted,
             Size = new Size(500, 18),
-            Location = new Point(20, 354)
+            Location = new Point(20, 354 + bannerOffset)
         };
 
         // Footer
@@ -1005,6 +1199,10 @@ internal sealed class PairingDialog : Form
             lblStep2, lblHelp, _txtKey, _lblValidation,
             footerPanel
         });
+        if (warningBanner is not null)
+        {
+            Controls.Add(warningBanner);
+        }
 
         CancelButton = btnCancel;
         AcceptButton = _btnSave;
