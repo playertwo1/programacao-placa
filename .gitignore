@@ -28,3 +28,5 @@ sim-data/
 tools/tray/bin/
 tools/tray/obj/
 tools/tray/dist/
+tools/tray.Tests/bin/
+tools/tray.Tests/obj/

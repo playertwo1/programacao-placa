@@ -3,6 +3,7 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
     <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <ApplicationIcon>assets\clawd.ico</ApplicationIcon>
@@ -11,6 +12,9 @@
     <PublishSingleFile>true</PublishSingleFile>
     <SelfContained>false</SelfContained>
   </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="ProgramacaoPlacaTray.Tests" />
+  </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="assets\clawd.ico" LogicalName="clawd.ico" />
     <EmbeddedResource Include="assets\clawd_on.ico" LogicalName="clawd_on.ico" />
