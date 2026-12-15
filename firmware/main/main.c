@@ -154,21 +154,39 @@ static void poll_hold_inputs(void)
             if (s_btn_down) {
                 ESP_LOGI(TAG, "GPIO18 pressionado");
                 if (descanso_eco_acordar()) return;
-                if (hub_pedido_pendente()) inicio_panico = esp_timer_get_time();
-                else if (!wifi_ui_is_open()) {
+                if (hub_pedido_pendente()) {
+                    inicio_panico = esp_timer_get_time();
+                    hub_panico_progresso(1);
+                } else if (!wifi_ui_is_open()) {
                     ui_close_all_overlays();
                 }
             } else {
-                inicio_panico = 0;
+                if (inicio_panico) {
+                    inicio_panico = 0;
+                    hub_panico_progresso(0);
+                }
                 ESP_LOGI(TAG, "GPIO18 solto");
             }
         }
         s_btn_raw_prev = raw_down;
     }
 
-    if (raw_down && inicio_panico && esp_timer_get_time() - inicio_panico >= 3000000) {
-        inicio_panico = 0;
-        hub_panico();
+    if (raw_down && inicio_panico) {
+        if (!hub_pedido_pendente()) {
+            inicio_panico = 0;
+            hub_panico_progresso(0);
+        } else {
+            int64_t decorrido = esp_timer_get_time() - inicio_panico;
+            if (decorrido >= 3000000) {
+                inicio_panico = 0;
+                hub_panico_progresso(0);
+                hub_panico();
+            } else {
+                int pct = (int)(decorrido * 100 / 3000000);
+                if (pct < 1) pct = 1;
+                hub_panico_progresso(pct);
+            }
+        }
     }
 }
 

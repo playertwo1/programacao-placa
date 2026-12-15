@@ -966,7 +966,7 @@ class AgentState:
                 title = _truncate_utf8(raw_title, 96)
                 subtitle = _truncate_utf8(str(body.get("subtitle") or "").strip(), 64)
                 raw_prompt = str(body.get("prompt") if body.get("prompt") is not None else command).strip()
-                prompt = _truncate_utf8(raw_prompt, 64)
+                prompt = _truncate_utf8(raw_prompt, 256)
                 tool_label = _truncate_utf8(tool, 40)
                 raw_opts = body.get("options_total")
                 options_total = (
@@ -2177,6 +2177,83 @@ def run_self_test() -> int:
             assert st == 200 and res_term["decision"] == "terminal", (st, res_term)
             st, dec_term = _http_json(f"{v2_base}/api/agents/decision?id={codex_id}")
             assert st == 200 and dec_term["decision"] == "terminal", dec_term
+
+            # Long prompt (200 bytes) preserved in full for view_sha256, and dangerous Codex can_approve=False can be denied
+            long_cmd = (
+                "rm -rf ./build/artifacts && git push --force origin release/v2.4 --tags "
+                "--verbose --atomic --progress --set-upstream --force-with-lease "
+                "refs/heads/release/v2.4:refs/heads/release/v2.4 --no-verify12345"
+            )
+            assert len(long_cmd.encode("utf-8")) == 200, len(long_cmd.encode("utf-8"))
+            st, ev_long = _http_json(
+                f"{v2_base}/api/agents/event",
+                method="POST",
+                body={
+                    "event": "permission",
+                    "agent": "codex",
+                    "cwd": r"C:\Users\test\projetos\meu-app",
+                    "tool": "shell",
+                    "command": long_cmd,
+                },
+            )
+            assert st == 200, ev_long
+            long_id = ev_long["id"]
+            long_pend = ev_long["pending"]
+            assert long_pend["prompt"] == long_cmd, long_pend["prompt"]
+            assert long_pend["can_approve"] is False, long_pend
+            expected_long_fields = {k: v for k, v in long_pend.items() if k != "view_sha256"}
+            assert long_pend["view_sha256"] == compute_view_sha256(expected_long_fields), long_pend
+            hmac_codex_deny = compute_hmac_hex(
+                test_key, f"v2|codex|{long_id}|{long_pend['view_sha256']}|deny|{ts_now}"
+            )
+            st, res_deny = _http_json(
+                f"{v2_base}/api/interaction/{long_id}",
+                method="POST",
+                body={
+                    "provider": "codex",
+                    "view_sha256": long_pend["view_sha256"],
+                    "verdict": "deny",
+                    "ts": ts_now,
+                    "hmac": hmac_codex_deny,
+                },
+            )
+            assert st == 200 and res_deny["decision"] == "deny", (st, res_deny)
+            st, dec_deny = _http_json(f"{v2_base}/api/agents/decision?id={long_id}")
+            assert st == 200 and dec_deny["decision"] == "deny", dec_deny
+
+            # Over-256-byte prompt truncates cleanly at 256 UTF-8 bytes
+            over_cmd = "echo " + ("é" * 150)
+            st, ev_over = _http_json(
+                f"{v2_base}/api/agents/event",
+                method="POST",
+                body={
+                    "event": "permission",
+                    "agent": "claude",
+                    "cwd": r"C:\Users\test\projetos\meu-app",
+                    "tool": "Bash",
+                    "command": over_cmd,
+                },
+            )
+            assert st == 200, ev_over
+            over_prompt = ev_over["pending"]["prompt"]
+            assert len(over_prompt.encode("utf-8")) <= 256 and len(over_prompt.encode("utf-8")) > 200, len(over_prompt.encode("utf-8"))
+            over_fields = {k: v for k, v in ev_over["pending"].items() if k != "view_sha256"}
+            assert ev_over["pending"]["view_sha256"] == compute_view_sha256(over_fields)
+            hmac_over_deny = compute_hmac_hex(
+                test_key, f"v2|claude|{ev_over['id']}|{ev_over['pending']['view_sha256']}|deny|{ts_now}"
+            )
+            st, _ = _http_json(
+                f"{v2_base}/api/interaction/{ev_over['id']}",
+                method="POST",
+                body={
+                    "provider": "claude",
+                    "view_sha256": ev_over["pending"]["view_sha256"],
+                    "verdict": "deny",
+                    "ts": ts_now,
+                    "hmac": hmac_over_deny,
+                },
+            )
+            assert st == 200, st
 
             # POST /api/panic denies active pending request
             st, ev_panic = _http_json(

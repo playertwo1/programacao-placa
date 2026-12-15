@@ -170,7 +170,7 @@ static EXT_RAM_BSS_ATTR bool s_preview_status;
 static lv_obj_t *s_painel_agentes;
 
 typedef struct {
-    char id[33], hash[65], projeto[65], titulo[97], pergunta[97];
+    char id[33], hash[65], projeto[65], titulo[97], pergunta[257];
     time_t vence;
     unsigned opcoes;
     uint16_t hold_ms;
@@ -1069,7 +1069,13 @@ static void enviar_decisao(void)
     decisao_t decisao = s_decisao;
     pedido_t pedido = s_envio;
     pedido_t atual = pedido_atual_locked();
-    bool valido = decisao == PANICO ? fonte_locked() == FONTE_LAN :
+    fonte_t fonte = fonte_locked();
+    bool lan_panico = (decisao == PANICO && fonte == FONTE_LAN);
+    bool mqtt_panico = (decisao == PANICO && mqtt_link_connected() &&
+                        fonte_em(0, s_mqtt.ultima_us, esp_timer_get_time(), s_presenca) == FONTE_MQTT &&
+                        recebido_mqtt(&s_mqtt, HUB_MQTT_PEDIDO) &&
+                        s_mqtt.pedido.id[0] && s_mqtt.pedido.hash[0]);
+    bool valido = decisao == PANICO ? (lan_panico || mqtt_panico) :
                   atual.id[0] && !strcmp(atual.id, pedido.id) &&
                   !strcmp(atual.hash, pedido.hash) &&
                   (decisao != APROVAR || atual.aprovar);
@@ -1083,7 +1089,7 @@ static void enviar_decisao(void)
     time_t agora = time(NULL);
     int status = 0;
     if (valido && base[0] && chave[0] && agora > 1700000000 &&
-        (decisao == PANICO || agora < pedido.vence)) {
+        (decisao == PANICO ? lan_panico : agora < pedido.vence)) {
         const char *veredito = decisao == APROVAR ? "approve" :
                               decisao == TERMINAL ? "terminal" : "deny";
         if (decisao == PANICO) {
@@ -1106,23 +1112,32 @@ static void enviar_decisao(void)
         status = http_request_psram(url, HTTP_METHOD_POST, NULL, "application/json",
                                     corpo, strlen(corpo), 2500, NULL, 512);
     }
-    if (valido && status <= 0 && decisao != PANICO) {
+    if (valido && status <= 0) {
         agora = time(NULL);
+        pedido_t alvo_mqtt = {0};
+        bool alternar = false;
         xSemaphoreTake(s_lock, portMAX_DELAY);
         const pedido_t *remoto = &s_mqtt.pedido;
-        bool alternar = mqtt_link_connected() &&
+        bool mqtt_ok = mqtt_link_connected() &&
                        fonte_em(0, s_mqtt.ultima_us, esp_timer_get_time(), s_presenca) == FONTE_MQTT &&
                        recebido_mqtt(&s_mqtt, HUB_MQTT_PEDIDO) &&
-                       agora < pedido.vence && agora < remoto->vence &&
+                       remoto->id[0] && remoto->hash[0] && agora < remoto->vence;
+        if (decisao == PANICO) {
+            alternar = mqtt_ok;
+            if (alternar) alvo_mqtt = *remoto;
+        } else {
+            alternar = mqtt_ok && agora < pedido.vence &&
                        !strcmp(remoto->id, pedido.id) && !strcmp(remoto->hash, pedido.hash) &&
                        (decisao != APROVAR || remoto->aprovar);
+            if (alternar) alvo_mqtt = pedido;
+        }
         xSemaphoreGive(s_lock);
         if (alternar) {
             const char *veredito = decisao == APROVAR ? "approve" :
                                   decisao == TERMINAL ? "terminal" : "deny";
             snprintf(corpo, sizeof(corpo),
                      "{\"request_id\":\"%s\",\"view_sha256\":\"%s\",\"verdict\":\"%s\",\"ts\":%lld}",
-                     pedido.id, pedido.hash, veredito, (long long)agora);
+                     alvo_mqtt.id, alvo_mqtt.hash, veredito, (long long)agora);
             publicado = mqtt_link_publish_sealed("pc/agentes/decisao", corpo, false);
         }
     }
@@ -2574,11 +2589,18 @@ bool hub_history_preview(void)
 static void desenhar_pedido(void);
 
 static bool s_p2_bloq;             // nav_block(true) ativo (liberado uma única vez)
-static lv_obj_t *s_rotulo_prazo;   // contagem m:ss do P2 em tela cheia (etapa CHAMAR)
+static lv_obj_t *s_rotulo_prazo;   // contagem m:ss do P2 em tela cheia (CHAMAR e DECIDIR)
+static bool s_prazo_urgente;       // destaque em vermelho quando <= 15 s
 static decisao_t s_decisao_ui;     // decisão escolhida nesta tela
+static int s_resultado_ui;         // resultado capturado ao sair de ENVIANDO
 
 static lv_obj_t *s_barra_hold;     // progresso de segurar para aprovar
+static lv_obj_t *s_dica_hold;      // dica inline ao soltar antes do tempo
 static int64_t s_hold_inicio_us;   // 0 = botao solto
+static int64_t s_dica_hold_ate_us; // 0 = dica oculta
+
+static lv_obj_t *s_panico_barra_box;
+static lv_obj_t *s_panico_barra_fill;
 
 static void aplicar_decisao(decisao_t decisao)
 {
@@ -2587,6 +2609,7 @@ static void aplicar_decisao(decisao_t decisao)
     } else if (s_etapa == DECIDIR && time(NULL) < s_exibido.vence) {
         s_decisao_ui = decisao;
         if (s_previa_pedido) {
+            s_resultado_ui = 1;
             s_etapa = FEITO;
             s_prazo_ui = esp_timer_get_time() + 2500000;
         } else {
@@ -2594,9 +2617,10 @@ static void aplicar_decisao(decisao_t decisao)
             pedido_t atual = pedido_atual_locked();
             if (!s_decisao && atual.id[0] && !strcmp(atual.id, s_exibido.id) &&
                 !strcmp(atual.hash, s_exibido.hash) &&
-                (decisao == TERMINAL || atual.aprovar)) {
+                (decisao != APROVAR || atual.aprovar)) {
                 s_envio = s_exibido;
                 s_resultado = 0;
+                s_resultado_ui = 0;
                 s_decisao = decisao;
                 s_etapa = ENVIANDO;
             }
@@ -2611,15 +2635,25 @@ static void decidir_pedido(lv_event_t *e)
     aplicar_decisao((decisao_t)(intptr_t)lv_event_get_user_data(e));
 }
 
-// Aprovar perigoso: so vale segurando hold_ms; soltar antes nao faz nada.
+// Aprovar perigoso: so vale segurando hold_ms; soltar antes mostra dica por 1,5 s.
 static void segurar_aprovar(lv_event_t *e)
 {
     lv_event_code_t codigo = lv_event_get_code(e);
     if (codigo == LV_EVENT_PRESSED) {
         s_hold_inicio_us = esp_timer_get_time();
+        s_dica_hold_ate_us = 0;
+        if (s_dica_hold) lv_obj_add_flag(s_dica_hold, LV_OBJ_FLAG_HIDDEN);
     } else if (codigo == LV_EVENT_RELEASED || codigo == LV_EVENT_PRESS_LOST) {
-        s_hold_inicio_us = 0;
-        if (s_barra_hold) lv_obj_set_width(s_barra_hold, 0);
+        if (s_hold_inicio_us) {
+            s_hold_inicio_us = 0;
+            if (s_barra_hold) lv_obj_set_width(s_barra_hold, 0);
+            if (s_dica_hold && s_exibido.hold_ms) {
+                unsigned seg = (s_exibido.hold_ms + 999) / 1000;
+                lv_label_set_text_fmt(s_dica_hold, "Segure por %us para confirmar", seg);
+                lv_obj_remove_flag(s_dica_hold, LV_OBJ_FLAG_HIDDEN);
+                s_dica_hold_ate_us = esp_timer_get_time() + 1500000;
+            }
+        }
     }
 }
 
@@ -2627,20 +2661,75 @@ static void ignorar_clique(lv_event_t *e) { (void)e; }
 
 static void atualizar_hold(void)
 {
+    if (s_dica_hold_ate_us && esp_timer_get_time() >= s_dica_hold_ate_us) {
+        s_dica_hold_ate_us = 0;
+        if (s_dica_hold) lv_obj_add_flag(s_dica_hold, LV_OBJ_FLAG_HIDDEN);
+    }
     if (!s_hold_inicio_us || !s_barra_hold || s_etapa != DECIDIR || !s_exibido.hold_ms) return;
-    int segurado = (int)((esp_timer_get_time() - s_hold_inicio_us) / 1000);
-    if (segurado >= s_exibido.hold_ms) {
+    int64_t decorrido_us = esp_timer_get_time() - s_hold_inicio_us;
+    int64_t meta_us = (int64_t)s_exibido.hold_ms * 1000LL;
+    if (decorrido_us >= meta_us) {
         s_hold_inicio_us = 0;
         aplicar_decisao(APROVAR);
         return;
     }
-    lv_obj_set_width(s_barra_hold, 432 * segurado / s_exibido.hold_ms);
+    lv_obj_set_width(s_barra_hold, (int)(432LL * decorrido_us / meta_us));
 }
 
 static void fechar_vencido(lv_event_t *e)
 {
     (void)e;
     hub_agent_ui_close();
+}
+
+static void ao_abrir_pareamento(lv_event_t *e)
+{
+    (void)e;
+    hub_agent_ui_close();
+    hub_pair_ui_open();
+}
+
+static void ao_tentar_novamente(lv_event_t *e)
+{
+    (void)e;
+    if (s_decisao_ui == PANICO) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        if (!s_decisao) {
+            s_resultado = 0;
+            s_decisao = PANICO;
+        }
+        xSemaphoreGive(s_lock);
+        s_resultado_ui = 0;
+        s_etapa = ENVIANDO;
+        desenhar_pedido();
+        return;
+    }
+    if (time(NULL) >= s_exibido.vence) {
+        s_etapa = VENCIDO;
+        s_prazo_ui = esp_timer_get_time() + 2500000;
+        desenhar_pedido();
+        return;
+    }
+    bool reenviado = false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    pedido_t atual = pedido_atual_locked();
+    if (!s_decisao && s_decisao_ui != SEM_DECISAO &&
+        atual.id[0] && !strcmp(atual.id, s_exibido.id) &&
+        !strcmp(atual.hash, s_exibido.hash) &&
+        (s_decisao_ui != APROVAR || atual.aprovar)) {
+        s_envio = s_exibido;
+        s_resultado = 0;
+        s_decisao = s_decisao_ui;
+        reenviado = true;
+    }
+    xSemaphoreGive(s_lock);
+    if (reenviado) {
+        s_resultado_ui = 0;
+        s_etapa = ENVIANDO;
+        desenhar_pedido();
+    } else {
+        hub_agent_ui_close();
+    }
 }
 
 // Alvo de 80 px de altura (cartão de 64 px com área de toque estendida).
@@ -2680,10 +2769,42 @@ static void desenhar_anel(lv_event_t *e)
 static void texto_corpo(const char *texto, int y)
 {
     lv_obj_t *corpo = ui_label(s_agent_panel, &font_inter_24, COL_IVORY, texto);
-    lv_obj_set_size(corpo, 432, 74);
-    lv_label_set_long_mode(corpo, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_size(corpo, 432, 130);
+    lv_label_set_long_mode(corpo, LV_LABEL_LONG_MODE_WRAP);
     lv_obj_set_style_text_line_space(corpo, 8, 0);
     lv_obj_set_pos(corpo, 24, y);
+}
+
+static void texto_corpo_rolavel(const char *texto, int y, int altura)
+{
+    lv_obj_t *box = lv_obj_create(s_agent_panel);
+    lv_obj_remove_style_all(box);
+    lv_obj_set_size(box, 432, altura);
+    lv_obj_set_pos(box, 24, y);
+    lv_obj_set_style_bg_color(box, lv_color_hex(0x131317), 0);
+    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(box, 1, 0);
+    lv_obj_set_style_border_color(box, lv_color_hex(COL_DIVIDER), 0);
+    lv_obj_set_style_border_opa(box, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(box, 12, 0);
+    lv_obj_set_style_pad_top(box, 12, 0);
+    lv_obj_set_style_pad_bottom(box, 12, 0);
+    lv_obj_set_style_pad_left(box, 14, 0);
+    lv_obj_set_style_pad_right(box, 18, 0);
+    lv_obj_set_scroll_dir(box, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(box, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_set_style_width(box, 4, LV_PART_SCROLLBAR);
+    lv_obj_set_style_radius(box, LV_RADIUS_CIRCLE, LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_color(box, lv_color_hex(COL_MUTED), LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_opa(box, LV_OPA_70, LV_PART_SCROLLBAR);
+    lv_obj_set_style_pad_right(box, 5, LV_PART_SCROLLBAR);
+    lv_obj_set_style_pad_top(box, 8, LV_PART_SCROLLBAR);
+    lv_obj_set_style_pad_bottom(box, 8, LV_PART_SCROLLBAR);
+
+    lv_obj_t *corpo = ui_label(box, &font_inter_24, COL_IVORY, texto);
+    lv_obj_set_width(corpo, 398);
+    lv_label_set_long_mode(corpo, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_line_space(corpo, 6, 0);
 }
 
 static void desenhar_pedido(void)
@@ -2700,8 +2821,11 @@ static void desenhar_pedido(void)
     lv_obj_clean(s_agent_panel);
     s_anel_pedido = NULL;
     s_rotulo_prazo = NULL;
+    s_prazo_urgente = false;
     s_barra_hold = NULL;
+    s_dica_hold = NULL;
     s_hold_inicio_us = 0;
+    s_dica_hold_ate_us = 0;
     const uint32_t cor = s_exibido.codex ? COL_CODEX : COL_AMBER;
     const char *nome = s_exibido.codex ? "Codex" : "Claude";
     char sub[96];
@@ -2731,7 +2855,8 @@ static void desenhar_pedido(void)
         lv_obj_center(ui_label(bento, &font_inter_24, 0x37251B, "^_^"));
         char prazo[16];
         texto_prazo(s_exibido.vence, prazo, sizeof(prazo));
-        s_rotulo_prazo = ui_label(s_agent_panel, &font_inter_36, cor, prazo);
+        s_prazo_urgente = (s_exibido.vence - time(NULL)) <= 15;
+        s_rotulo_prazo = ui_label(s_agent_panel, &font_inter_36, s_prazo_urgente ? COL_RED : cor, prazo);
         lv_obj_align(s_rotulo_prazo, LV_ALIGN_TOP_MID, 0, 322);
         botao_pedido("Toque para ver", 24, 376, 432, SEM_DECISAO, cor, NULL);
     } else if (s_etapa == DECIDIR) {
@@ -2741,25 +2866,37 @@ static void desenhar_pedido(void)
         if (privado) snprintf(sub, sizeof(sub), "%s · Conteúdo oculto", nome);
         else if (so_pc) snprintf(sub, sizeof(sub), "%s · Aprovação no PC", nome);
         cabecalho_v2(s_agent_panel, titulo, sub, COL_MUTED, false);
-        if (privado) {
-            texto_corpo("Confira o pedido no PC.", 142);
-        } else if (so_pc) {
-            texto_corpo(s_exibido.pergunta[0] ? s_exibido.pergunta : "Este pedido precisa ser revisado no terminal.", 142);
-        } else {
-            texto_corpo(s_exibido.pergunta[0] ? s_exibido.pergunta : s_exibido.titulo, 142);
-        }
+
+        char prazo[16];
+        texto_prazo(s_exibido.vence, prazo, sizeof(prazo));
+        s_prazo_urgente = (s_exibido.vence - time(NULL)) <= 15;
+        s_rotulo_prazo = ui_label(s_agent_panel, &font_inter_24, s_prazo_urgente ? COL_RED : cor, prazo);
+        lv_obj_align(s_rotulo_prazo, LV_ALIGN_TOP_RIGHT, -24, 38);
+
+        const char *corpo_txt = privado ? "Confira o pedido no PC." :
+                                so_pc ? (s_exibido.pergunta[0] ? s_exibido.pergunta : "Este pedido precisa ser revisado no terminal.") :
+                                (s_exibido.pergunta[0] ? s_exibido.pergunta : s_exibido.titulo);
+        texto_corpo_rolavel(corpo_txt, 126, so_pc ? 220 : 140);
+
         unsigned outras = s_exibido.opcoes - (s_exibido.opcoes && s_exibido.aprovar);
-        if (outras > 0 && !so_pc) {
+        if (outras > 0 && !so_pc && !s_exibido.hold_ms) {
             lv_obj_t *opcoes = ui_label(s_agent_panel, &font_inter_20, COL_MUTED, "");
             lv_label_set_text_fmt(opcoes, "+%u %s no PC", outras, outras == 1 ? "opção" : "opções");
-            lv_obj_set_pos(opcoes, 24, 231);
+            lv_obj_set_pos(opcoes, 24, 272);
         }
-        if (so_pc) {
-            botao_pedido("Deixar no PC", 24, 376, 432, TERMINAL, COL_IVORY, NULL);
-        } else {
+        if (!so_pc) {
             if (s_exibido.hold_ms) {
-                lv_obj_t *aprovar = botao_pedido("Segure para aprovar", 24, 266, 432, APROVAR,
+                unsigned seg = (s_exibido.hold_ms + 999) / 1000;
+                char rotulo_hold[40];
+                snprintf(rotulo_hold, sizeof(rotulo_hold), "Segure %us para aprovar", seg);
+                s_dica_hold = ui_label(s_agent_panel, &font_inter_20, COL_AMBER, "");
+                lv_obj_align(s_dica_hold, LV_ALIGN_TOP_MID, 0, 272);
+                lv_obj_add_flag(s_dica_hold, LV_OBJ_FLAG_HIDDEN);
+
+                lv_obj_t *aprovar = botao_pedido(rotulo_hold, 24, 296, 432, APROVAR,
                                                  COL_AMBER, ignorar_clique);
+                lv_obj_set_style_pad_all(aprovar, 0, 0);
+                lv_obj_set_style_clip_corner(aprovar, true, 0);
                 s_barra_hold = lv_obj_create(aprovar);
                 lv_obj_remove_style_all(s_barra_hold);
                 lv_obj_set_size(s_barra_hold, 0, 64);
@@ -2773,11 +2910,12 @@ static void desenhar_pedido(void)
                 lv_obj_add_event_cb(aprovar, segurar_aprovar, LV_EVENT_RELEASED, NULL);
                 lv_obj_add_event_cb(aprovar, segurar_aprovar, LV_EVENT_PRESS_LOST, NULL);
             } else {
-                botao_pedido(s_exibido.opcoes ? "Aprovar (recomendada)" : "Aprovar", 24, 266, 432, APROVAR, COL_AMBER, NULL);
+                botao_pedido(s_exibido.opcoes ? "Aprovar (recomendada)" : "Aprovar", 24, 296, 432, APROVAR, COL_AMBER, NULL);
             }
-            botao_pedido("Negar", 24, 361, 208, NEGAR, COL_IVORY, NULL);
-            botao_pedido("Deixar no PC", 248, 361, 208, TERMINAL, COL_IVORY, NULL);
         }
+        lv_obj_t *negar = botao_pedido("Negar", 24, 376, 208, NEGAR, COL_IVORY, NULL);
+        lv_obj_set_style_border_color(negar, lv_color_hex(0xA40217), 0);
+        botao_pedido("Deixar no PC", 248, 376, 208, TERMINAL, COL_IVORY, NULL);
     } else if (s_etapa == VENCIDO) {
         cabecalho_v2(s_agent_panel, "Prazo encerrado", "Pedido vencido", COL_MUTED, false);
         texto_corpo("Voltou para o terminal.", 142);
@@ -2786,11 +2924,19 @@ static void desenhar_pedido(void)
         cabecalho_v2(s_agent_panel, "Enviando…", sub, COL_MUTED, false);
         texto_corpo("Aguardando a confirmação.", 142);
     } else {
-        bool nao_pareada = (s_resultado == -2) && !s_previa_pedido;
-        bool confira = (s_resultado < 0 || s_resultado == 2) && !s_previa_pedido;
+        bool nao_pareada = (s_resultado_ui == -2) && !s_previa_pedido;
+        bool falha_envio = (s_resultado_ui == -1) && !s_previa_pedido;
+        bool confira = (s_resultado_ui < 0 || s_resultado_ui == 2) && !s_previa_pedido;
         if (nao_pareada) {
             cabecalho_v2(s_agent_panel, "Placa não pareada", "Pareie no app da bandeja", COL_AMBER, false);
             texto_corpo("Abra Parear placa... na bandeja do PC e salve a chave desta placa.", 142);
+            botao_pedido("Parear placa", 24, 296, 432, SEM_DECISAO, COL_AMBER, ao_abrir_pareamento);
+            botao_pedido("Fechar", 24, 376, 432, SEM_DECISAO, COL_IVORY, fechar_vencido);
+        } else if (falha_envio) {
+            cabecalho_v2(s_agent_panel, "Confira no PC", "Resposta não confirmada", COL_RED, false);
+            texto_corpo("Não foi possível enviar a decisão. Tente novamente ou confira no PC.", 142);
+            botao_pedido("Tentar novamente", 24, 296, 432, SEM_DECISAO, COL_AMBER, ao_tentar_novamente);
+            botao_pedido("Fechar", 24, 376, 432, SEM_DECISAO, COL_IVORY, fechar_vencido);
         } else {
             char titulo[40];
             if (confira) strlcpy(titulo, "Confira no PC", sizeof(titulo));
@@ -2809,6 +2955,7 @@ static void abrir_pedido(pedido_t pedido, bool previa, etapa_pedido_t etapa)
     s_previa_pedido = previa;
     s_etapa = etapa;
     s_decisao_ui = SEM_DECISAO;
+    s_resultado_ui = 0;
     s_inicio_alerta = time(NULL);
     s_toques = 0;
     s_proximo_toque = 0;
@@ -2863,8 +3010,11 @@ void hub_agent_ui_close(void)
     s_agent_panel = NULL;
     s_anel_pedido = NULL;
     s_rotulo_prazo = NULL;
+    s_prazo_urgente = false;
     s_barra_hold = NULL;
+    s_dica_hold = NULL;
     s_hold_inicio_us = 0;
+    s_dica_hold_ate_us = 0;
     if (s_p2_bloq) {
         s_p2_bloq = false;
         nav_block(false);
@@ -2880,8 +3030,47 @@ bool hub_pedido_pendente(void)
     return pendente;
 }
 
+void hub_panico_progresso(int pct)
+{
+    if (pct <= 0) {
+        if (s_panico_barra_box) {
+            lv_obj_delete(s_panico_barra_box);
+            s_panico_barra_box = NULL;
+            s_panico_barra_fill = NULL;
+        }
+        return;
+    }
+    if (pct > 100) pct = 100;
+    if (!s_panico_barra_box) {
+        s_panico_barra_box = lv_obj_create(lv_layer_top());
+        lv_obj_remove_style_all(s_panico_barra_box);
+        lv_obj_set_size(s_panico_barra_box, 480, 40);
+        lv_obj_set_pos(s_panico_barra_box, 0, 0);
+        lv_obj_set_style_bg_color(s_panico_barra_box, lv_color_hex(0x3B0810), 0);
+        lv_obj_set_style_bg_opa(s_panico_barra_box, LV_OPA_COVER, 0);
+        lv_obj_set_clickable(s_panico_barra_box, false);
+        lv_obj_set_scrollable(s_panico_barra_box, false);
+
+        s_panico_barra_fill = lv_obj_create(s_panico_barra_box);
+        lv_obj_remove_style_all(s_panico_barra_fill);
+        lv_obj_set_size(s_panico_barra_fill, 480 * pct / 100, 40);
+        lv_obj_set_pos(s_panico_barra_fill, 0, 0);
+        lv_obj_set_style_bg_color(s_panico_barra_fill, lv_color_hex(COL_RED), 0);
+        lv_obj_set_style_bg_opa(s_panico_barra_fill, LV_OPA_80, 0);
+        lv_obj_set_clickable(s_panico_barra_fill, false);
+
+        lv_obj_t *lbl = ui_label(s_panico_barra_box, &font_inter_20, COL_IVORY,
+                                 "Segure 3s para negar (pânico)");
+        lv_obj_center(lbl);
+    } else if (s_panico_barra_fill) {
+        lv_obj_set_width(s_panico_barra_fill, 480 * pct / 100);
+    }
+    lv_obj_move_foreground(s_panico_barra_box);
+}
+
 void hub_panico(void)
 {
+    hub_panico_progresso(0);
     xSemaphoreTake(s_lock, portMAX_DELAY);
     if (!s_decisao) {
         s_decisao = PANICO;
@@ -2892,6 +3081,7 @@ void hub_panico(void)
     xSemaphoreGive(s_lock);
     if (s_agent_panel && !s_previa_pedido) {
         s_decisao_ui = PANICO;
+        s_resultado_ui = 0;
         s_etapa = ENVIANDO;
         desenhar_pedido();
     }
@@ -2914,13 +3104,15 @@ static void atualizar_pedido(void)
     atualizar_hold();
     // O P2 fica acima de qualquer coisa aberta (sem fechar nada por baixo).
     if (lv_obj_get_child(lv_layer_top(), -1) != s_agent_panel) lv_obj_move_foreground(s_agent_panel);
+    if (s_panico_barra_box) lv_obj_move_foreground(s_panico_barra_box);
     if (s_etapa == ENVIANDO && resultado) {
+        s_resultado_ui = resultado;
         s_etapa = FEITO;
-        s_prazo_ui = agora_us + (resultado == -2 ? 4000000 : 2500000);
+        s_prazo_ui = resultado < 0 ? 0 : (agora_us + 2500000);
         desenhar_pedido();
     }
     if (s_etapa == FEITO || s_etapa == VENCIDO) {
-        if (agora_us >= s_prazo_ui) hub_agent_ui_close();
+        if (s_prazo_ui && agora_us >= s_prazo_ui) hub_agent_ui_close();
         return;
     }
     if (s_etapa == ENVIANDO) return;
@@ -2940,6 +3132,12 @@ static void atualizar_pedido(void)
         char prazo[16];
         texto_prazo(s_exibido.vence, prazo, sizeof(prazo));
         if (strcmp(lv_label_get_text(s_rotulo_prazo), prazo)) lv_label_set_text(s_rotulo_prazo, prazo);
+        bool urgente = (s_exibido.vence - agora) <= 15;
+        if (urgente != s_prazo_urgente) {
+            s_prazo_urgente = urgente;
+            uint32_t cor_prazo = urgente ? COL_RED : (s_exibido.codex ? COL_CODEX : COL_AMBER);
+            lv_obj_set_style_text_color(s_rotulo_prazo, lv_color_hex(cor_prazo), 0);
+        }
     }
     if (s_anel_pedido) {
         int angulo = 360 * (s_exibido.vence - agora) /
