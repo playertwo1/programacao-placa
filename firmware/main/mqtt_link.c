@@ -67,6 +67,14 @@ static bool s_started;
 // Remontagem de mensagens fragmentadas pelo esp-mqtt.
 static EXT_RAM_BSS_ATTR char s_rx_topic[128];
 static char *s_rx_buf;
+static size_t s_rx_cap;
+
+static void reset_rx_buf(void)
+{
+    free(s_rx_buf);
+    s_rx_buf = NULL;
+    s_rx_cap = 0;
+}
 
 static void nvs_put(const char *k, const char *v)
 {
@@ -331,26 +339,50 @@ static void handle_msg(const char *topic, const char *payload, size_t len)
 
 static void on_data(esp_mqtt_event_handle_t ev)
 {
+    if (!ev) return;
+    if (ev->topic_len < 0 || ev->total_data_len < 0 ||
+        ev->current_data_offset < 0 || ev->data_len < 0) {
+        reset_rx_buf();
+        return;
+    }
     if (ev->current_data_offset == 0) {
-        free(s_rx_buf);
-        s_rx_buf = NULL;
+        reset_rx_buf();
+        if (ev->topic_len > 0 && !ev->topic) return;
         size_t tl = (size_t)ev->topic_len < sizeof(s_rx_topic) - 1 ? (size_t)ev->topic_len : sizeof(s_rx_topic) - 1;
-        memcpy(s_rx_topic, ev->topic, tl);
+        if (tl > 0) memcpy(s_rx_topic, ev->topic, tl);
         s_rx_topic[tl] = '\0';
         const char *sub = strrchr(s_rx_topic, '/');
         int limite = RX_MAX;
         if (sub && !strcmp(sub, "/max-tracker")) limite = RX_HIST_MAX;
         else if (sub && !strcmp(sub, "/historico-24h")) limite = HIST_AG_ENVELOPE_MAX;
         if (ev->total_data_len > limite) return;
-        s_rx_buf = heap_caps_malloc((size_t)ev->total_data_len + 1, MALLOC_CAP_SPIRAM);
+        size_t total = (size_t)ev->total_data_len;
+        s_rx_buf = heap_caps_malloc(total + 1, MALLOC_CAP_SPIRAM);
+        if (!s_rx_buf) return;
+        s_rx_cap = total;
     }
     if (!s_rx_buf) return;
-    memcpy(s_rx_buf + ev->current_data_offset, ev->data, (size_t)ev->data_len);
-    if (ev->current_data_offset + ev->data_len >= ev->total_data_len) {
-        s_rx_buf[ev->total_data_len] = '\0';
-        handle_msg(s_rx_topic, s_rx_buf, (size_t)ev->total_data_len);
-        free(s_rx_buf);
-        s_rx_buf = NULL;
+    if ((size_t)ev->total_data_len != s_rx_cap) {
+        reset_rx_buf();
+        return;
+    }
+    size_t off = (size_t)ev->current_data_offset;
+    size_t dlen = (size_t)ev->data_len;
+    if (off > s_rx_cap || dlen > s_rx_cap - off) {
+        reset_rx_buf();
+        return;
+    }
+    if (dlen > 0) {
+        if (!ev->data) {
+            reset_rx_buf();
+            return;
+        }
+        memcpy(s_rx_buf + off, ev->data, dlen);
+    }
+    if (off + dlen >= s_rx_cap) {
+        s_rx_buf[s_rx_cap] = '\0';
+        handle_msg(s_rx_topic, s_rx_buf, s_rx_cap);
+        reset_rx_buf();
     }
 }
 
@@ -396,6 +428,7 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         break;
     case MQTT_EVENT_DISCONNECTED:
         s_connected = false;
+        reset_rx_buf();
         hist_ag_presenca(false);
         hub_mqtt_invalidar();
         hub_lumen_presenca_reset();
@@ -431,6 +464,7 @@ static void stop_client(void)
         esp_mqtt_client_stop(cliente);
         esp_mqtt_client_destroy(cliente);
     }
+    reset_rx_buf();
     s_connected = false;
     hub_mqtt_invalidar();
     hub_lumen_presenca_reset();
