@@ -50,7 +50,7 @@ static void conexoes(char *broker, size_t nb, char *titulo, size_t nt, char *det
     bool on = tem && uso.online;
     strlcpy(titulo, on ? "Lumen online" : "Lumen offline", nt);
     if (!on) strlcpy(detalhe, tem && uso.has_data ? "Sem dados recentes" : "Sem dados do Lumen", nd);
-    else snprintf(detalhe, nd, "Origem dos dados · %s", uso.via_mqtt ? "Broker" : (uso.via_relay ? "LAN" : "Local"));
+    else snprintf(detalhe, nd, "Origem dos dados · %s", uso.via_mqtt ? "Broker" : (uso.via_relay ? "Relay" : "LAN"));
 
     if (st.last_error[0] && !st.connected) snprintf(msgs, nm, "%.46s", st.last_error);
     else snprintf(msgs, nm, "%lu recebidas · %lu enviadas", (unsigned long)st.rx, (unsigned long)st.tx);
