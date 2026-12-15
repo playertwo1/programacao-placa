@@ -525,13 +525,25 @@ def _extract_pairing_key_from_file(path: Path) -> str:
     return ""
 
 
-def _default_pairing_key_candidates() -> list[tuple[str, Path]]:
-    candidates: list[tuple[str, Path]] = [
-        ("local_state", Path(__file__).resolve().parent / "pairing.state.json"),
-    ]
-    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
-    if local_app_data:
-        candidates.append(("app_data", Path(local_app_data) / "ProgramacaoPlaca" / "pairing.json"))
+def _default_pairing_key_candidates(
+    local_state_path: Path | None = None,
+    app_data_path: Path | None = None,
+) -> list[tuple[str, Path]]:
+    candidates: list[tuple[str, Path]] = []
+    if app_data_path is not None:
+        candidates.append(("app_data", Path(app_data_path)))
+    else:
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app_data:
+            candidates.append(("app_data", Path(local_app_data) / "ProgramacaoPlaca" / "pairing.json"))
+    candidates.append(
+        (
+            "local_state",
+            Path(local_state_path)
+            if local_state_path is not None
+            else Path(__file__).resolve().parent / "pairing.state.json",
+        )
+    )
     return candidates
 
 
@@ -539,23 +551,80 @@ def _default_pairing_key_paths() -> list[Path]:
     return [path for _, path in _default_pairing_key_candidates()]
 
 
-def _resolve_pairing_key_with_source(key_file: Path | None = None) -> tuple[str, str]:
-    """Resolve board pairing key and non-secret source label without logging secrets."""
+def _pairing_file_candidates(
+    key_file: Path | None = None,
+    local_state_path: Path | None = None,
+    app_data_path: Path | None = None,
+) -> list[tuple[str, Path]]:
+    files: list[tuple[str, Path]] = []
+    if key_file is not None:
+        files.append(("cli_file", Path(key_file)))
+    env_file = os.environ.get(PAIRING_KEY_FILE_ENV, "").strip()
+    if env_file:
+        files.append(("env_file", Path(env_file)))
+    files.extend(
+        _default_pairing_key_candidates(
+            local_state_path=local_state_path,
+            app_data_path=app_data_path,
+        )
+    )
+    return files
+
+
+def _collect_shadowed_sources(
+    remaining_candidates: list[tuple[str, Path]],
+) -> list[str]:
+    shadowed: list[str] = []
+    for source, candidate in remaining_candidates:
+        if _extract_pairing_key_from_file(candidate):
+            shadowed.append(source)
+    return shadowed
+
+
+def _resolve_pairing_key_details(
+    key_file: Path | None = None,
+    local_state_path: Path | None = None,
+    app_data_path: Path | None = None,
+) -> tuple[str, str, list[str]]:
+    """Resolve board pairing key, active source label, and shadowed lower-precedence sources."""
+    file_candidates = _pairing_file_candidates(
+        key_file=key_file,
+        local_state_path=local_state_path,
+        app_data_path=app_data_path,
+    )
     env_key = os.environ.get(PAIRING_KEY_ENV, "").strip()
     if env_key:
-        return env_key, "env"
+        return env_key, "env", _collect_shadowed_sources(file_candidates)
     if key_file is not None:
         key = _extract_pairing_key_from_file(Path(key_file))
-        return (key, "cli_file") if key else ("", "none")
+        if not key:
+            return "", "none", []
+        return key, "cli_file", _collect_shadowed_sources(file_candidates[1:])
     env_file = os.environ.get(PAIRING_KEY_FILE_ENV, "").strip()
     if env_file:
         key = _extract_pairing_key_from_file(Path(env_file))
-        return (key, "env_file") if key else ("", "none")
-    for source, candidate in _default_pairing_key_candidates():
+        if not key:
+            return "", "none", []
+        return key, "env_file", _collect_shadowed_sources(file_candidates[1:])
+    for idx, (source, candidate) in enumerate(file_candidates):
         key = _extract_pairing_key_from_file(candidate)
         if key:
-            return key, source
-    return "", "none"
+            return key, source, _collect_shadowed_sources(file_candidates[idx + 1 :])
+    return "", "none", []
+
+
+def _resolve_pairing_key_with_source(
+    key_file: Path | None = None,
+    local_state_path: Path | None = None,
+    app_data_path: Path | None = None,
+) -> tuple[str, str]:
+    """Resolve board pairing key and non-secret source label without logging secrets."""
+    key, source, _ = _resolve_pairing_key_details(
+        key_file=key_file,
+        local_state_path=local_state_path,
+        app_data_path=app_data_path,
+    )
+    return key, source
 
 
 def load_pairing_key(key_file: Path | None = None) -> str:
@@ -571,29 +640,34 @@ class PairingKeyStore:
         self,
         static_key: str | None = None,
         key_file: Path | None = None,
+        local_state_path: Path | None = None,
+        app_data_path: Path | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self._static_override = static_key is not None
         self._key = (static_key or "").strip() if self._static_override else ""
         self._source = ("static" if self._key else "none") if self._static_override else "none"
+        self._shadowed_sources: list[str] = []
         self._key_file = Path(key_file) if key_file is not None else None
+        self._local_state_path = Path(local_state_path) if local_state_path is not None else None
+        self._app_data_path = Path(app_data_path) if app_data_path is not None else None
         self._signature: tuple[object, ...] | None = None
         if not self._static_override:
             self._refresh_locked()
 
     def _candidate_signature(self) -> tuple[object, ...]:
         env_key = os.environ.get(PAIRING_KEY_ENV, "").strip()
-        if env_key:
-            return ("env", len(env_key), hashlib.sha256(env_key.encode("utf-8")).digest())
-        if self._key_file is not None:
-            files = [("cli_file", self._key_file)]
-        else:
-            env_file = os.environ.get(PAIRING_KEY_FILE_ENV, "").strip()
-            if env_file:
-                files = [("env_file", Path(env_file))]
-            else:
-                files = _default_pairing_key_candidates()
-        parts: list[object] = ["files"]
+        env_part: object = (
+            ("env", len(env_key), hashlib.sha256(env_key.encode("utf-8")).digest())
+            if env_key
+            else ("env", 0, b"")
+        )
+        files = _pairing_file_candidates(
+            key_file=self._key_file,
+            local_state_path=self._local_state_path,
+            app_data_path=self._app_data_path,
+        )
+        parts: list[object] = [env_part]
         for source, path in files:
             try:
                 st = path.stat()
@@ -608,7 +682,11 @@ class PairingKeyStore:
         sig = self._candidate_signature()
         if sig == self._signature:
             return
-        self._key, self._source = _resolve_pairing_key_with_source(key_file=self._key_file)
+        self._key, self._source, self._shadowed_sources = _resolve_pairing_key_details(
+            key_file=self._key_file,
+            local_state_path=self._local_state_path,
+            app_data_path=self._app_data_path,
+        )
         self._signature = sig
 
     def get_key(self) -> str:
@@ -623,6 +701,7 @@ class PairingKeyStore:
             return {
                 "configured": configured,
                 "source": self._source if configured else "none",
+                "shadowed_sources": list(self._shadowed_sources) if configured else [],
             }
 
 
@@ -837,9 +916,10 @@ def make_handler(
     scanner: LocalAgentScanner | None = None,
     pairing_key: str | None = None,
     pairing_key_file: Path | None = None,
+    pairing_key_store: PairingKeyStore | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     active_scanner = scanner or LocalAgentScanner(codex_sessions_dir=sessions_dir)
-    key_store = PairingKeyStore(static_key=pairing_key, key_file=pairing_key_file)
+    key_store = pairing_key_store or PairingKeyStore(static_key=pairing_key, key_file=pairing_key_file)
 
     class TokenServerHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -1404,7 +1484,205 @@ def run_self_test() -> int:
         qr_file = tmp / "pairing.state.json"
         qr_file.write_text(json.dumps({"t": "sm-mqtt", "v": 1, "k": test_key}), encoding="utf-8")
         assert load_pairing_key(qr_file) == test_key
-        print("7) Firmware HMAC vectors & pairing key loader OK")
+
+        # PairingKeyStore precedence: env > cli_file > env_file > app_data > local_state,
+        # plus fallback to local_state and hot reload when app_data is written.
+        saved_env = {
+            k: os.environ.get(k)
+            for k in (PAIRING_KEY_ENV, PAIRING_KEY_FILE_ENV, "LOCALAPPDATA")
+        }
+        try:
+            for k in (PAIRING_KEY_ENV, PAIRING_KEY_FILE_ENV):
+                os.environ.pop(k, None)
+            fake_appdata = tmp / "appdata"
+            os.environ["LOCALAPPDATA"] = str(fake_appdata)
+            cand_sources = [src for src, _ in _default_pairing_key_candidates()]
+            assert cand_sources == ["app_data", "local_state"], cand_sources
+
+            legacy_key = "11" * 32
+            tray_key = "22" * 32
+            env_file_key = "33" * 32
+            cli_file_key = "44" * 32
+            env_direct_key = "55" * 32
+
+            iso_local = tmp / "iso_local" / "pairing.state.json"
+            iso_local.parent.mkdir(parents=True, exist_ok=True)
+            iso_appdata = fake_appdata / "ProgramacaoPlaca" / "pairing.json"
+            iso_env_file = tmp / "env_key.json"
+            iso_cli_file = tmp / "cli_key.json"
+
+            # 7a) Fallback to local_state when app_data is absent
+            iso_local.write_text(json.dumps({"k": legacy_key}), encoding="utf-8")
+            pstore = PairingKeyStore(local_state_path=iso_local, app_data_path=iso_appdata)
+            assert pstore.get_key() == legacy_key
+            assert pstore.get_status() == {
+                "configured": True,
+                "source": "local_state",
+                "shadowed_sources": [],
+            }, pstore.get_status()
+
+            # 7b) Hot reload when app_data is created -> app_data precedes local_state
+            iso_appdata.parent.mkdir(parents=True, exist_ok=True)
+            iso_appdata.write_text(json.dumps({"k": tray_key}), encoding="utf-8")
+            assert pstore.get_key() == tray_key
+            st_appdata = pstore.get_status()
+            assert st_appdata == {
+                "configured": True,
+                "source": "app_data",
+                "shadowed_sources": ["local_state"],
+            }, st_appdata
+            # Never leak key material in status
+            assert tray_key not in json.dumps(st_appdata) and legacy_key not in json.dumps(st_appdata)
+
+            # 7c) Empty app_data falls back to local_state
+            iso_appdata.write_text("{}", encoding="utf-8")
+            assert pstore.get_key() == legacy_key
+            assert pstore.get_status() == {
+                "configured": True,
+                "source": "local_state",
+                "shadowed_sources": [],
+            }, pstore.get_status()
+
+            # Restore app_data for override checks
+            iso_appdata.write_text(json.dumps({"k": tray_key}), encoding="utf-8")
+            assert pstore.get_key() == tray_key
+
+            # 7d) TOKENSERVER_KEY_FILE (env_file) overrides app_data & local_state
+            iso_env_file.write_text(json.dumps({"k": env_file_key}), encoding="utf-8")
+            os.environ[PAIRING_KEY_FILE_ENV] = str(iso_env_file)
+            assert pstore.get_key() == env_file_key
+            assert pstore.get_status() == {
+                "configured": True,
+                "source": "env_file",
+                "shadowed_sources": ["app_data", "local_state"],
+            }, pstore.get_status()
+
+            # 7e) --pairing-key-file (cli_file) overrides env_file, app_data & local_state
+            iso_cli_file.write_text(json.dumps({"k": cli_file_key}), encoding="utf-8")
+            cli_store = PairingKeyStore(
+                key_file=iso_cli_file,
+                local_state_path=iso_local,
+                app_data_path=iso_appdata,
+            )
+            assert cli_store.get_key() == cli_file_key
+            assert cli_store.get_status() == {
+                "configured": True,
+                "source": "cli_file",
+                "shadowed_sources": ["env_file", "app_data", "local_state"],
+            }, cli_store.get_status()
+
+            # 7f) TOKENSERVER_PAIRING_KEY (env) overrides everything
+            os.environ[PAIRING_KEY_ENV] = env_direct_key
+            assert cli_store.get_key() == env_direct_key
+            st_env = cli_store.get_status()
+            assert st_env == {
+                "configured": True,
+                "source": "env",
+                "shadowed_sources": ["cli_file", "env_file", "app_data", "local_state"],
+            }, st_env
+            assert env_direct_key not in json.dumps(st_env)
+
+            # 7g) End-to-end HTTP verification: hot-reload switches /api/ping, /api/interaction, /api/panic
+            os.environ.pop(PAIRING_KEY_ENV, None)
+            os.environ.pop(PAIRING_KEY_FILE_ENV, None)
+            iso_appdata.unlink()
+            http_store = PairingKeyStore(local_state_path=iso_local, app_data_path=iso_appdata)
+            http_state = AgentState()
+            http_handler = make_handler(
+                http_state,
+                sessions_dir=tmp / "codex_sessions",
+                credentials_path=tmp / "missing_credentials.json",
+                scanner=test_scanner,
+                pairing_key_store=http_store,
+            )
+            http_srv = ThreadingHTTPServer(("127.0.0.1", 0), http_handler)
+            http_port = http_srv.server_address[1]
+            http_thr = threading.Thread(target=http_srv.serve_forever, daemon=True)
+            http_thr.start()
+            try:
+                http_base = f"http://127.0.0.1:{http_port}"
+                st, ping_legacy = _http_json(f"{http_base}/api/ping")
+                assert st == 200 and ping_legacy["pairing"] == {
+                    "configured": True,
+                    "source": "local_state",
+                    "shadowed_sources": [],
+                }, (st, ping_legacy)
+
+                # Save tray key (app_data) without restarting server
+                iso_appdata.write_text(json.dumps({"k": tray_key}), encoding="utf-8")
+                st, ping_tray = _http_json(f"{http_base}/api/ping")
+                assert st == 200 and ping_tray["pairing"] == {
+                    "configured": True,
+                    "source": "app_data",
+                    "shadowed_sources": ["local_state"],
+                }, (st, ping_tray)
+
+                # Create pending event and verify stale legacy_key is rejected (401) while tray_key succeeds (200)
+                st, ev_hr = _http_json(
+                    f"{http_base}/api/agents/event",
+                    method="POST",
+                    body={"event": "permission", "agent": "claude", "tool": "Bash", "command": "ls"},
+                )
+                assert st == 200, ev_hr
+                hr_id = str(ev_hr["id"])
+                hr_hash = str(ev_hr["pending"]["view_sha256"])
+                hr_ts = int(time.time())
+
+                stale_hmac = compute_hmac_hex(legacy_key, f"v2|claude|{hr_id}|{hr_hash}|approve|{hr_ts}")
+                st, _ = _http_json(
+                    f"{http_base}/api/interaction/{hr_id}",
+                    method="POST",
+                    body={
+                        "provider": "claude",
+                        "view_sha256": hr_hash,
+                        "verdict": "approve",
+                        "ts": hr_ts,
+                        "hmac": stale_hmac,
+                    },
+                )
+                assert st == 401, f"Expected 401 for stale local_state key, got {st}"
+
+                fresh_hmac = compute_hmac_hex(tray_key, f"v2|claude|{hr_id}|{hr_hash}|approve|{hr_ts}")
+                st, ok_inter = _http_json(
+                    f"{http_base}/api/interaction/{hr_id}",
+                    method="POST",
+                    body={
+                        "provider": "claude",
+                        "view_sha256": hr_hash,
+                        "verdict": "approve",
+                        "ts": hr_ts,
+                        "hmac": fresh_hmac,
+                    },
+                )
+                assert st == 200 and ok_inter["decision"] == "allow", (st, ok_inter)
+
+                # /api/panic also accepts only app_data key
+                stale_panic = compute_hmac_hex(legacy_key, f"panic|deny|{hr_ts}")
+                st, _ = _http_json(
+                    f"{http_base}/api/panic",
+                    method="POST",
+                    body={"verdict": "deny", "ts": hr_ts, "hmac": stale_panic},
+                )
+                assert st == 401, f"Expected 401 for stale local_state panic key, got {st}"
+
+                fresh_panic = compute_hmac_hex(tray_key, f"panic|deny|{hr_ts}")
+                st, ok_panic = _http_json(
+                    f"{http_base}/api/panic",
+                    method="POST",
+                    body={"verdict": "deny", "ts": hr_ts, "hmac": fresh_panic},
+                )
+                assert st == 200 and ok_panic["ok"] is True, (st, ok_panic)
+            finally:
+                http_srv.shutdown()
+                http_srv.server_close()
+        finally:
+            for k, v in saved_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        print("7) Firmware HMAC vectors, pairing precedence & hot-reload OK")
 
         # 8) v2 pending, signed /api/interaction/<id>, safety gates, /api/panic, and expiry
         v2_state = AgentState()
