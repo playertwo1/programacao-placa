@@ -77,6 +77,16 @@
 
 static const char *TAG = "hub";
 
+typedef enum {
+    HUB_BRIDGE_ALONE = 0,
+    HUB_BRIDGE_LAN = 1,
+} hub_bridge_mode_t;
+
+typedef struct {
+    char time[16];
+    char title[64];
+} hub_agenda_ev_t;
+
 typedef hub_agenda_ev_t agenda_ev_t;
 
 static EXT_RAM_BSS_ATTR char s_usage_url[128];
@@ -564,11 +574,6 @@ void hub_agente_encerrar_ao_vivo(const char *session_id, uint8_t provedor, uint8
         s_fila_count++;
     }
     taskEXIT_CRITICAL(&s_encerro_mux);
-}
-
-bool hub_animacao_ativa(void)
-{
-    return s_anim_em_curso || bento_resultado_anim_ativa();
 }
 
 static void tick_fila_animacao(void)
@@ -1313,8 +1318,6 @@ bool hub_has_relay_key(void)
     return has;
 }
 
-hub_bridge_mode_t hub_bridge_mode(void) { return s_bridge_mode; }
-
 const char *hub_bridge_mode_label(void)
 {
     if (s_bridge_mode == HUB_BRIDGE_LAN) return "Lumen LAN";
@@ -1364,16 +1367,6 @@ bool hub_agenda_idle(char *buf, size_t len)
     bool has = (s_agenda_count > 0);
     xSemaphoreGive(s_lock);
     return has;
-}
-
-int hub_agenda_get(hub_agenda_ev_t *out, int max)
-{
-    if (!out || max <= 0 || !s_lock) return 0;
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    int n = s_agenda_count < max ? s_agenda_count : max;
-    for (int i = 0; i < n; i++) out[i] = s_agenda[i];
-    xSemaphoreGive(s_lock);
-    return n;
 }
 
 bool hub_alert_active(void) { return s_agent_panel != NULL; }
@@ -1508,8 +1501,6 @@ static EXT_RAM_BSS_ATTR agentes_vista_t s_vista;
 static lv_obj_t *s_lista_agentes;
 static lv_obj_t *s_ag_contagem;
 static uint32_t s_ag_sig;
-static int s_ag_filtro = -1;
-static bool s_ag_manter_filtro;
 static struct { uint8_t provedor; char projeto[48]; } s_ag_linhas[STATUS_JOBS_MAX];
 
 static lv_obj_t *s_detalhe_agente;
@@ -1583,8 +1574,6 @@ static uint32_t assinatura_agentes(const agentes_vista_t *v)
 {
     uint32_t h = 2166136261u;
     char t[48];
-    snprintf(t, sizeof(t), "f%d", s_ag_filtro);
-    h = hash_texto(h, t);
     h = hash_texto(h, v->antigo ? "a" : "n");
     h = hash_texto(h, texto_fonte(v));
     if (v->pedido) {
@@ -1760,64 +1749,33 @@ static void linha_sessao_encerrada(lv_obj_t *lista, const hist_registro_t *r)
     lv_obj_align(ch, LV_ALIGN_RIGHT_MID, -14, 0);
 }
 
-static void renderizar_agentes(void);
-
-static void ao_limpar_filtro(lv_event_t *e)
-{
-    (void)e;
-    if (nav_gesture_consumed()) return;
-    s_ag_filtro = -1;
-    renderizar_agentes();
-}
-
 static void renderizar_agentes(void)
 {
     int rolagem = s_lista_agentes ? lv_obj_get_scroll_y(s_lista_agentes) : 0;
     lv_obj_clean(s_painel_agentes);
     s_lista_agentes = s_ag_contagem = NULL;
     const agentes_vista_t *v = &s_vista;
-    int filtro = (s_ag_filtro >= 0 && s_ag_filtro < AGENTES) ? s_ag_filtro : -1;
 
-    unsigned jobs_vis = 0;
-    for (unsigned i = 0; i < v->total; i++) {
-        if (filtro < 0 || v->jobs[i].provedor == (uint8_t)filtro) jobs_vis++;
-    }
-    bool pedido_vis = v->pedido && (filtro < 0 || (v->ped.codex ? 1 : 0) == filtro);
     char resumo[96];
-    if (filtro >= 0) {
-        snprintf(resumo, sizeof(resumo), "Filtrado · %s", texto_fonte(v));
-    } else {
-        resumo_agentes(v, resumo, sizeof(resumo));
-    }
-    const char *titulo = filtro >= 0 ? NOME_AGENTE[filtro] : "Agentes";
-    cabecalho_v2(s_painel_agentes, titulo, resumo, COL_MUTED, false);
+    resumo_agentes(v, resumo, sizeof(resumo));
+    cabecalho_v2(s_painel_agentes, "Agentes", resumo, COL_MUTED, false);
     lv_obj_t *historico = ui_button(s_painel_agentes, 161, 52, 14, COL_SURFACE, COL_DIVIDER, 1,
                                     &font_inter_20, COL_IVORY, "Histórico", abrir_historico_agentes, NULL);
     lv_obj_set_pos(historico, 295, 25);
     lv_obj_set_ext_click_area(historico, 14);
 
-    hist_registro_t ultimas_todas[10];
-    unsigned num_todas = hist_ag_ultimas_encerradas(ultimas_todas, 10);
     hist_registro_t ultimas[10];
-    unsigned num_ultimas = 0;
-    for (unsigned k = 0; k < num_todas; k++) {
-        if (filtro < 0 || ultimas_todas[k].provedor == (uint8_t)filtro) ultimas[num_ultimas++] = ultimas_todas[k];
-    }
+    unsigned num_ultimas = hist_ag_ultimas_encerradas(ultimas, 10);
 
-    if (!jobs_vis && !pedido_vis && num_ultimas == 0) {
+    if (!v->total && !v->pedido && num_ultimas == 0) {
         // O rosto procedural do Bento é um singleton na raiz; aqui só texto.
         lv_obj_t *t = ui_label(s_painel_agentes, &font_inter_24, COL_IVORY, "Nenhum agente agora");
-        lv_obj_align(t, LV_ALIGN_TOP_MID, 0, filtro >= 0 ? 210 : 248);
+        lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 248);
         lv_obj_t *s = ui_label(s_painel_agentes, &font_inter_20, COL_MUTED,
                                v->fonte == FONTE_NENHUMA
                                    ? "Sem conexão com o PC"
                                    : "Eles aparecem aqui quando começarem");
-        lv_obj_align(s, LV_ALIGN_TOP_MID, 0, filtro >= 0 ? 250 : 290);
-        if (filtro >= 0) {
-            lv_obj_t *b = ui_button(s_painel_agentes, 240, 56, 14, COL_SURFACE, COL_DIVIDER, 1,
-                                    &font_inter_20, COL_AMBER, "Ver todos os agentes", ao_limpar_filtro, NULL);
-            lv_obj_align(b, LV_ALIGN_TOP_MID, 0, 316);
-        }
+        lv_obj_align(s, LV_ALIGN_TOP_MID, 0, 290);
     } else {
         lv_obj_t *lista = lv_obj_create(s_painel_agentes);
         s_lista_agentes = lista;
@@ -1829,15 +1787,9 @@ static void renderizar_agentes(void)
         lv_obj_set_flex_flow(lista, LV_FLEX_FLOW_COLUMN);
         lv_obj_set_style_pad_row(lista, 0, 0);
 
-        if (filtro >= 0) {
-            lv_obj_t *wf = envoltorio_linha(lista, 48);
-            lv_obj_t *bf = ui_button(wf, 432, 42, 12, COL_SURFACE, COL_DIVIDER, 1,
-                                     &font_inter_20, COL_AMBER, "Ver todos os agentes", ao_limpar_filtro, NULL);
-            lv_obj_set_pos(bf, 0, 0);
-        }
-        if (pedido_vis) cartao_pedido(lista, v);
+        if (v->pedido) cartao_pedido(lista, v);
         for (unsigned i = 0; i < v->total; i++) {
-            if (filtro < 0 || v->jobs[i].provedor == (uint8_t)filtro) linha_job(lista, &v->jobs[i], i, v->antigo);
+            linha_job(lista, &v->jobs[i], i, v->antigo);
         }
 
         if (num_ultimas > 0) {
@@ -1998,27 +1950,11 @@ static void atualizar_agentes(void)
 void hub_agentes_ui_open(void)
 {
     if (s_painel_agentes) hub_agentes_ui_close();
-    if (!s_ag_manter_filtro) s_ag_filtro = -1;
     s_painel_agentes = ui_panel_fullscreen(lv_layer_top());
     lv_obj_set_scrollable(s_painel_agentes, false);
     lv_obj_set_clickable(s_painel_agentes, true);
     agentes_coletar(&s_vista);
     renderizar_agentes();
-}
-
-void hub_agentes_ui_open_filtrado(int provedor)
-{
-    s_ag_filtro = (provedor >= 0 && provedor < AGENTES) ? provedor : -1;
-    if (nav_current() == NAV_AGENTES) {
-        hub_agentes_ui_close();
-        s_ag_manter_filtro = true;
-        hub_agentes_ui_open();
-        s_ag_manter_filtro = false;
-    } else {
-        s_ag_manter_filtro = true;
-        nav_goto(NAV_AGENTES);
-        s_ag_manter_filtro = false;
-    }
 }
 
 void hub_agentes_ui_close(void)
@@ -2028,66 +1964,9 @@ void hub_agentes_ui_close(void)
     if (s_painel_agentes) lv_obj_delete(s_painel_agentes);
     s_painel_agentes = NULL;
     s_lista_agentes = s_ag_contagem = NULL;
-    if (!s_ag_manter_filtro) s_ag_filtro = -1;
 }
-
 
 void hub_jobs_fechar(void) { hub_agentes_ui_close(); }
-
-// ---- Faixa do Descanso ----
-
-static void ao_faixa_agentes(lv_event_t *e)
-{
-    (void)e;
-    if (nav_gesture_consumed()) return;
-    nav_goto(NAV_AGENTES);
-}
-
-// Rótulo âmbar centralizado: "N agentes ativos" ou "Precisa de você". Sem agentes
-// e sem pedido a faixa fica escondida (e sem alvo de toque); Agentes segue
-// acessível pela faixa de páginas.
-lv_obj_t *hub_faixa_agentes(lv_obj_t *pai, int x, int y, int largura)
-{
-    lv_obj_t *faixa = lv_obj_create(pai);
-    lv_obj_remove_style_all(faixa);
-    lv_obj_set_size(faixa, largura > 0 ? largura : 224, largura > 0 ? 40 : 80);
-    lv_obj_set_pos(faixa, x, y);
-    lv_obj_set_scrollable(faixa, false);
-    lv_obj_t *n = ui_label(faixa, &font_inter_20, COL_AMBER, "");
-    lv_obj_set_style_text_align(n, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(n, LV_ALIGN_TOP_MID, 0, largura > 0 ? 8 : 22);
-    lv_obj_set_clickable(faixa, true);
-    lv_obj_set_hidden(faixa, true);
-    lv_obj_add_event_cb(faixa, ao_faixa_agentes, LV_EVENT_CLICKED, NULL);
-    return faixa;
-}
-
-bool hub_atualizar_faixa(lv_obj_t *faixa)
-{
-    if (!faixa || !s_lock) return false;
-    status_job_t jobs[STATUS_JOBS_MAX];
-    unsigned total = jobs_ativos(jobs);
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    bool antigo = !s_preview_status && s_status_agentes.recebido_us && fonte_locked() == FONTE_NENHUMA;
-    pedido_t p = pedido_atual_locked();
-    xSemaphoreGive(s_lock);
-    bool pedido = p.id[0] && p.vence > time(NULL);
-    if (!total && !pedido) {
-        lv_obj_set_hidden(faixa, true);
-        return false;
-    }
-    lv_obj_t *n = lv_obj_get_child(faixa, 0);
-    if (n) {
-        char texto[32];
-        if (pedido) strlcpy(texto, "Precisa de você", sizeof(texto));
-        else snprintf(texto, sizeof(texto), total == 1 ? "%u agente ativo" : "%u agentes ativos", total);
-        if (strcmp(lv_label_get_text(n), texto)) lv_label_set_text(n, texto);
-        lv_color_t cor = lv_color_hex(antigo && !pedido ? COL_MUTED : COL_AMBER);
-        if (!lv_color_eq(lv_obj_get_style_text_color(n, 0), cor)) lv_obj_set_style_text_color(n, cor, 0);
-    }
-    lv_obj_set_hidden(faixa, false);
-    return true;
-}
 
 #ifdef CONFIG_APP_DEV_TOOLS
 void hub_preview_agentes(unsigned quantidade)
