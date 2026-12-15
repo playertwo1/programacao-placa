@@ -8,11 +8,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+ParseCache = dict[str, tuple[int, int, dict[str, Any]]]
 
 STATUS_VALIDADE_MS = 120_000
 MAX_JOBS_PER_PROVIDER = 4
@@ -30,10 +33,14 @@ def _sanitize_label(text: str | None, max_len: int = 40) -> str:
     return cleaned[:max_len]
 
 
-def _read_tail_lines(path: Path, max_bytes: int = TAIL_BYTES) -> list[str]:
+def _read_tail_lines(
+    path: Path | str,
+    max_bytes: int = TAIL_BYTES,
+    file_size: int | None = None,
+) -> list[str]:
     try:
-        size = path.stat().st_size
-        with path.open("rb") as f:
+        size = Path(path).stat().st_size if file_size is None else file_size
+        with open(path, "rb") as f:
             if size > max_bytes:
                 f.seek(size - max_bytes)
                 raw = f.read()
@@ -47,9 +54,9 @@ def _read_tail_lines(path: Path, max_bytes: int = TAIL_BYTES) -> list[str]:
         return []
 
 
-def _read_first_line(path: Path, max_bytes: int = 4096) -> str:
+def _read_first_line(path: Path | str, max_bytes: int = 4096) -> str:
     try:
-        with path.open("rb") as f:
+        with open(path, "rb") as f:
             raw = f.read(max_bytes)
         nl = raw.find(b"\n")
         if nl != -1:
@@ -100,103 +107,143 @@ def _normalize_activity(tool_name: str | None) -> str:
     return _sanitize_label(tool_name, 20)
 
 
-def _scan_claude(claude_projects_dir: Path, now_ts: float) -> list[dict[str, Any]]:
-    if not claude_projects_dir.is_dir():
-        return []
+def _scan_claude(
+    claude_projects_dir: Path,
+    now_ts: float,
+    parse_cache: ParseCache | None = None,
+    cache_updates: ParseCache | None = None,
+    seen_keys: set[str] | None = None,
+) -> list[dict[str, Any]]:
     jobs: list[dict[str, Any]] = []
     cutoff = now_ts - (STATUS_VALIDADE_MS / 1000.0)
     try:
-        proj_dirs = list(claude_projects_dir.iterdir())
+        proj_it = os.scandir(claude_projects_dir)
     except OSError:
         return []
 
-    for proj_dir in proj_dirs:
-        if not proj_dir.is_dir():
-            continue
-        try:
-            entries = list(proj_dir.iterdir())
-        except OSError:
-            continue
-        for entry in entries:
-            if not entry.is_file() or entry.suffix != ".jsonl":
-                continue
+    with proj_it:
+        for proj_entry in proj_it:
             try:
-                mtime = entry.stat().st_mtime
+                if not proj_entry.is_dir():
+                    continue
+                file_it = os.scandir(proj_entry.path)
             except OSError:
                 continue
-            if mtime < cutoff:
-                continue
-            age_ms = max(0, int((now_ts - mtime) * 1000))
-            if age_ms > STATUS_VALIDADE_MS:
-                continue
+            with file_it:
+                for entry in file_it:
+                    stem, suffix = os.path.splitext(entry.name)
+                    if suffix != ".jsonl":
+                        continue
+                    try:
+                        if not entry.is_file():
+                            continue
+                        st = entry.stat()
+                    except OSError:
+                        continue
+                    mtime = st.st_mtime
+                    if mtime < cutoff:
+                        continue
+                    age_ms = max(0, int((now_ts - mtime) * 1000))
+                    if age_ms > STATUS_VALIDADE_MS:
+                        continue
 
-            lines = _read_tail_lines(entry)
-            project = _project_from_claude_slug(proj_dir.name)
-            model = ""
-            activity = ""
-            state = "working"
-            last_meaningful: dict[str, Any] | None = None
+                    cache_key = entry.path
+                    if seen_keys is not None:
+                        seen_keys.add(cache_key)
 
-            for ln in lines:
-                if not ln.strip():
-                    continue
-                try:
-                    obj = json.loads(ln)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(obj, dict):
-                    continue
-                cwd = obj.get("cwd")
-                if isinstance(cwd, str) and cwd.strip():
-                    project = _sanitize_label(Path(cwd.strip().replace("\\", "/")).name) or project
-                msg = obj.get("message")
-                if isinstance(msg, dict):
-                    m = msg.get("model")
-                    if isinstance(m, str) and m:
-                        model = _short_model(m)
-                    content = msg.get("content")
-                    if isinstance(content, list):
-                        for item in content:
-                            if isinstance(item, dict) and item.get("type") == "tool_use":
-                                activity = _normalize_activity(item.get("name"))
-                ev_type = obj.get("type")
-                if ev_type in ("assistant", "user", "api-request", "system", "progress"):
-                    last_meaningful = obj
+                    cached = parse_cache.get(cache_key) if parse_cache is not None else None
+                    if (
+                        cached is not None
+                        and cached[0] == st.st_mtime_ns
+                        and cached[1] == st.st_size
+                    ):
+                        meta = cached[2]
+                    else:
+                        lines = _read_tail_lines(cache_key, file_size=st.st_size)
+                        project = _project_from_claude_slug(proj_entry.name)
+                        model = ""
+                        activity = ""
+                        last_meaningful: dict[str, Any] | None = None
 
-            if last_meaningful:
-                ev_type = last_meaningful.get("type")
-                msg = last_meaningful.get("message")
-                if ev_type == "assistant" and isinstance(msg, dict):
-                    stop_reason = msg.get("stop_reason")
-                    content = msg.get("content")
-                    has_tool = isinstance(content, list) and any(
-                        isinstance(x, dict) and x.get("type") == "tool_use" for x in content
+                        for ln in lines:
+                            if not ln.strip():
+                                continue
+                            try:
+                                obj = json.loads(ln)
+                            except json.JSONDecodeError:
+                                continue
+                            if not isinstance(obj, dict):
+                                continue
+                            cwd = obj.get("cwd")
+                            if isinstance(cwd, str) and cwd.strip():
+                                project = _sanitize_label(Path(cwd.strip().replace("\\", "/")).name) or project
+                            msg = obj.get("message")
+                            if isinstance(msg, dict):
+                                m = msg.get("model")
+                                if isinstance(m, str) and m:
+                                    model = _short_model(m)
+                                content = msg.get("content")
+                                if isinstance(content, list):
+                                    for item in content:
+                                        if isinstance(item, dict) and item.get("type") == "tool_use":
+                                            activity = _normalize_activity(item.get("name"))
+                            ev_type = obj.get("type")
+                            if ev_type in ("assistant", "user", "api-request", "system", "progress"):
+                                last_meaningful = obj
+
+                        done_after_5s = False
+                        if last_meaningful:
+                            ev_type = last_meaningful.get("type")
+                            msg = last_meaningful.get("message")
+                            if ev_type == "assistant" and isinstance(msg, dict):
+                                stop_reason = msg.get("stop_reason")
+                                content = msg.get("content")
+                                has_tool = isinstance(content, list) and any(
+                                    isinstance(x, dict) and x.get("type") == "tool_use" for x in content
+                                )
+                                if not has_tool and (
+                                    stop_reason == "end_turn"
+                                    or (stop_reason is not None and stop_reason != "tool_use")
+                                ):
+                                    done_after_5s = True
+
+                        meta = {
+                            "project": project or "claude",
+                            "model": model,
+                            "activity": activity,
+                            "done_after_5s": done_after_5s,
+                        }
+                        target_cache = cache_updates if cache_updates is not None else parse_cache
+                        if target_cache is not None:
+                            target_cache[cache_key] = (st.st_mtime_ns, st.st_size, meta)
+
+                    state = "working"
+                    if meta["done_after_5s"] and age_ms > 5_000:
+                        state = "done"
+                    if age_ms > 90_000 and state == "working":
+                        state = "done"
+
+                    jobs.append(
+                        {
+                            "task_id": stem[:32],
+                            "state": state,
+                            "updated_ms": age_ms,
+                            "project": meta["project"],
+                            "model": meta["model"],
+                            "effort": "",
+                            "activity": meta["activity"] if state == "working" else "",
+                        }
                     )
-                    if stop_reason == "end_turn" and not has_tool and age_ms > 5_000:
-                        state = "done"
-                    elif not has_tool and stop_reason is not None and stop_reason != "tool_use" and age_ms > 5_000:
-                        state = "done"
-
-            if age_ms > 90_000 and state == "working":
-                state = "done"
-
-            jobs.append(
-                {
-                    "task_id": entry.stem[:32],
-                    "state": state,
-                    "updated_ms": age_ms,
-                    "project": project or "claude",
-                    "model": model,
-                    "effort": "",
-                    "activity": activity if state == "working" else "",
-                }
-            )
     return jobs
 
 
-def _scan_codex(codex_sessions_dir: Path, now_ts: float) -> list[dict[str, Any]]:
-    if not codex_sessions_dir.is_dir():
-        return []
+def _scan_codex(
+    codex_sessions_dir: Path,
+    now_ts: float,
+    parse_cache: ParseCache | None = None,
+    cache_updates: ParseCache | None = None,
+    seen_keys: set[str] | None = None,
+) -> list[dict[str, Any]]:
     jobs: list[dict[str, Any]] = []
     cutoff = now_ts - (STATUS_VALIDADE_MS / 1000.0)
     today = datetime.fromtimestamp(now_ts)
@@ -206,199 +253,268 @@ def _scan_codex(codex_sessions_dir: Path, now_ts: float) -> list[dict[str, Any]]
     ]
 
     for day_dir in candidate_dirs:
-        if not day_dir.is_dir():
-            continue
         try:
-            entries = list(day_dir.iterdir())
+            file_it = os.scandir(day_dir)
         except OSError:
             continue
-        for entry in entries:
-            if not entry.is_file() or entry.suffix != ".jsonl":
-                continue
-            try:
-                mtime = entry.stat().st_mtime
-            except OSError:
-                continue
-            if mtime < cutoff:
-                continue
-            age_ms = max(0, int((now_ts - mtime) * 1000))
-            if age_ms > STATUS_VALIDADE_MS:
-                continue
-
-            project = "codex"
-            model = ""
-            effort = ""
-            activity = ""
-            state = "working"
-
-            first = _read_first_line(entry)
-            if first:
-                try:
-                    meta = json.loads(first)
-                    if isinstance(meta, dict):
-                        payload = meta.get("payload")
-                        if isinstance(payload, dict):
-                            cwd = payload.get("cwd")
-                            if isinstance(cwd, str) and cwd.strip():
-                                project = _sanitize_label(Path(cwd.strip().replace("\\", "/")).name) or project
-                            if isinstance(payload.get("model"), str):
-                                model = _short_model(payload["model"])
-                except json.JSONDecodeError:
-                    pass
-
-            lines = _read_tail_lines(entry)
-            last_ev_type = ""
-            for ln in lines:
-                if not ln.strip():
+        with file_it:
+            for entry in file_it:
+                stem, suffix = os.path.splitext(entry.name)
+                if suffix != ".jsonl":
                     continue
                 try:
-                    obj = json.loads(ln)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(obj, dict):
-                    continue
-                payload = obj.get("payload")
-                if not isinstance(payload, dict):
-                    continue
-                if obj.get("type") == "turn_context":
-                    if isinstance(payload.get("model"), str):
-                        model = _short_model(payload["model"])
-                    if isinstance(payload.get("effort"), str):
-                        effort = _sanitize_label(payload["effort"], 12)
-                    cwd = payload.get("cwd")
-                    if isinstance(cwd, str) and cwd.strip():
-                        project = _sanitize_label(Path(cwd.strip().replace("\\", "/")).name) or project
-                elif obj.get("type") == "event_msg":
-                    ptype = str(payload.get("type") or "")
-                    if ptype in (
-                        "task_started",
-                        "agent_reasoning",
-                        "exec_command_begin",
-                        "patch_apply_begin",
-                        "task_complete",
-                        "turn_aborted",
-                    ):
-                        last_ev_type = ptype
-                    if ptype == "exec_command_begin":
-                        activity = "bash"
-                    elif ptype == "patch_apply_begin":
-                        activity = "edit"
-                elif obj.get("type") == "response_item":
-                    if payload.get("type") == "function_call":
-                        activity = _normalize_activity(payload.get("name"))
-
-            if last_ev_type == "task_complete":
-                state = "done"
-            elif last_ev_type == "turn_aborted":
-                state = "canceled"
-            elif age_ms > 90_000:
-                state = "done"
-
-            jobs.append(
-                {
-                    "task_id": entry.stem[-32:],
-                    "state": state,
-                    "updated_ms": age_ms,
-                    "project": project,
-                    "model": model,
-                    "effort": effort,
-                    "activity": activity if state == "working" else "",
-                }
-            )
-    return jobs
-
-
-def _scan_antigravity(t3_providers_dir: Path, now_ts: float) -> list[dict[str, Any]]:
-    if not t3_providers_dir.is_dir():
-        return []
-    jobs: list[dict[str, Any]] = []
-    cutoff = now_ts - (STATUS_VALIDADE_MS / 1000.0)
-
-    try:
-        provider_dirs = [
-            d for d in t3_providers_dir.iterdir()
-            if d.is_dir() and d.name.lower().startswith("antigravity")
-        ]
-    except OSError:
-        return []
-
-    for pdir in provider_dirs:
-        try:
-            instance_dirs = [d for d in pdir.iterdir() if d.is_dir()]
-        except OSError:
-            continue
-        for inst in instance_dirs:
-            brain_dir = inst / "antigravity-acp" / "brain"
-            if not brain_dir.is_dir():
-                continue
-            try:
-                conv_dirs = [d for d in brain_dir.iterdir() if d.is_dir()]
-            except OSError:
-                continue
-            for conv in conv_dirs:
-                tr = conv / ".system_generated" / "logs" / "transcript.jsonl"
-                if not tr.is_file():
-                    continue
-                try:
-                    mtime = tr.stat().st_mtime
+                    if not entry.is_file():
+                        continue
+                    st = entry.stat()
                 except OSError:
                     continue
+                mtime = st.st_mtime
                 if mtime < cutoff:
                     continue
                 age_ms = max(0, int((now_ts - mtime) * 1000))
                 if age_ms > STATUS_VALIDADE_MS:
                     continue
 
-                model = ""
-                project = "antigravity"
-                activity = ""
+                cache_key = entry.path
+                if seen_keys is not None:
+                    seen_keys.add(cache_key)
+
+                cached = parse_cache.get(cache_key) if parse_cache is not None else None
+                if (
+                    cached is not None
+                    and cached[0] == st.st_mtime_ns
+                    and cached[1] == st.st_size
+                ):
+                    meta = cached[2]
+                else:
+                    project = "codex"
+                    model = ""
+                    effort = ""
+                    activity = ""
+
+                    first = _read_first_line(cache_key)
+                    if first:
+                        try:
+                            meta_obj = json.loads(first)
+                            if isinstance(meta_obj, dict):
+                                payload = meta_obj.get("payload")
+                                if isinstance(payload, dict):
+                                    cwd = payload.get("cwd")
+                                    if isinstance(cwd, str) and cwd.strip():
+                                        project = _sanitize_label(Path(cwd.strip().replace("\\", "/")).name) or project
+                                    if isinstance(payload.get("model"), str):
+                                        model = _short_model(payload["model"])
+                        except json.JSONDecodeError:
+                            pass
+
+                    lines = _read_tail_lines(cache_key, file_size=st.st_size)
+                    last_ev_type = ""
+                    for ln in lines:
+                        if not ln.strip():
+                            continue
+                        try:
+                            obj = json.loads(ln)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(obj, dict):
+                            continue
+                        payload = obj.get("payload")
+                        if not isinstance(payload, dict):
+                            continue
+                        if obj.get("type") == "turn_context":
+                            if isinstance(payload.get("model"), str):
+                                model = _short_model(payload["model"])
+                            if isinstance(payload.get("effort"), str):
+                                effort = _sanitize_label(payload["effort"], 12)
+                            cwd = payload.get("cwd")
+                            if isinstance(cwd, str) and cwd.strip():
+                                project = _sanitize_label(Path(cwd.strip().replace("\\", "/")).name) or project
+                        elif obj.get("type") == "event_msg":
+                            ptype = str(payload.get("type") or "")
+                            if ptype in (
+                                "task_started",
+                                "agent_reasoning",
+                                "exec_command_begin",
+                                "patch_apply_begin",
+                                "task_complete",
+                                "turn_aborted",
+                            ):
+                                last_ev_type = ptype
+                            if ptype == "exec_command_begin":
+                                activity = "bash"
+                            elif ptype == "patch_apply_begin":
+                                activity = "edit"
+                        elif obj.get("type") == "response_item":
+                            if payload.get("type") == "function_call":
+                                activity = _normalize_activity(payload.get("name"))
+
+                    meta = {
+                        "project": project,
+                        "model": model,
+                        "effort": effort,
+                        "activity": activity,
+                        "last_ev_type": last_ev_type,
+                    }
+                    target_cache = cache_updates if cache_updates is not None else parse_cache
+                    if target_cache is not None:
+                        target_cache[cache_key] = (st.st_mtime_ns, st.st_size, meta)
+
                 state = "working"
-                last_type = ""
-                last_has_tools = False
-
-                lines = _read_tail_lines(tr)
-                for ln in lines:
-                    if not ln.strip():
-                        continue
-                    m_proj = _PROJETOS_RE.search(ln)
-                    if m_proj:
-                        project = _sanitize_label(m_proj.group(1)) or project
-                    try:
-                        obj = json.loads(ln)
-                    except json.JSONDecodeError:
-                        continue
-                    if not isinstance(obj, dict):
-                        continue
-                    if isinstance(obj.get("model"), str) and obj["model"]:
-                        model = _short_model(obj["model"])
-                    t = str(obj.get("type") or "")
-                    if t:
-                        last_type = t
-                    if t == "PLANNER_RESPONSE":
-                        tc = obj.get("toolCalls") or obj.get("tool_calls")
-                        last_has_tools = bool(tc)
-                        if isinstance(tc, list) and tc and isinstance(tc[-1], dict):
-                            activity = _normalize_activity(tc[-1].get("name"))
-                    elif t in ("TOOL_CALL", "RUN_COMMAND"):
-                        last_has_tools = True
-                        activity = _normalize_activity(obj.get("name") or t)
-
-                if last_type == "PLANNER_RESPONSE" and not last_has_tools and age_ms > 10_000:
+                last_ev_type = meta["last_ev_type"]
+                if last_ev_type == "task_complete":
                     state = "done"
-                elif age_ms > 60_000:
+                elif last_ev_type == "turn_aborted":
+                    state = "canceled"
+                elif age_ms > 90_000:
                     state = "done"
 
                 jobs.append(
                     {
-                        "task_id": conv.name[:32],
+                        "task_id": stem[-32:],
                         "state": state,
                         "updated_ms": age_ms,
-                        "project": project,
-                        "model": model,
-                        "effort": "",
-                        "activity": activity if state == "working" else "",
+                        "project": meta["project"],
+                        "model": meta["model"],
+                        "effort": meta["effort"],
+                        "activity": meta["activity"] if state == "working" else "",
                     }
                 )
+    return jobs
+
+
+def _scan_antigravity(
+    t3_providers_dir: Path,
+    now_ts: float,
+    parse_cache: ParseCache | None = None,
+    cache_updates: ParseCache | None = None,
+    seen_keys: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    jobs: list[dict[str, Any]] = []
+    cutoff = now_ts - (STATUS_VALIDADE_MS / 1000.0)
+
+    try:
+        prov_it = os.scandir(t3_providers_dir)
+    except OSError:
+        return []
+
+    with prov_it:
+        for pentry in prov_it:
+            if not pentry.name.lower().startswith("antigravity"):
+                continue
+            try:
+                if not pentry.is_dir():
+                    continue
+                inst_it = os.scandir(pentry.path)
+            except OSError:
+                continue
+            with inst_it:
+                for ientry in inst_it:
+                    try:
+                        if not ientry.is_dir():
+                            continue
+                        brain_dir = os.path.join(ientry.path, "antigravity-acp", "brain")
+                        conv_it = os.scandir(brain_dir)
+                    except OSError:
+                        continue
+                    with conv_it:
+                        for conv_entry in conv_it:
+                            try:
+                                if not conv_entry.is_dir():
+                                    continue
+                            except OSError:
+                                continue
+                            tr_path = os.path.join(
+                                conv_entry.path, ".system_generated", "logs", "transcript.jsonl"
+                            )
+                            try:
+                                st = os.stat(tr_path)
+                            except OSError:
+                                continue
+                            if not stat.S_ISREG(st.st_mode):
+                                continue
+                            mtime = st.st_mtime
+                            if mtime < cutoff:
+                                continue
+                            age_ms = max(0, int((now_ts - mtime) * 1000))
+                            if age_ms > STATUS_VALIDADE_MS:
+                                continue
+
+                            if seen_keys is not None:
+                                seen_keys.add(tr_path)
+
+                            cached = parse_cache.get(tr_path) if parse_cache is not None else None
+                            if (
+                                cached is not None
+                                and cached[0] == st.st_mtime_ns
+                                and cached[1] == st.st_size
+                            ):
+                                meta = cached[2]
+                            else:
+                                model = ""
+                                project = "antigravity"
+                                activity = ""
+                                last_type = ""
+                                last_has_tools = False
+
+                                lines = _read_tail_lines(tr_path, file_size=st.st_size)
+                                for ln in lines:
+                                    if not ln.strip():
+                                        continue
+                                    m_proj = _PROJETOS_RE.search(ln)
+                                    if m_proj:
+                                        project = _sanitize_label(m_proj.group(1)) or project
+                                    try:
+                                        obj = json.loads(ln)
+                                    except json.JSONDecodeError:
+                                        continue
+                                    if not isinstance(obj, dict):
+                                        continue
+                                    if isinstance(obj.get("model"), str) and obj["model"]:
+                                        model = _short_model(obj["model"])
+                                    t = str(obj.get("type") or "")
+                                    if t:
+                                        last_type = t
+                                    if t == "PLANNER_RESPONSE":
+                                        tc = obj.get("toolCalls") or obj.get("tool_calls")
+                                        last_has_tools = bool(tc)
+                                        if isinstance(tc, list) and tc and isinstance(tc[-1], dict):
+                                            activity = _normalize_activity(tc[-1].get("name"))
+                                    elif t in ("TOOL_CALL", "RUN_COMMAND"):
+                                        last_has_tools = True
+                                        activity = _normalize_activity(obj.get("name") or t)
+
+                                meta = {
+                                    "project": project,
+                                    "model": model,
+                                    "activity": activity,
+                                    "last_type": last_type,
+                                    "last_has_tools": last_has_tools,
+                                }
+                                target_cache = cache_updates if cache_updates is not None else parse_cache
+                                if target_cache is not None:
+                                    target_cache[tr_path] = (st.st_mtime_ns, st.st_size, meta)
+
+                            state = "working"
+                            if (
+                                meta["last_type"] == "PLANNER_RESPONSE"
+                                and not meta["last_has_tools"]
+                                and age_ms > 10_000
+                            ):
+                                state = "done"
+                            elif age_ms > 60_000:
+                                state = "done"
+
+                            jobs.append(
+                                {
+                                    "task_id": conv_entry.name[:32],
+                                    "state": state,
+                                    "updated_ms": age_ms,
+                                    "project": meta["project"],
+                                    "model": meta["model"],
+                                    "effort": "",
+                                    "activity": meta["activity"] if state == "working" else "",
+                                }
+                            )
     return jobs
 
 
@@ -437,6 +553,7 @@ class LocalAgentScanner:
         self._seq = 0
         self._cached_at = 0.0
         self._cached_payload: dict[str, Any] | None = None
+        self._parse_cache: ParseCache = {}
 
     def get_agent_status_v2(
         self,
@@ -451,12 +568,37 @@ class LocalAgentScanner:
                 and (now_ts - self._cached_at) < CACHE_TTL_SEC
             ):
                 return self._cached_payload
+            cache_snapshot = dict(self._parse_cache)
 
-        claude_jobs = _scan_claude(self.claude_projects_dir, now_ts)
-        codex_jobs = _scan_codex(self.codex_sessions_dir, now_ts)
-        agy_jobs = _scan_antigravity(self.t3_providers_dir, now_ts)
+        cache_updates: ParseCache = {}
+        seen_keys: set[str] = set()
+        claude_jobs = _scan_claude(
+            self.claude_projects_dir,
+            now_ts,
+            parse_cache=cache_snapshot,
+            cache_updates=cache_updates,
+            seen_keys=seen_keys,
+        )
+        codex_jobs = _scan_codex(
+            self.codex_sessions_dir,
+            now_ts,
+            parse_cache=cache_snapshot,
+            cache_updates=cache_updates,
+            seen_keys=seen_keys,
+        )
+        agy_jobs = _scan_antigravity(
+            self.t3_providers_dir,
+            now_ts,
+            parse_cache=cache_snapshot,
+            cache_updates=cache_updates,
+            seen_keys=seen_keys,
+        )
 
         with self._lock:
+            for k in list(self._parse_cache):
+                if k not in seen_keys:
+                    del self._parse_cache[k]
+            self._parse_cache.update(cache_updates)
             self._seq += 1
             payload = {
                 "v": 2,
