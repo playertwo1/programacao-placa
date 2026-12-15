@@ -140,6 +140,7 @@ void hub_needs_you_preview(unsigned modo);
 #endif
 bool hub_pedido_pendente(void);
 void hub_panico(void);
+void hub_panico_progresso(int pct);
 #ifdef CONFIG_APP_DEV_TOOLS
 void hub_agent_ui_preview(bool approval, bool dangerous);
 #endif
