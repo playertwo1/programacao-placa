@@ -52,6 +52,7 @@ internal sealed class TrayAppContext : ApplicationContext
     private readonly string _scriptPath;
     private Process? _serverProcess;
     private StreamWriter? _serverLog;
+    private PairingDialog? _pairingDialog;
     private bool _userStopped;
     private bool _externalServerActive;
     private bool _pairingConfigured;
@@ -629,56 +630,85 @@ internal sealed class TrayAppContext : ApplicationContext
         }
     }
 
-    private async Task OpenPairingDialogAsync()
+    private Task OpenPairingDialogAsync()
     {
-        using var dialog = new PairingDialog(
+        if (_pairingDialog is { IsDisposed: false } existing)
+        {
+            if (existing.WindowState == FormWindowState.Minimized)
+            {
+                existing.WindowState = FormWindowState.Normal;
+            }
+            existing.Show();
+            existing.BringToFront();
+            existing.Activate();
+            return Task.CompletedTask;
+        }
+
+        var dialog = new PairingDialog(
             GetLanIp(),
             ServerPort,
             _pairingConfigured,
-            _pairingSource,
-            _pairingShadowedSources,
-            PairingPath);
-        if (dialog.ShowDialog() != DialogResult.OK)
+            PairingPath,
+            _iconBase,
+            pairingSource: _pairingSource,
+            shadowedSources: _pairingShadowedSources);
+        _pairingDialog = dialog;
+        dialog.FormClosed += async (_, _) =>
         {
-            return;
-        }
+            if (ReferenceEquals(_pairingDialog, dialog))
+            {
+                _pairingDialog = null;
+            }
 
-        if (_userStopped)
-        {
-            _notifyIcon.ShowBalloonTip(
-                3500,
-                "Programação Placa",
-                "Chave de pareamento salva em pairing.json. Inicie o servidor para aplicar.",
-                ToolTipIcon.Info);
-            return;
-        }
+            bool saved = dialog.DialogResult == DialogResult.OK;
+            dialog.Dispose();
 
-        await RefreshStatusAsync(waitIfBusy: true);
+            if (!saved)
+            {
+                return;
+            }
 
-        if (PairingHelpers.IsOverrideSource(_pairingSource))
-        {
-            _notifyIcon.ShowBalloonTip(
-                5000,
-                "Programação Placa",
-                PairingHelpers.FormatPostSaveOverrideBalloon(_pairingSource),
-                ToolTipIcon.Warning);
-        }
-        else if (_pairingConfigured)
-        {
-            _notifyIcon.ShowBalloonTip(
-                3000,
-                "Programação Placa",
-                $"Chave de pareamento salva. {_itemPairing.Text}.",
-                ToolTipIcon.Info);
-        }
-        else
-        {
-            _notifyIcon.ShowBalloonTip(
-                4000,
-                "Programação Placa",
-                "Chave salva em pairing.json, mas não foi possível confirmar o pareamento no servidor.",
-                ToolTipIcon.Warning);
-        }
+            if (_userStopped)
+            {
+                _notifyIcon.ShowBalloonTip(
+                    3500,
+                    "Programação Placa",
+                    "Chave de pareamento salva em pairing.json. Inicie o servidor para aplicar.",
+                    ToolTipIcon.Info);
+                return;
+            }
+
+            await RefreshStatusAsync(waitIfBusy: true);
+
+            if (PairingHelpers.IsOverrideSource(_pairingSource))
+            {
+                _notifyIcon.ShowBalloonTip(
+                    5000,
+                    "Programação Placa",
+                    PairingHelpers.FormatPostSaveOverrideBalloon(_pairingSource),
+                    ToolTipIcon.Warning);
+            }
+            else if (_pairingConfigured)
+            {
+                _notifyIcon.ShowBalloonTip(
+                    3000,
+                    "Programação Placa",
+                    $"Chave de pareamento salva. {_itemPairing.Text}.",
+                    ToolTipIcon.Info);
+            }
+            else
+            {
+                _notifyIcon.ShowBalloonTip(
+                    4000,
+                    "Programação Placa",
+                    "Chave salva em pairing.json, mas não foi possível confirmar o pareamento no servidor.",
+                    ToolTipIcon.Warning);
+            }
+        };
+        dialog.Show();
+        dialog.BringToFront();
+        dialog.Activate();
+        return Task.CompletedTask;
     }
 
     private void OpenUrl(string target)
@@ -762,339 +792,309 @@ internal sealed class TrayAppContext : ApplicationContext
     private void ExitApp()
     {
         _pollTimer.Stop();
+        if (_pairingDialog is { IsDisposed: false } dialog)
+        {
+            _pairingDialog = null;
+            dialog.Close();
+            dialog.Dispose();
+        }
         StopServer();
         _notifyIcon.Visible = false;
         _notifyIcon.Dispose();
+        _iconBase.Dispose();
+        _iconOn.Dispose();
+        _iconOff.Dispose();
         _http.Dispose();
         CloseServerLog();
         ExitThread();
     }
 }
 
-internal static class PairingHelpers
-{
-    public static (string TokenserverUrl, string BridgeUrl, string CombinedText) FormatLanUrls(string lanIp, int port)
-    {
-        string ip = string.IsNullOrWhiteSpace(lanIp) ? "127.0.0.1" : lanIp.Trim();
-        string bridgeUrl = $"http://{ip}:{port}";
-        string tokenserverUrl = $"{bridgeUrl}/api/tokens";
-        string combined = $"{tokenserverUrl}\r\n{bridgeUrl}";
-        return (tokenserverUrl, bridgeUrl, combined);
-    }
-
-    public static bool IsValidHexKey(string? value)
-    {
-        if (string.IsNullOrEmpty(value) || value.Length != 64)
-        {
-            return false;
-        }
-        foreach (char c in value)
-        {
-            bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-            if (!hex) return false;
-        }
-        return true;
-    }
-
-    public static bool TryExtractPairingKey(string? rawInput, out string hexKey)
-    {
-        hexKey = string.Empty;
-        if (string.IsNullOrWhiteSpace(rawInput))
-        {
-            return false;
-        }
-
-        string trimmed = rawInput.Trim();
-        if (IsValidHexKey(trimmed))
-        {
-            hexKey = trimmed.ToLowerInvariant();
-            return true;
-        }
-
-        if (trimmed.StartsWith('{'))
-        {
-            try
-            {
-                using var doc = JsonDocument.Parse(trimmed);
-                if (doc.RootElement.ValueKind == JsonValueKind.Object)
-                {
-                    foreach (string field in new[] { "k", "pairing_key", "key" })
-                    {
-                        if (doc.RootElement.TryGetProperty(field, out var prop) &&
-                            prop.ValueKind == JsonValueKind.String)
-                        {
-                            string candidate = (prop.GetString() ?? string.Empty).Trim();
-                            if (IsValidHexKey(candidate))
-                            {
-                                hexKey = candidate.ToLowerInvariant();
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-            catch (JsonException)
-            {
-                return false;
-            }
-        }
-
-        return false;
-    }
-
-    public static void SavePairingKeyAtomic(string targetPath, string hexKey)
-    {
-        if (!IsValidHexKey(hexKey))
-        {
-            throw new ArgumentException("Formato de chave de pareamento inválido.", nameof(hexKey));
-        }
-        string? dir = Path.GetDirectoryName(targetPath);
-        if (!string.IsNullOrEmpty(dir))
-        {
-            Directory.CreateDirectory(dir);
-        }
-        string payload = JsonSerializer.Serialize(new Dictionary<string, string>
-        {
-            ["k"] = hexKey.ToLowerInvariant()
-        });
-        string tempPath = targetPath + ".tmp";
-        File.WriteAllText(tempPath, payload, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-        File.Move(tempPath, targetPath, overwrite: true);
-    }
-
-    public static string FormatOpenUsageStatus(bool connected, int accounts, string? error)
-    {
-        if (connected)
-        {
-            return $"OpenUsage: conectado ({accounts} contas)";
-        }
-
-        return error switch
-        {
-            "not_checked" => "OpenUsage: verificando...",
-            "not_paired" => "OpenUsage: não pareado (fallback ativo)",
-            "http_401" => "OpenUsage: token inválido (HTTP 401)",
-            "bridge_unavailable" => "OpenUsage: bridge indisponível (fallback ativo)",
-            "too_large" => "OpenUsage: resposta muito grande (fallback ativo)",
-            string s when s.StartsWith("http_", StringComparison.Ordinal) => $"OpenUsage: erro HTTP ({s[5..]})",
-            _ => "OpenUsage: indisponível (fallback ativo)"
-        };
-    }
-
-    public static bool IsOverrideSource(string? source) =>
-        source is "env" or "env_file" or "cli_file";
-
-    public static string FormatPairingStatus(bool configured, string? source)
-    {
-        if (!configured)
-        {
-            return "Pareamento: pendente";
-        }
-
-        return source switch
-        {
-            "app_data" => "Pareamento: configurado (bandeja)",
-            "local_state" => "Pareamento: configurado (legado)",
-            "env" => "Pareamento: sobrescrito (variável de ambiente)",
-            "env_file" => "Pareamento: sobrescrito (variável de ambiente)",
-            "cli_file" => "Pareamento: sobrescrito (arquivo externo)",
-            "static" => "Pareamento: configurado (estático)",
-            _ => "Pareamento: configurado"
-        };
-    }
-
-    public static string? FormatOverrideWarning(string? source) => source switch
-    {
-        "env" => "Substituição externa ativa: TOKENSERVER_PAIRING_KEY tem prioridade sobre pairing.json. Remova a variável para usar a chave salva aqui.",
-        "env_file" => "Substituição externa ativa: TOKENSERVER_KEY_FILE tem prioridade sobre pairing.json. Remova a variável para usar a chave salva aqui.",
-        "cli_file" => "Substituição externa ativa: --pairing-key-file tem prioridade sobre pairing.json. Remova o argumento para usar a chave salva aqui.",
-        _ => null
-    };
-
-    public static string FormatPostSaveOverrideBalloon(string? source) => source switch
-    {
-        "env" => "Chave salva em pairing.json, mas TOKENSERVER_PAIRING_KEY tem prioridade. Remova a variável de ambiente para usar esta chave.",
-        "env_file" => "Chave salva em pairing.json, mas TOKENSERVER_KEY_FILE tem prioridade. Remova a variável de ambiente para usar esta chave.",
-        "cli_file" => "Chave salva em pairing.json, mas --pairing-key-file tem prioridade. Reinicie o servidor sem o argumento para usar esta chave.",
-        _ => "Chave salva em pairing.json, mas uma substituição externa continua ativa."
-    };
-
-    public static (bool Configured, string Source, string[] ShadowedSources) ParsePairingPingStatus(
-        JsonElement root,
-        bool fallbackConfigured)
-    {
-        bool configured = fallbackConfigured;
-        string source = fallbackConfigured ? "app_data" : "none";
-        var shadowed = new List<string>();
-
-        if (root.TryGetProperty("pairing", out var pairingEl) && pairingEl.ValueKind == JsonValueKind.Object)
-        {
-            if (pairingEl.TryGetProperty("configured", out var confEl) &&
-                confEl.ValueKind is JsonValueKind.True or JsonValueKind.False)
-            {
-                configured = confEl.GetBoolean();
-            }
-
-            if (pairingEl.TryGetProperty("source", out var srcEl) && srcEl.ValueKind == JsonValueKind.String)
-            {
-                string rawSource = (srcEl.GetString() ?? string.Empty).Trim();
-                source = string.IsNullOrEmpty(rawSource) ? (configured ? "unknown" : "none") : rawSource;
-            }
-            else
-            {
-                source = configured ? "unknown" : "none";
-            }
-
-            if (pairingEl.TryGetProperty("shadowed_sources", out var shadowedEl) &&
-                shadowedEl.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var item in shadowedEl.EnumerateArray())
-                {
-                    if (item.ValueKind == JsonValueKind.String)
-                    {
-                        string val = (item.GetString() ?? string.Empty).Trim();
-                        if (!string.IsNullOrEmpty(val))
-                        {
-                            shadowed.Add(val);
-                        }
-                    }
-                }
-            }
-        }
-
-        return (configured, source, shadowed.ToArray());
-    }
-}
-
 internal sealed class PairingDialog : Form
 {
     private readonly string _pairingPath;
-    private readonly TextBox _txtKey;
-    private readonly Label _lblValidation;
-    private readonly Button _btnSave;
-    private string _validatedKey = string.Empty;
+    private readonly Action<string> _setClipboardText;
+    private readonly List<Font> _ownedFonts = new();
+    private readonly Dictionary<Button, System.Windows.Forms.Timer> _feedbackTimers = new();
 
-    private static readonly Color BgSurface = Color.FromArgb(0x1F, 0x1F, 0x23);
-    private static readonly Color BgLowest = Color.FromArgb(0x0E, 0x0E, 0x12);
-    private static readonly Color BgLow = Color.FromArgb(0x1B, 0x1B, 0x1F);
-    private static readonly Color BgWarningTint = Color.FromArgb(0x2F, 0x26, 0x1A);
-    private static readonly Color BorderColor = Color.FromArgb(0x53, 0x44, 0x34);
-    private static readonly Color BorderAmber = Color.FromArgb(0xB4, 0x53, 0x09);
-    private static readonly Color TextPrimary = Color.FromArgb(0xE4, 0xE1, 0xE7);
-    private static readonly Color TextMuted = Color.FromArgb(0xD8, 0xC3, 0xAD);
-    private static readonly Color AccentAmber = Color.FromArgb(0xF5, 0x9E, 0x0B);
-    private static readonly Color AccentTextDark = Color.FromArgb(0x2A, 0x17, 0x00);
-    private static readonly Color WarningTextColor = Color.FromArgb(0xFD, 0xE6, 0x8A);
-    private static readonly Color ValidColor = Color.FromArgb(0xFF, 0xC1, 0x74);
-    private static readonly Color ErrorColor = Color.FromArgb(0xFF, 0xB4, 0xAB);
+    private readonly TableLayoutPanel _rootLayout;
+    private readonly FlowLayoutPanel _copyActionsFlow;
+    private readonly TextBox _txtTokenUrl;
+    private readonly TextBox _txtBridgeUrl;
+    private readonly Button _btnCopyToken;
+    private readonly Button _btnCopyBridge;
+    private readonly Button _btnCopyBoth;
+    private readonly Label _lblCopyFeedback;
+    private readonly TextBox _txtKey;
+    private readonly Button _btnToggleKey;
+    private readonly Label _lblValidation;
+    private readonly Button _btnCancel;
+    private readonly Button _btnSave;
+
+    private string _validatedKey = string.Empty;
+    private bool _isKeyVisible;
+    private bool _resourcesDisposed;
+
+    internal static readonly Color BgSurface = Color.FromArgb(0x1C, 0x1B, 0x1A);
+    internal static readonly Color BgInput = Color.FromArgb(0x14, 0x13, 0x12);
+    internal static readonly Color BgControl = Color.FromArgb(0x20, 0x1F, 0x1E);
+    internal static readonly Color BgControlHover = Color.FromArgb(0x2B, 0x2A, 0x29);
+    internal static readonly Color BgWarningTint = Color.FromArgb(0x2F, 0x26, 0x1A);
+    internal static readonly Color BorderColor = Color.FromArgb(0x51, 0x45, 0x36);
+    internal static readonly Color BorderAmber = Color.FromArgb(0xB4, 0x53, 0x09);
+    internal static readonly Color TextPrimary = Color.FromArgb(0xE6, 0xE2, 0xDF);
+    internal static readonly Color TextMuted = Color.FromArgb(0xD5, 0xC4, 0xB1);
+    internal static readonly Color WarningTextColor = Color.FromArgb(0xFD, 0xE6, 0x8A);
+    internal static readonly Color AccentAmber = Color.FromArgb(0xE0, 0x9F, 0x3E);
+    internal static readonly Color AccentAmberHover = Color.FromArgb(0xFF, 0xBA, 0x56);
+    internal static readonly Color AccentTextDark = Color.FromArgb(0x29, 0x18, 0x00);
+    internal static readonly Color DisabledSaveBack = Color.FromArgb(0x2B, 0x2A, 0x29);
+    internal static readonly Color DisabledSaveBorder = Color.FromArgb(0x51, 0x45, 0x36);
+    internal static readonly Color DisabledSaveText = Color.FromArgb(0x9E, 0x8E, 0x7D);
+    internal static readonly Color ValidColor = Color.FromArgb(0xFB, 0xB8, 0x8B);
+    internal static readonly Color SuccessColor = Color.FromArgb(0xFF, 0xBA, 0x56);
+    internal static readonly Color ErrorColor = Color.FromArgb(0xFF, 0xB4, 0xAB);
+
+    internal const string CopySuccessMessage = "✓ Copiado para a área de transferência";
+    internal const string CopyErrorMessage = "Não foi possível copiar para a área de transferência. Tente novamente ou selecione a URL manualmente.";
+
+    internal TableLayoutPanel RootLayout => _rootLayout;
+    internal FlowLayoutPanel CopyActionsFlow => _copyActionsFlow;
+    internal TextBox TokenUrlTextBox => _txtTokenUrl;
+    internal TextBox BridgeUrlTextBox => _txtBridgeUrl;
+    internal Button CopyTokenButton => _btnCopyToken;
+    internal Button CopyBridgeButton => _btnCopyBridge;
+    internal Button CopyBothButton => _btnCopyBoth;
+    internal Label CopyFeedbackLabel => _lblCopyFeedback;
+    internal TextBox KeyTextBox => _txtKey;
+    internal Button ToggleKeyButton => _btnToggleKey;
+    internal Label ValidationLabel => _lblValidation;
+    internal Button CancelActionButton => _btnCancel;
+    internal Button SaveButton => _btnSave;
+    internal IReadOnlyList<Font> OwnedFonts => _ownedFonts;
+    internal int ActiveFeedbackTimerCount => _feedbackTimers.Count;
 
     public PairingDialog(
         string lanIp,
         int port,
         bool isPaired,
-        string pairingSource,
-        IReadOnlyList<string> shadowedSources,
-        string pairingPath)
+        string pairingPath,
+        Icon? appIcon = null,
+        Action<string>? clipboardSetter = null,
+        string pairingSource = "none",
+        IReadOnlyList<string>? shadowedSources = null)
     {
         _ = shadowedSources;
         _pairingPath = pairingPath;
+        _setClipboardText = clipboardSetter ?? Clipboard.SetText;
         var (tokenUrl, bridgeUrl, combinedUrls) = PairingHelpers.FormatLanUrls(lanIp, port);
         string? overrideWarning = PairingHelpers.FormatOverrideWarning(pairingSource);
-        int bannerOffset = overrideWarning is not null ? 66 : 0;
+
+        SuspendLayout();
 
         Text = "Parear placa na rede local";
         FormBorderStyle = FormBorderStyle.FixedDialog;
         StartPosition = FormStartPosition.CenterScreen;
         MaximizeBox = false;
         MinimizeBox = false;
-        ShowInTaskbar = false;
+        ShowInTaskbar = true;
+        Icon = appIcon ?? SystemIcons.Application;
         BackColor = BgSurface;
         ForeColor = TextPrimary;
-        ClientSize = new Size(540, 442 + bannerOffset);
-        Font = new Font("Segoe UI", 9.5f);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        AutoScaleDimensions = new SizeF(96F, 96F);
+        AutoSize = true;
+        AutoSizeMode = AutoSizeMode.GrowAndShrink;
 
-        var monoFont = new Font("Consolas", 9.5f);
-        var titleFont = new Font("Segoe UI", 11.5f, FontStyle.Bold);
-        var sectionFont = new Font("Segoe UI", 9.5f, FontStyle.Bold);
-        var smallFont = new Font("Segoe UI", 8.5f);
+        var baseFont = TrackFont(new Font("Segoe UI", 9.5f));
+        var monoFont = TrackFont(new Font("Consolas", 9.5f));
+        var monoSmallFont = TrackFont(new Font("Consolas", 8.75f));
+        var titleFont = TrackFont(new Font("Segoe UI", 14f, FontStyle.Bold));
+        var sectionFont = TrackFont(new Font("Segoe UI", 10.5f, FontStyle.Bold));
+        var labelFont = TrackFont(new Font("Segoe UI", 9f));
+        var buttonBoldFont = TrackFont(new Font("Segoe UI", 9.5f, FontStyle.Bold));
 
-        // Header
+        Font = baseFont;
+
+        _rootLayout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1,
+            RowCount = 5,
+            BackColor = BgSurface,
+            Padding = Padding.Empty,
+            Margin = Padding.Empty,
+            MinimumSize = new Size(620, 0),
+            MaximumSize = new Size(660, 0)
+        };
+        _rootLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        _rootLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize)); // Header
+        _rootLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 1)); // Header divider
+        _rootLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize)); // Body
+        _rootLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 1)); // Footer divider
+        _rootLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize)); // Footer
+
+        // 1. Header area
+        var headerPanel = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1,
+            RowCount = 2,
+            BackColor = BgSurface,
+            Padding = new Padding(24, 20, 24, 16),
+            Margin = Padding.Empty
+        };
+        headerPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        headerPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        headerPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
         var lblTitle = new Label
         {
             Text = "Parear placa na rede local",
             Font = titleFont,
             ForeColor = TextPrimary,
             AutoSize = true,
-            Location = new Point(20, 16)
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, 0, 0, 4)
         };
+        string displayIp = string.IsNullOrWhiteSpace(lanIp) ? "127.0.0.1" : lanIp.Trim();
         var lblSub = new Label
         {
-            Text = $"LAN {lanIp}:{port} · {PairingHelpers.FormatPairingStatus(isPaired, pairingSource)}",
-            Font = new Font("Consolas", 8.5f),
+            Text = $"LAN {displayIp}:{port} · {PairingHelpers.FormatPairingStatus(isPaired, pairingSource)}",
+            Font = monoSmallFont,
             ForeColor = TextMuted,
             AutoSize = true,
-            Location = new Point(20, 40)
+            Dock = DockStyle.Fill,
+            Margin = Padding.Empty
         };
-        var headerLine = CreateDivider(66);
+        headerPanel.Controls.Add(lblTitle, 0, 0);
+        headerPanel.Controls.Add(lblSub, 0, 1);
 
-        // Step 1
+        // 2. Body area
+        var bodyPanel = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1,
+            RowCount = 11,
+            BackColor = BgSurface,
+            Padding = new Padding(24, 20, 24, 20),
+            Margin = Padding.Empty
+        };
+        bodyPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        for (int i = 0; i < 11; i++)
+        {
+            bodyPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        }
+
+        // Section 1: PC LAN URLs
         var lblStep1 = new Label
         {
             Text = "1. Endereços do PC para o portal da placa",
             Font = sectionFont,
             ForeColor = TextPrimary,
             AutoSize = true,
-            Location = new Point(20, 82)
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, 0, 0, 12)
         };
 
         var lblToken = new Label
         {
             Text = "Tokenserver do PC",
-            Font = smallFont,
+            Font = labelFont,
             ForeColor = TextMuted,
             AutoSize = true,
-            Location = new Point(20, 108)
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, 0, 0, 4)
         };
-        var txtToken = CreateReadOnlyUrlBox(tokenUrl, monoFont, new Point(20, 126), 416);
-        var btnCopyToken = CreateSecondaryButton("Copiar", new Point(444, 125), 76);
-        btnCopyToken.Click += (_, _) => CopyWithFeedback(tokenUrl, btnCopyToken, "Copiar");
+        _txtTokenUrl = CreateReadOnlyUrlBox(tokenUrl, monoFont);
+        _btnCopyToken = CreateSecondaryButton("Copiar", baseFont, minWidth: 88);
+        _btnCopyToken.Click += (_, _) => CopyWithFeedback(tokenUrl, _btnCopyToken, "Copiar");
+        var tokenRow = CreateInputWithButtonRow(_txtTokenUrl, _btnCopyToken, bottomMargin: 12);
 
         var lblBridge = new Label
         {
             Text = "Ponte Lumen do PC",
-            Font = smallFont,
+            Font = labelFont,
             ForeColor = TextMuted,
             AutoSize = true,
-            Location = new Point(20, 162)
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, 0, 0, 4)
         };
-        var txtBridge = CreateReadOnlyUrlBox(bridgeUrl, monoFont, new Point(20, 180), 416);
-        var btnCopyBridge = CreateSecondaryButton("Copiar", new Point(444, 179), 76);
-        btnCopyBridge.Click += (_, _) => CopyWithFeedback(bridgeUrl, btnCopyBridge, "Copiar");
+        _txtBridgeUrl = CreateReadOnlyUrlBox(bridgeUrl, monoFont);
+        _btnCopyBridge = CreateSecondaryButton("Copiar", baseFont, minWidth: 88);
+        _btnCopyBridge.Click += (_, _) => CopyWithFeedback(bridgeUrl, _btnCopyBridge, "Copiar");
+        var bridgeRow = CreateInputWithButtonRow(_txtBridgeUrl, _btnCopyBridge, bottomMargin: 14);
 
-        var btnCopyBoth = CreateSecondaryButton("Copiar ambas as URLs", new Point(20, 218), 184);
-        btnCopyBoth.Click += (_, _) => CopyWithFeedback(combinedUrls, btnCopyBoth, "Copiar ambas as URLs");
+        _copyActionsFlow = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = true,
+            BackColor = BgSurface,
+            Margin = new Padding(0, 0, 0, 4),
+            Padding = Padding.Empty
+        };
 
-        var midLine = CreateDivider(262);
+        _btnCopyBoth = CreateSecondaryButton("Copiar ambas as URLs", baseFont, minWidth: 168);
+        _btnCopyBoth.Margin = new Padding(0, 0, 10, 4);
+        _btnCopyBoth.Click += (_, _) => CopyWithFeedback(combinedUrls, _btnCopyBoth, "Copiar ambas as URLs");
 
-        // Step 2
+        _lblCopyFeedback = new Label
+        {
+            Text = string.Empty,
+            Font = labelFont,
+            ForeColor = SuccessColor,
+            BackColor = BgControl,
+            BorderStyle = BorderStyle.FixedSingle,
+            AutoSize = true,
+            MaximumSize = new Size(572, 0),
+            Visible = false,
+            Padding = new Padding(10, 5, 10, 5),
+            Margin = new Padding(0, 1, 0, 4)
+        };
+
+        _copyActionsFlow.Controls.Add(_btnCopyBoth);
+        _copyActionsFlow.Controls.Add(_lblCopyFeedback);
+
+        var midLine = CreateDivider(new Padding(0, 14, 0, 18));
+
+        // Section 2: Pairing Key
         var lblStep2 = new Label
         {
             Text = "2. Chave de pareamento da placa",
             Font = sectionFont,
             ForeColor = TextPrimary,
             AutoSize = true,
-            Location = new Point(20, 276)
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, 0, 0, 6)
         };
 
-        Panel? warningBanner = null;
+        TableLayoutPanel? warningBanner = null;
         if (overrideWarning is not null)
         {
-            warningBanner = new Panel
+            var warnIconFont = TrackFont(new Font("Segoe UI", 11f, FontStyle.Bold));
+            warningBanner = new TableLayoutPanel
             {
-                Location = new Point(20, 300),
-                Size = new Size(500, 56),
-                BackColor = BgWarningTint
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 2,
+                RowCount = 1,
+                BackColor = BgWarningTint,
+                Padding = new Padding(10, 8, 10, 8),
+                Margin = new Padding(0, 0, 0, 10)
             };
+            warningBanner.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            warningBanner.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            warningBanner.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             warningBanner.Paint += (_, e) =>
             {
                 using var pen = new Pen(BorderAmber, 1f);
@@ -1104,158 +1104,247 @@ internal sealed class PairingDialog : Form
             var lblWarnIcon = new Label
             {
                 Text = "⚠",
-                Font = new Font("Segoe UI", 11f, FontStyle.Bold),
+                Font = warnIconFont,
                 ForeColor = AccentAmber,
                 AutoSize = true,
-                Location = new Point(10, 10),
+                Margin = new Padding(0, 0, 8, 0),
                 BackColor = Color.Transparent
             };
             var lblWarnText = new Label
             {
                 Text = overrideWarning,
-                Font = smallFont,
+                Font = labelFont,
                 ForeColor = WarningTextColor,
-                Location = new Point(36, 10),
-                Size = new Size(452, 36),
+                AutoSize = true,
+                Dock = DockStyle.Fill,
+                MaximumSize = new Size(460, 0),
+                Margin = Padding.Empty,
                 BackColor = Color.Transparent
             };
-            warningBanner.Controls.Add(lblWarnIcon);
-            warningBanner.Controls.Add(lblWarnText);
+            warningBanner.Controls.Add(lblWarnIcon, 0, 0);
+            warningBanner.Controls.Add(lblWarnText, 1, 0);
         }
 
         var lblHelp = new Label
         {
             Text = "Abra Pareamento na placa (sem precisar de MQTT) ou copie a chave no portal da placa.",
-            Font = smallFont,
+            Font = labelFont,
             ForeColor = TextMuted,
-            Size = new Size(500, 18),
-            Location = new Point(20, 298 + bannerOffset)
+            AutoSize = true,
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, 0, 0, 10)
         };
 
         _txtKey = new TextBox
         {
-            Location = new Point(20, 322 + bannerOffset),
-            Size = new Size(500, 28),
-            BackColor = BgLowest,
+            Anchor = AnchorStyles.Left | AnchorStyles.Right,
+            BackColor = BgInput,
             ForeColor = TextPrimary,
             BorderStyle = BorderStyle.FixedSingle,
             Font = monoFont,
             PasswordChar = '•',
+            UseSystemPasswordChar = false,
             MaxLength = 1024,
-            PlaceholderText = "Cole a chave de 64 caracteres ou o JSON do QR"
+            PlaceholderText = "Cole a chave de 64 caracteres ou o JSON do QR",
+            Margin = new Padding(0, 0, 8, 0)
         };
         _txtKey.TextChanged += (_, _) => ValidateInput();
 
+        _btnToggleKey = CreateSecondaryButton("Mostrar", baseFont, minWidth: 88);
+        _btnToggleKey.Click += (_, _) => ToggleKeyVisibility();
+        var keyRow = CreateInputWithButtonRow(_txtKey, _btnToggleKey, bottomMargin: 8);
+
         _lblValidation = new Label
         {
-            Text = "Cole a chave hexadecimal de 64 caracteres ou o JSON do QR",
-            Font = smallFont,
+            Text = PairingHelpers.EmptyKeyHint,
+            Font = labelFont,
             ForeColor = TextMuted,
-            Size = new Size(500, 18),
-            Location = new Point(20, 354 + bannerOffset)
+            AutoSize = true,
+            Dock = DockStyle.Fill,
+            Margin = Padding.Empty
         };
 
-        // Footer
-        var footerPanel = new Panel
+        int row = 0;
+        bodyPanel.Controls.Add(lblStep1, 0, row++);
+        bodyPanel.Controls.Add(lblToken, 0, row++);
+        bodyPanel.Controls.Add(tokenRow, 0, row++);
+        bodyPanel.Controls.Add(lblBridge, 0, row++);
+        bodyPanel.Controls.Add(bridgeRow, 0, row++);
+        bodyPanel.Controls.Add(_copyActionsFlow, 0, row++);
+        bodyPanel.Controls.Add(midLine, 0, row++);
+        bodyPanel.Controls.Add(lblStep2, 0, row++);
+        if (warningBanner is not null)
         {
-            Dock = DockStyle.Bottom,
-            Height = 58,
-            BackColor = BgLow
-        };
-        var footerLine = new Panel
+            bodyPanel.RowCount++;
+            bodyPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            bodyPanel.Controls.Add(warningBanner, 0, row++);
+        }
+        bodyPanel.Controls.Add(lblHelp, 0, row++);
+        bodyPanel.Controls.Add(keyRow, 0, row++);
+        bodyPanel.Controls.Add(_lblValidation, 0, row++);
+
+        // 3. Docked Footer Bar
+        var footerPanel = new TableLayoutPanel
         {
-            Dock = DockStyle.Top,
-            Height = 1,
-            BackColor = BorderColor
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 2,
+            RowCount = 1,
+            BackColor = BgControl,
+            Padding = new Padding(24, 14, 24, 14),
+            Margin = Padding.Empty
         };
-        var btnCancel = CreateSecondaryButton("Cancelar", new Point(20, 14), 104);
-        btnCancel.DialogResult = DialogResult.Cancel;
+        footerPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
+        footerPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
+        footerPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        _btnCancel = CreateSecondaryButton("Cancelar", baseFont, minWidth: 104);
+        _btnCancel.BackColor = BgSurface;
+        _btnCancel.Anchor = AnchorStyles.Left;
+        _btnCancel.DialogResult = DialogResult.Cancel;
+        _btnCancel.Click += (_, _) =>
+        {
+            DialogResult = DialogResult.Cancel;
+            Close();
+        };
 
         _btnSave = new Button
         {
             Text = "Salvar chave",
-            Location = new Point(406, 14),
-            Size = new Size(114, 30),
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimumSize = new Size(124, 0),
+            Padding = new Padding(16, 6, 16, 6),
+            Margin = Padding.Empty,
+            Anchor = AnchorStyles.Right,
             FlatStyle = FlatStyle.Flat,
-            BackColor = AccentAmber,
-            ForeColor = AccentTextDark,
-            Font = sectionFont,
-            Enabled = false,
-            Cursor = Cursors.Hand
+            Font = buttonBoldFont,
+            UseVisualStyleBackColor = false
         };
-        _btnSave.FlatAppearance.BorderSize = 0;
         _btnSave.Click += (_, _) => SaveKey();
+        _btnSave.Paint += OnSaveButtonPaint;
+        ApplySaveButtonStyle(enabled: false);
 
-        footerPanel.Controls.Add(footerLine);
-        footerPanel.Controls.Add(btnCancel);
-        footerPanel.Controls.Add(_btnSave);
+        footerPanel.Controls.Add(_btnCancel, 0, 0);
+        footerPanel.Controls.Add(_btnSave, 1, 0);
 
-        Controls.AddRange(new Control[]
-        {
-            lblTitle, lblSub, headerLine,
-            lblStep1, lblToken, txtToken, btnCopyToken,
-            lblBridge, txtBridge, btnCopyBridge, btnCopyBoth,
-            midLine,
-            lblStep2, lblHelp, _txtKey, _lblValidation,
-            footerPanel
-        });
-        if (warningBanner is not null)
-        {
-            Controls.Add(warningBanner);
-        }
+        _rootLayout.Controls.Add(headerPanel, 0, 0);
+        _rootLayout.Controls.Add(CreateDivider(Padding.Empty), 0, 1);
+        _rootLayout.Controls.Add(bodyPanel, 0, 2);
+        _rootLayout.Controls.Add(CreateDivider(Padding.Empty), 0, 3);
+        _rootLayout.Controls.Add(footerPanel, 0, 4);
 
-        CancelButton = btnCancel;
+        Controls.Add(_rootLayout);
+
+        CancelButton = _btnCancel;
         AcceptButton = _btnSave;
+
+        ResumeLayout(performLayout: true);
     }
 
-    private static Panel CreateDivider(int y) => new()
+    private Font TrackFont(Font font)
     {
-        Location = new Point(0, y),
-        Size = new Size(540, 1),
-        BackColor = BorderColor
+        _ownedFonts.Add(font);
+        return font;
+    }
+
+    private static Panel CreateDivider(Padding margin) => new()
+    {
+        Dock = DockStyle.Fill,
+        Height = 1,
+        MinimumSize = new Size(0, 1),
+        MaximumSize = new Size(0, 1),
+        BackColor = BorderColor,
+        Margin = margin
     };
 
-    private static TextBox CreateReadOnlyUrlBox(string text, Font font, Point location, int width) => new()
+    private static TextBox CreateReadOnlyUrlBox(string text, Font font) => new()
     {
         Text = text,
         ReadOnly = true,
-        Location = location,
-        Size = new Size(width, 26),
-        BackColor = BgLowest,
+        Anchor = AnchorStyles.Left | AnchorStyles.Right,
+        BackColor = BgInput,
         ForeColor = TextPrimary,
         BorderStyle = BorderStyle.FixedSingle,
-        Font = font
+        Font = font,
+        Margin = new Padding(0, 0, 8, 0)
     };
 
-    private static Button CreateSecondaryButton(string text, Point location, int width)
+    private static Button CreateSecondaryButton(string text, Font font, int minWidth)
     {
         var btn = new Button
         {
             Text = text,
-            Location = location,
-            Size = new Size(width, 28),
+            Font = font,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimumSize = new Size(minWidth, 0),
+            Padding = new Padding(12, 5, 12, 5),
+            Margin = Padding.Empty,
+            Anchor = AnchorStyles.Left | AnchorStyles.Right,
             FlatStyle = FlatStyle.Flat,
-            BackColor = BgLow,
+            BackColor = BgControl,
             ForeColor = TextPrimary,
-            Cursor = Cursors.Hand
+            Cursor = Cursors.Hand,
+            UseVisualStyleBackColor = false
         };
         btn.FlatAppearance.BorderColor = BorderColor;
         btn.FlatAppearance.BorderSize = 1;
+        btn.FlatAppearance.MouseOverBackColor = BgControlHover;
         return btn;
     }
 
-    private static void CopyWithFeedback(string text, Button button, string originalLabel)
+    private static TableLayoutPanel CreateInputWithButtonRow(TextBox textBox, Button button, int bottomMargin)
+    {
+        var row = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 2,
+            RowCount = 1,
+            BackColor = BgSurface,
+            Padding = Padding.Empty,
+            Margin = new Padding(0, 0, 0, bottomMargin)
+        };
+        row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        row.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        row.Controls.Add(textBox, 0, 0);
+        row.Controls.Add(button, 1, 0);
+        return row;
+    }
+
+    internal void ToggleKeyVisibility()
+    {
+        _isKeyVisible = !_isKeyVisible;
+        _txtKey.PasswordChar = _isKeyVisible ? '\0' : '•';
+        _btnToggleKey.Text = _isKeyVisible ? "Ocultar" : "Mostrar";
+    }
+
+    internal void CopyWithFeedback(string text, Button button, string originalLabel)
     {
         try
         {
-            Clipboard.SetText(text);
+            _setClipboardText(text);
             button.Text = "Copiado";
+            ShowCopyFeedback(CopySuccessMessage, isError: false);
+
+            if (_feedbackTimers.Remove(button, out var existingTimer))
+            {
+                existingTimer.Stop();
+                existingTimer.Dispose();
+            }
+
             var timer = new System.Windows.Forms.Timer { Interval = 1300 };
+            _feedbackTimers[button] = timer;
             timer.Tick += (_, _) =>
             {
                 timer.Stop();
+                _feedbackTimers.Remove(button);
                 timer.Dispose();
-                if (!button.IsDisposed)
+                if (!IsDisposed && !button.IsDisposed)
                 {
                     button.Text = originalLabel;
                 }
@@ -1264,35 +1353,85 @@ internal sealed class PairingDialog : Form
         }
         catch
         {
+            if (_feedbackTimers.Remove(button, out var existingTimer))
+            {
+                existingTimer.Stop();
+                existingTimer.Dispose();
+            }
+            if (!button.IsDisposed)
+            {
+                button.Text = originalLabel;
+                button.Enabled = true;
+            }
+            ShowCopyFeedback(CopyErrorMessage, isError: true);
         }
+    }
+
+    private void ShowCopyFeedback(string message, bool isError)
+    {
+        _lblCopyFeedback.Text = message;
+        _lblCopyFeedback.ForeColor = isError ? ErrorColor : SuccessColor;
+        _lblCopyFeedback.Visible = true;
+    }
+
+    private void ApplySaveButtonStyle(bool enabled)
+    {
+        _btnSave.Enabled = enabled;
+        if (enabled)
+        {
+            _btnSave.BackColor = AccentAmber;
+            _btnSave.ForeColor = AccentTextDark;
+            _btnSave.FlatAppearance.BorderSize = 0;
+            _btnSave.FlatAppearance.MouseOverBackColor = AccentAmberHover;
+            _btnSave.Cursor = Cursors.Hand;
+        }
+        else
+        {
+            _btnSave.BackColor = DisabledSaveBack;
+            _btnSave.ForeColor = DisabledSaveText;
+            _btnSave.FlatAppearance.BorderSize = 1;
+            _btnSave.FlatAppearance.BorderColor = DisabledSaveBorder;
+            _btnSave.FlatAppearance.MouseOverBackColor = DisabledSaveBack;
+            _btnSave.Cursor = Cursors.Default;
+        }
+        _btnSave.Invalidate();
+    }
+
+    private void OnSaveButtonPaint(object? sender, PaintEventArgs e)
+    {
+        if (sender is not Button btn || btn.Enabled)
+        {
+            return;
+        }
+
+        using var bgBrush = new SolidBrush(DisabledSaveBack);
+        e.Graphics.FillRectangle(bgBrush, btn.ClientRectangle);
+
+        var borderRect = new Rectangle(0, 0, Math.Max(0, btn.Width - 1), Math.Max(0, btn.Height - 1));
+        using var borderPen = new Pen(DisabledSaveBorder);
+        e.Graphics.DrawRectangle(borderPen, borderRect);
+
+        TextRenderer.DrawText(
+            e.Graphics,
+            btn.Text,
+            btn.Font,
+            btn.ClientRectangle,
+            DisabledSaveText,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
     }
 
     private void ValidateInput()
     {
-        string raw = _txtKey.Text;
-        if (string.IsNullOrWhiteSpace(raw))
+        var result = PairingHelpers.EvaluatePairingInput(_txtKey.Text);
+        _validatedKey = result.ValidatedKey;
+        _lblValidation.Text = result.Message;
+        _lblValidation.ForeColor = result.State switch
         {
-            _validatedKey = string.Empty;
-            _btnSave.Enabled = false;
-            _lblValidation.Text = "Cole a chave hexadecimal de 64 caracteres ou o JSON do QR";
-            _lblValidation.ForeColor = TextMuted;
-            return;
-        }
-
-        if (PairingHelpers.TryExtractPairingKey(raw, out string hexKey))
-        {
-            _validatedKey = hexKey;
-            _btnSave.Enabled = true;
-            _lblValidation.Text = "Formato válido · pronto para salvar";
-            _lblValidation.ForeColor = ValidColor;
-        }
-        else
-        {
-            _validatedKey = string.Empty;
-            _btnSave.Enabled = false;
-            _lblValidation.Text = "Formato inválido · informe 64 caracteres hex ou o JSON do QR";
-            _lblValidation.ForeColor = ErrorColor;
-        }
+            PairingValidationState.Valid => ValidColor,
+            PairingValidationState.Invalid => ErrorColor,
+            _ => TextMuted
+        };
+        ApplySaveButtonStyle(result.CanSave);
     }
 
     private void SaveKey()
@@ -1316,6 +1455,31 @@ internal sealed class PairingDialog : Form
                 "Programação Placa",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Error);
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing && !_resourcesDisposed)
+        {
+            _resourcesDisposed = true;
+            foreach (var timer in _feedbackTimers.Values)
+            {
+                timer.Stop();
+                timer.Dispose();
+            }
+            _feedbackTimers.Clear();
+        }
+
+        base.Dispose(disposing);
+
+        if (disposing)
+        {
+            foreach (var font in _ownedFonts)
+            {
+                font.Dispose();
+            }
+            _ownedFonts.Clear();
         }
     }
 }
