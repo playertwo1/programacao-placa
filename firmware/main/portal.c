@@ -849,7 +849,6 @@ static esp_err_t handle_post_save(httpd_req_t *req)
     return ESP_OK;
 }
 
-#ifndef CONFIG_APP_TRABALHO
 static esp_err_t handle_post_pairing_key(httpd_req_t *req)
 {
     s_last_req_us = esp_timer_get_time();
@@ -929,7 +928,6 @@ static esp_err_t handle_post_pairing_key(httpd_req_t *req)
     send_json_resp(req, "200 OK", resp);
     return ESP_OK;
 }
-#endif
 
 bool portal_start(bool with_softap)
 {
@@ -976,14 +974,12 @@ bool portal_start(bool with_softap)
     httpd_register_uri_handler(s_srv, &get_root);
     httpd_register_uri_handler(s_srv, &post_save);
     httpd_register_uri_handler(s_srv, &get_status);
-#ifndef CONFIG_APP_TRABALHO
     const httpd_uri_t post_pairing_key = {
         .uri = "/pairing-key",
         .method = HTTP_POST,
         .handler = handle_post_pairing_key,
     };
     httpd_register_uri_handler(s_srv, &post_pairing_key);
-#endif
 
     if (s_idle_tmr) esp_timer_start_periodic(s_idle_tmr, 10 * 1000000);
     ESP_LOGI(TAG, "portal ativo (softap=%d)", with_softap ? 1 : 0);

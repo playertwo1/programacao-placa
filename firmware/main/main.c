@@ -5,9 +5,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-typedef enum { AI_OFF = 0, AI_TRANSCRIBING, AI_THINKING, AI_SPEAKING, AI_DONE, AI_ERROR } ai_state_t;
-static inline ai_state_t ai_state(void) { return AI_OFF; }
-static inline void ai_texts(char *h, size_t hn, char *a, size_t an) { if (hn) h[0] = 0; if (an) a[0] = 0; }
 #include "alarms.h"
 #include "bsp/esp-bsp.h"
 #include "driver/gpio.h"
@@ -48,16 +45,8 @@ static inline void ai_texts(char *h, size_t hn, char *a, size_t an) { if (hn) h[
 #include "wifi_ui.h"
 
 
-#define AUTO_DONE_US  10000000LL
 #define AUTO_ERROR_US 15000000LL
 #define SIDE_BTN_GPIO GPIO_NUM_18
-#define MIN_HOLD_MS   300
-
-typedef enum {
-    HOLD_NONE = 0,
-    HOLD_BTN,
-    HOLD_TOUCH,
-} hold_src_t;
 
 typedef enum {
     ERR_NONE = 0,
@@ -68,12 +57,6 @@ typedef enum {
 
 typedef enum {
     VIEW_IDLE = 0,
-    VIEW_LISTENING,
-    VIEW_TRANSCRIBING,
-    VIEW_THINKING,
-    VIEW_SPEAKING,
-    VIEW_TASK_ADDED,
-    VIEW_REMINDER,
     VIEW_ERR_WIFI,
     VIEW_ERR_AI,
     VIEW_ERR_LIMIT,
@@ -81,7 +64,7 @@ typedef enum {
 
 static const char *TAG = "main";
 
-static bool s_has_pmu, s_has_audio, s_has_ai, s_has_sd;
+static bool s_has_pmu, s_has_sd;
 #ifdef CONFIG_APP_DEV_TOOLS
 static ui_preview_mode_t s_preview = UI_PREVIEW_NONE;
 // Prévia do harness (relógio fixo "08:21", data falsa): expira sozinha para a placa não ficar presa nela
@@ -94,45 +77,27 @@ static int64_t s_preview_us;
 #define MODO_PREVIA(modo) ((modo) == UI_PREVIEW_NONE)
 #define LIMPAR_PREVIA() ((void)0)
 #endif
-static bool s_dismissed = false;
 static bool s_err_wifi = false;
 static err_kind_t s_err_kind = ERR_NONE;
 static int64_t s_done_at_us = 0;
 static int64_t s_last_idle_us = 0;
-static ai_state_t s_last_ai = AI_OFF;
 static audio_state_t s_last_audio = AUDIO_IDLE;
 static view_mode_t s_last_view = (view_mode_t)-1;
-static hold_src_t s_hold_src = HOLD_NONE;
-static lv_indev_t *s_hold_indev = NULL;
 static bool s_btn_armed = false, s_btn_down = false, s_btn_raw_prev = false;
-static int64_t s_short_hold_us = 0;
-static bool s_short_hint_shown = false;
 
-static lv_obj_t *s_face;
-static EXT_RAM_BSS_ATTR lv_obj_t *s_faixa_conversa, *s_wifi_btn;
+static lv_obj_t *s_wifi_btn;
 static lv_obj_t *s_agentes_contagem_faixa = NULL;
 static lv_obj_t *s_agentes_cnt_lbl[3] = {0};
-static lv_obj_t *s_idle_view, *s_active_view, *s_task_view, *s_rem_view, *s_err_view;
+static lv_obj_t *s_idle_view, *s_err_view;
 static lv_obj_t *s_wifi, *s_batt, *s_clock, *s_date, *s_weather_lbl;
-static lv_obj_t *s_act_badge, *s_act_show_bento_btn, *s_meter, *s_act_scroll, *s_act_body, *s_chat_scroll;
-static lv_obj_t *s_act_back_btn, *s_act_mic_btn;
-static lv_obj_t *s_task_added_title, *s_task_added_sub;
-static lv_obj_t *s_rem_badge, *s_rem_time, *s_rem_title, *s_rem_sub;
 static lv_obj_t *s_err_icon, *s_err_title, *s_err_msg, *s_err_btn1, *s_err_btn1_lbl, *s_err_btn2;
 
-static bool s_chat_expanded = false;
-static bool s_chat_dirty = true;
-static bool s_chat_manual_open = false;
 static lv_obj_t *s_dots, *s_hint_l, *s_hint_r;
 // O Clawd ocupa a tela toda: a barra do topo, as dicas e os pontos só aparecem por alguns
 // segundos depois de um toque (ou enquanto houver pedido pendente).
 #define BARRA_VISIVEL_US (5LL * 1000 * 1000)
 static lv_obj_t *s_barra;
 static int64_t s_barra_ate_us;
-static bool s_face_hold_active = false;
-static int64_t s_face_hold_start_us = 0;
-static lv_point_t s_face_hold_pt;
-static lv_indev_t *s_face_hold_indev = NULL;
 
 typedef enum { ALERT_NONE = 0, ALERT_TASK, ALERT_ALARM, ALERT_EVENT } alert_kind_t;
 static alert_kind_t s_alert_kind = ALERT_NONE;
@@ -141,17 +106,6 @@ bool main_alarme_ativo(void)
 {
     return s_alert_kind != ALERT_NONE;
 }
-static uint32_t s_alert_id = 0;
-static char s_alert_hhmm[8] = "";
-static char s_alert_title[96] = "";
-static char s_alert_sub[64] = "";
-static int64_t s_ev_adiado_ts = 0;      // evento adiado: volta a tocar nesta hora (so na placa)
-static char s_ev_adiado_titulo[96] = "";
-static int64_t s_alert_chime_us = 0;
-static int s_alert_chimes = 0;
-static time_t s_last_poll_s = 0;
-
-static EXT_RAM_BSS_ATTR char s_heard[512], s_answer[2048], s_last_body[2048];
 
 static void refresh_ui(lv_timer_t *t);
 
@@ -177,17 +131,8 @@ static void set_text_if_changed(lv_obj_t *l, const char *txt)
     if (strcmp(lv_label_get_text(l), txt) != 0) lv_label_set_text(l, txt);
 }
 
-static void begin_hold_talk(hold_src_t src, lv_indev_t *indev)
-{
-    (void)indev;
-    (void)src;
-}
-
 static bool any_touch_pressed(void)
 {
-    if (s_hold_indev && lv_indev_get_state(s_hold_indev) == LV_INDEV_STATE_PRESSED) {
-        return true;
-    }
     for (lv_indev_t *d = lv_indev_get_next(NULL); d != NULL; d = lv_indev_get_next(d)) {
         if (lv_indev_get_type(d) == LV_INDEV_TYPE_POINTER &&
             lv_indev_get_state(d) == LV_INDEV_STATE_PRESSED) {
@@ -212,7 +157,6 @@ static void poll_hold_inputs(void)
                 if (hub_pedido_pendente()) inicio_panico = esp_timer_get_time();
                 else if (!wifi_ui_is_open()) {
                     ui_close_all_overlays();
-                    begin_hold_talk(HOLD_BTN, NULL);
                 }
             } else {
                 inicio_panico = 0;
@@ -235,14 +179,6 @@ static void on_wifi(lv_event_t *e)
     wifi_ui_open();
 }
 
-static void on_err_btn1_press(lv_event_t *e)
-{
-    (void)e;
-    if (s_err_kind == ERR_AI) {
-        begin_hold_talk(HOLD_TOUCH, lv_indev_active());
-    }
-}
-
 static void on_err_btn1(lv_event_t *e)
 {
     (void)e;
@@ -252,7 +188,6 @@ static void on_err_btn1(lv_event_t *e)
         refresh_ui(NULL);
         wifi_ui_open();
     } else if (s_err_kind != ERR_AI) {
-        s_dismissed = true;
         LIMPAR_PREVIA();
         refresh_ui(NULL);
     }
@@ -262,7 +197,6 @@ static void on_err_btn2(lv_event_t *e)
 {
     (void)e;
     s_err_wifi = false;
-    s_dismissed = true;
     LIMPAR_PREVIA();
     refresh_ui(NULL);
 }
@@ -297,7 +231,6 @@ static void update_idle_widgets(bool preview_idle)
             lv_obj_set_style_text_color(s_weather_lbl, lv_color_hex(COL_MUTED), 0);
             lv_label_set_text(s_weather_lbl, "São Paulo · 22° Limpo");
         }
-        s_short_hint_shown = false;
     } else {
         time_t now = time(NULL);
         struct tm tm;
@@ -313,21 +246,14 @@ static void update_idle_widgets(bool preview_idle)
             if (s_date) lv_label_set_text(s_date, "aguardando hora");
         }
 
-        bool short_hint = (s_short_hold_us > 0 && (esp_timer_get_time() - s_short_hold_us) < 3500000LL);
-        s_short_hint_shown = short_hint;
         if (s_weather_lbl) {
-            if (short_hint) {
-                lv_obj_set_style_text_color(s_weather_lbl, lv_color_hex(COL_AMBER), 0);
-                lv_label_set_text(s_weather_lbl, "Segure enquanto fala e solte ao terminar");
-            } else {
-                char wsum[96];
-                weather_summary_idle(wsum, sizeof(wsum));
-                // Mantém a linha limpa no descanso: mostra apenas cidade + tempo atual se houver " · Am."
-                char *am = strstr(wsum, " · Am.");
-                if (am) *am = '\0';
-                lv_obj_set_style_text_color(s_weather_lbl, lv_color_hex(COL_MUTED), 0);
-                lv_label_set_text(s_weather_lbl, wsum);
-            }
+            char wsum[96];
+            weather_summary_idle(wsum, sizeof(wsum));
+            // Mantém a linha limpa no descanso: mostra apenas cidade + tempo atual se houver " · Am."
+            char *am = strstr(wsum, " · Am.");
+            if (am) *am = '\0';
+            lv_obj_set_style_text_color(s_weather_lbl, lv_color_hex(COL_MUTED), 0);
+            lv_label_set_text(s_weather_lbl, wsum);
         }
     }
 
@@ -384,32 +310,8 @@ static void update_idle_widgets(bool preview_idle)
     }
 }
 
-static void set_active_body(const char *txt, uint32_t color_hex, bool mode_changed, bool follow_end)
+static view_mode_t resolve_view_mode(void)
 {
-    if (!txt) txt = "";
-    if (mode_changed || strcmp(s_last_body, txt) != 0) {
-        strlcpy(s_last_body, txt, sizeof(s_last_body));
-        lv_label_set_text(s_act_body, txt);
-        if (mode_changed) {
-            lv_obj_scroll_to_y(s_act_scroll, 0, LV_ANIM_OFF);
-        } else if (follow_end) {
-            lv_obj_update_layout(s_act_scroll);
-            if (lv_obj_get_scroll_bottom(s_act_scroll) > 0) {
-                lv_obj_scroll_to_y(s_act_scroll, LV_COORD_MAX, LV_ANIM_OFF);
-            }
-        }
-    }
-    static uint32_t s_body_cor = 0xFFFFFFFFu;
-    if (color_hex != s_body_cor) {
-        s_body_cor = color_hex;
-        lv_obj_set_style_text_color(s_act_body, lv_color_hex(color_hex), 0);
-    }
-}
-
-static view_mode_t resolve_view_mode(audio_state_t ast, ai_state_t st)
-{
-    (void)ast;
-    (void)st;
 #ifdef CONFIG_APP_DEV_TOOLS
     if (s_preview == UI_PREVIEW_ERR_WIFI) return VIEW_ERR_WIFI;
     if (s_preview == UI_PREVIEW_ERR_AI) return VIEW_ERR_AI;
@@ -437,42 +339,19 @@ static void refresh_ui(lv_timer_t *t)
     }
 
     audio_state_t ast = audio_state();
-    ai_state_t st = ai_state();
-
-    if ((ast == AUDIO_RECORDING && s_last_audio != AUDIO_RECORDING) ||
-        ((st == AI_TRANSCRIBING || st == AI_THINKING || st == AI_SPEAKING) && st != s_last_ai)) {
-        s_dismissed = false;
+    if (ast == AUDIO_RECORDING && s_last_audio != AUDIO_RECORDING) {
         s_err_wifi = false;
         LIMPAR_PREVIA();
-        if (ast == AUDIO_RECORDING || st == AI_TRANSCRIBING) {
-            s_chat_expanded = false;
-        }
-        s_chat_dirty = true;
     }
-    if (st != s_last_ai && (st == AI_DONE || st == AI_ERROR)) {
-        audio_beep();
-        s_done_at_us = now_us;
-        s_dismissed = false;
-        s_chat_dirty = true;
-    }
-    s_last_ai = st;
     s_last_audio = ast;
 
     if (MODO_PREVIA(UI_PREVIEW_NONE)) {
-        if (s_err_wifi && net_connected()) {
+        if (s_err_wifi && (net_connected() || now_us - s_done_at_us >= AUTO_ERROR_US)) {
             s_err_wifi = false;
-        } else if (s_err_wifi && now_us - s_done_at_us >= AUTO_ERROR_US) {
-            s_err_wifi = false;
-        } else if (!s_dismissed && ast != AUDIO_RECORDING) {
-            if (!s_chat_expanded && !s_chat_manual_open && st == AI_DONE && now_us - s_done_at_us >= AUTO_DONE_US) {
-                s_dismissed = true;
-            } else if (st == AI_ERROR && now_us - s_done_at_us >= AUTO_ERROR_US) {
-                s_dismissed = true;
-            }
         }
     }
 
-    view_mode_t mode = resolve_view_mode(ast, st);
+    view_mode_t mode = resolve_view_mode();
     bool mode_changed = (mode != s_last_view);
     s_last_view = mode;
     if (t != NULL) {
@@ -486,17 +365,9 @@ static void refresh_ui(lv_timer_t *t)
 
     bool is_idle = (mode == VIEW_IDLE);
     bool is_err = (mode == VIEW_ERR_WIFI || mode == VIEW_ERR_AI || mode == VIEW_ERR_LIMIT);
-    bool is_task = (mode == VIEW_TASK_ADDED);
-    bool is_rem = (mode == VIEW_REMINDER);
-    bool is_act = (!is_idle && !is_err && !is_task && !is_rem);
-
-    if (!is_act) {
-        s_chat_expanded = false;
-    }
 
     set_visible(s_idle_view, is_idle && !economico);
     set_visible(s_err_view, is_err);
-    set_visible(s_face, false);
     bool sem_wifi = !MODO_PREVIA(UI_PREVIEW_IDLE) && !net_connected();
     bool barra = esp_timer_get_time() < s_barra_ate_us || hub_pedido_pendente() || sem_wifi;
     set_visible(s_barra, barra);
@@ -514,18 +385,12 @@ static void refresh_ui(lv_timer_t *t)
             lv_obj_set_style_bg_color(s_hint_l, lv_color_hex(amber ? COL_AMBER : COL_MUTED), 0);
         }
 
-        bool want_short = (MODO_PREVIA(UI_PREVIEW_NONE) && s_short_hold_us > 0 && (now_us - s_short_hold_us) < 3500000LL);
-        if (mode_changed || t == NULL || want_short != s_short_hint_shown || (now_us - s_last_idle_us) >= 900000LL) {
+        if (mode_changed || t == NULL || (now_us - s_last_idle_us) >= 900000LL) {
             s_last_idle_us = now_us;
             update_idle_widgets(MODO_PREVIA(UI_PREVIEW_IDLE));
         }
         return;
     }
-
-    (void)mode_changed;
-    (void)is_task;
-    (void)is_rem;
-    (void)is_act;
 
     if (mode == VIEW_ERR_WIFI) {
         s_err_kind = ERR_WIFI;
@@ -539,12 +404,7 @@ static void refresh_ui(lv_timer_t *t)
         s_err_kind = ERR_AI;
         set_text_if_changed(s_err_icon, LV_SYMBOL_WARNING);
         set_text_if_changed(s_err_title, "Falha na IA");
-        const char *msg = "Não consegui falar com o servidor agora.";
-        if (MODO_PREVIA(UI_PREVIEW_NONE)) {
-            ai_texts(s_heard, sizeof(s_heard), s_answer, sizeof(s_answer));
-            if (s_answer[0]) msg = s_answer;
-        }
-        set_text_if_changed(s_err_msg, msg);
+        set_text_if_changed(s_err_msg, "Não consegui falar com o servidor agora.");
         set_text_if_changed(s_err_btn1_lbl, "Segure p/ falar");
         lv_obj_set_pos(s_err_btn1, 40, 364);
         set_visible(s_err_btn2, true);
@@ -552,12 +412,7 @@ static void refresh_ui(lv_timer_t *t)
         s_err_kind = ERR_LIMIT;
         set_text_if_changed(s_err_icon, LV_SYMBOL_WARNING);
         set_text_if_changed(s_err_title, "Limite atingido");
-        const char *msg = "Limite da assinatura atingido. Tente mais tarde.";
-        if (MODO_PREVIA(UI_PREVIEW_NONE)) {
-            ai_texts(s_heard, sizeof(s_heard), s_answer, sizeof(s_answer));
-            if (s_answer[0]) msg = s_answer;
-        }
-        set_text_if_changed(s_err_msg, msg);
+        set_text_if_changed(s_err_msg, "Limite da assinatura atingido. Tente mais tarde.");
         set_text_if_changed(s_err_btn1_lbl, "Voltar ao descanso");
         lv_obj_set_pos(s_err_btn1, 130, 364);
         set_visible(s_err_btn2, false);
@@ -685,7 +540,6 @@ static void build_err_view(lv_obj_t *scr)
     lv_obj_set_style_bg_opa(s_err_btn1, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(s_err_btn1, 0, 0);
     lv_obj_set_style_shadow_width(s_err_btn1, 0, 0);
-    lv_obj_add_event_cb(s_err_btn1, on_err_btn1_press, LV_EVENT_PRESSED, NULL);
     lv_obj_add_event_cb(s_err_btn1, on_err_btn1, LV_EVENT_CLICKED, NULL);
     s_err_btn1_lbl = ui_label(s_err_btn1, &font_inter_20, COL_BG, NULL);
     lv_obj_center(s_err_btn1_lbl);
@@ -828,7 +682,7 @@ void app_main(void)
         ESP_LOGE(TAG, "AXP2101 não respondeu");
     }
 
-    s_has_audio = audio_start();
+    (void)audio_start();
 
     gpio_config_t btn_cfg = {
         .pin_bit_mask = 1ULL << SIDE_BTN_GPIO,
