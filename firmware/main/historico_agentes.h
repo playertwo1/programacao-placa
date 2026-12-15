@@ -21,7 +21,9 @@ typedef struct {
 void hist_ag_init(const char *key);
 void hist_ag_trocar_chave(const char *key);
 bool hist_ag_receber(const char *key, const char *envelope);
+bool hist_ag_receber_json(const char *json);
 void hist_ag_presenca(bool online);
+void hist_ag_presenca_lan(bool online);
 void hist_ag_abrir(void);
 void hist_ag_fechar(void);
 void hist_ag_tick(void);

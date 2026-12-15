@@ -113,7 +113,7 @@ static void saude_linhas(char *sub, size_t ns, char t[3][48], char d[3][96], uin
     } else {
         snprintf(t[1], 48, "Wi-Fi · Desconectado");
         cor_t[1] = COL_AMBER;
-        snprintf(d[1], 96, "Abra Redes Wi-Fi para conectar");
+        snprintf(d[1], 96, "Toque para conectar ao Wi-Fi");
     }
 
     // Linha 3: Lumen / MQTT

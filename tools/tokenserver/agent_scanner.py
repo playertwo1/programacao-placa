@@ -5,12 +5,13 @@ para alimentar o endpoint GET /api/agent-status (contrato v2) da placa ESP32-S3.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,13 @@ STATUS_VALIDADE_MS = 120_000
 MAX_JOBS_PER_PROVIDER = 4
 TAIL_BYTES = 16_384
 CACHE_TTL_SEC = 1.5
+HISTORY_WINDOW_SEC = 86_400
+HISTORY_MAX_RECORDS = 64
+HISTORY_CACHE_TTL_SEC = 5.0
+MAX_TRACKER_WEEKS = 20
+MAX_TRACKER_DAYS = MAX_TRACKER_WEEKS * 7
+MAX_TRACKER_CACHE_TTL_SEC = 60.0
+DATA_MINIMA_TS = 1_700_000_000
 
 _INVALID_LABEL_RE = re.compile(r"[/\\:\r\n\t]+")
 _PROJETOS_RE = re.compile(r"projetos[/\\]+([A-Za-z0-9._-]+)", re.IGNORECASE)
@@ -420,6 +428,425 @@ def _sort_and_pack(jobs: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _record_id(provider: str, key: str) -> str:
+    return hashlib.sha256(f"{provider}:{key}".encode("utf-8")).hexdigest()[:24]
+
+
+def _parse_ts_seconds(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        val = float(value)
+        if val <= 0:
+            return None
+        return val / 1000.0 if val > 1e11 else val
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    return None
+
+
+def _session_duration_s(entry: Path, mtime: float) -> int:
+    first = _read_first_line(entry)
+    start_ts: float | None = None
+    if first:
+        try:
+            obj = json.loads(first)
+            if isinstance(obj, dict):
+                start_ts = _parse_ts_seconds(obj.get("timestamp"))
+                if start_ts is None and isinstance(obj.get("payload"), dict):
+                    start_ts = _parse_ts_seconds(obj["payload"].get("timestamp"))
+        except json.JSONDecodeError:
+            pass
+    if start_ts is None:
+        try:
+            st = entry.stat()
+            start_ts = min(st.st_ctime, mtime)
+        except OSError:
+            return 0
+    return max(0, min(HISTORY_WINDOW_SEC, int(mtime - start_ts)))
+
+
+def _scan_claude_history(claude_projects_dir: Path, now_ts: float) -> list[dict[str, Any]]:
+    if not claude_projects_dir.is_dir():
+        return []
+    records: list[dict[str, Any]] = []
+    cutoff = now_ts - HISTORY_WINDOW_SEC
+    try:
+        proj_dirs = list(claude_projects_dir.iterdir())
+    except OSError:
+        return []
+
+    for proj_dir in proj_dirs:
+        if not proj_dir.is_dir():
+            continue
+        try:
+            entries = list(proj_dir.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_file() or entry.suffix != ".jsonl":
+                continue
+            try:
+                mtime = entry.stat().st_mtime
+            except OSError:
+                continue
+            if mtime < cutoff or mtime > now_ts + 300:
+                continue
+            age_ms = max(0, int((now_ts - mtime) * 1000))
+            lines = _read_tail_lines(entry)
+            project = _project_from_claude_slug(proj_dir.name)
+            state = "working"
+            summary = ""
+            failure_reason = ""
+            last_meaningful: dict[str, Any] | None = None
+
+            for ln in lines:
+                if not ln.strip():
+                    continue
+                try:
+                    obj = json.loads(ln)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                cwd = obj.get("cwd")
+                if isinstance(cwd, str) and cwd.strip():
+                    project = _sanitize_label(Path(cwd.strip().replace("\\", "/")).name) or project
+                msg = obj.get("message")
+                if isinstance(msg, dict):
+                    content = msg.get("content")
+                    if isinstance(content, list):
+                        for item in content:
+                            if not isinstance(item, dict):
+                                continue
+                            if item.get("type") == "text" and isinstance(item.get("text"), str):
+                                txt = _sanitize_label(item["text"], 90)
+                                if txt:
+                                    summary = txt
+                            elif item.get("type") == "tool_use" and not summary:
+                                act = _normalize_activity(item.get("name"))
+                                if act:
+                                    summary = f"Atividade: {act}"
+                if obj.get("isApiErrorMessage") or obj.get("type") == "error":
+                    state = "error"
+                    err_txt = obj.get("error") or obj.get("message")
+                    if isinstance(err_txt, str):
+                        failure_reason = _sanitize_label(err_txt, 90)
+                ev_type = obj.get("type")
+                if ev_type in ("assistant", "user", "api-request", "system", "progress"):
+                    last_meaningful = obj
+
+            if state != "error":
+                if last_meaningful:
+                    ev_type = last_meaningful.get("type")
+                    msg = last_meaningful.get("message")
+                    if ev_type == "assistant" and isinstance(msg, dict):
+                        stop_reason = msg.get("stop_reason")
+                        content = msg.get("content")
+                        has_tool = isinstance(content, list) and any(
+                            isinstance(x, dict) and x.get("type") == "tool_use" for x in content
+                        )
+                        if not has_tool and stop_reason is not None and stop_reason != "tool_use" and age_ms > 5_000:
+                            state = "done"
+                if age_ms > 90_000 and state == "working":
+                    state = "done"
+
+            if state == "working":
+                continue
+
+            records.append(
+                {
+                    "id": _record_id("claude", f"{proj_dir.name}/{entry.stem}"),
+                    "provider": "claude",
+                    "state": state,
+                    "ended_at": int(mtime),
+                    "duration_s": _session_duration_s(entry, mtime),
+                    "project": project or "claude",
+                    "summary": summary,
+                    "failure_reason": failure_reason,
+                }
+            )
+    return records
+
+
+def _scan_codex_history(codex_sessions_dir: Path, now_ts: float) -> list[dict[str, Any]]:
+    if not codex_sessions_dir.is_dir():
+        return []
+    records: list[dict[str, Any]] = []
+    cutoff = now_ts - HISTORY_WINDOW_SEC
+    today = datetime.fromtimestamp(now_ts)
+    candidate_dirs = [
+        codex_sessions_dir / d.strftime("%Y") / d.strftime("%m") / d.strftime("%d")
+        for d in (today, today - timedelta(days=1), today - timedelta(days=2))
+    ]
+
+    for day_dir in candidate_dirs:
+        if not day_dir.is_dir():
+            continue
+        try:
+            entries = list(day_dir.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_file() or entry.suffix != ".jsonl":
+                continue
+            try:
+                mtime = entry.stat().st_mtime
+            except OSError:
+                continue
+            if mtime < cutoff or mtime > now_ts + 300:
+                continue
+            age_ms = max(0, int((now_ts - mtime) * 1000))
+
+            project = "codex"
+            state = "working"
+            summary = ""
+            first = _read_first_line(entry)
+            if first:
+                try:
+                    meta = json.loads(first)
+                    if isinstance(meta, dict) and isinstance(meta.get("payload"), dict):
+                        cwd = meta["payload"].get("cwd")
+                        if isinstance(cwd, str) and cwd.strip():
+                            project = _sanitize_label(Path(cwd.strip().replace("\\", "/")).name) or project
+                except json.JSONDecodeError:
+                    pass
+
+            lines = _read_tail_lines(entry)
+            last_ev_type = ""
+            for ln in lines:
+                if not ln.strip():
+                    continue
+                try:
+                    obj = json.loads(ln)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                payload = obj.get("payload")
+                if not isinstance(payload, dict):
+                    continue
+                if obj.get("type") == "turn_context":
+                    cwd = payload.get("cwd")
+                    if isinstance(cwd, str) and cwd.strip():
+                        project = _sanitize_label(Path(cwd.strip().replace("\\", "/")).name) or project
+                elif obj.get("type") == "event_msg":
+                    ptype = str(payload.get("type") or "")
+                    if ptype in (
+                        "task_started",
+                        "agent_reasoning",
+                        "exec_command_begin",
+                        "patch_apply_begin",
+                        "task_complete",
+                        "turn_aborted",
+                    ):
+                        last_ev_type = ptype
+                    msg = payload.get("last_agent_message") or payload.get("message")
+                    if isinstance(msg, str) and msg.strip():
+                        summary = _sanitize_label(msg, 90)
+                elif obj.get("type") == "response_item":
+                    if payload.get("type") == "function_call" and not summary:
+                        act = _normalize_activity(payload.get("name"))
+                        if act:
+                            summary = f"Atividade: {act}"
+
+            if last_ev_type == "task_complete":
+                state = "done"
+            elif last_ev_type == "turn_aborted":
+                state = "canceled"
+            elif age_ms > 90_000:
+                state = "done"
+
+            if state == "working":
+                continue
+
+            records.append(
+                {
+                    "id": _record_id("codex", entry.stem),
+                    "provider": "codex",
+                    "state": state,
+                    "ended_at": int(mtime),
+                    "duration_s": _session_duration_s(entry, mtime),
+                    "project": project,
+                    "summary": summary,
+                    "failure_reason": "",
+                }
+            )
+    return records
+
+
+def _scan_antigravity_history(t3_providers_dir: Path, now_ts: float) -> list[dict[str, Any]]:
+    if not t3_providers_dir.is_dir():
+        return []
+    records: list[dict[str, Any]] = []
+    cutoff = now_ts - HISTORY_WINDOW_SEC
+
+    try:
+        provider_dirs = [
+            d for d in t3_providers_dir.iterdir()
+            if d.is_dir() and d.name.lower().startswith("antigravity")
+        ]
+    except OSError:
+        return []
+
+    for pdir in provider_dirs:
+        try:
+            instance_dirs = [d for d in pdir.iterdir() if d.is_dir()]
+        except OSError:
+            continue
+        for inst in instance_dirs:
+            brain_dir = inst / "antigravity-acp" / "brain"
+            if not brain_dir.is_dir():
+                continue
+            try:
+                conv_dirs = [d for d in brain_dir.iterdir() if d.is_dir()]
+            except OSError:
+                continue
+            for conv in conv_dirs:
+                tr = conv / ".system_generated" / "logs" / "transcript.jsonl"
+                if not tr.is_file():
+                    continue
+                try:
+                    mtime = tr.stat().st_mtime
+                except OSError:
+                    continue
+                if mtime < cutoff or mtime > now_ts + 300:
+                    continue
+                age_ms = max(0, int((now_ts - mtime) * 1000))
+                project = "antigravity"
+                state = "working"
+                last_type = ""
+                last_has_tools = False
+                lines = _read_tail_lines(tr)
+                for ln in lines:
+                    if not ln.strip():
+                        continue
+                    m_proj = _PROJETOS_RE.search(ln)
+                    if m_proj:
+                        project = _sanitize_label(m_proj.group(1)) or project
+                    try:
+                        obj = json.loads(ln)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    t = str(obj.get("type") or "")
+                    if t:
+                        last_type = t
+                    if t == "PLANNER_RESPONSE":
+                        tc = obj.get("toolCalls") or obj.get("tool_calls")
+                        last_has_tools = bool(tc)
+                    elif t in ("TOOL_CALL", "RUN_COMMAND"):
+                        last_has_tools = True
+
+                if last_type == "PLANNER_RESPONSE" and not last_has_tools and age_ms > 10_000:
+                    state = "done"
+                elif age_ms > 60_000:
+                    state = "done"
+
+                if state == "working":
+                    continue
+
+                records.append(
+                    {
+                        "id": _record_id("antigravity", conv.name),
+                        "provider": "antigravity",
+                        "state": state,
+                        "ended_at": int(mtime),
+                        "duration_s": _session_duration_s(tr, mtime),
+                        "project": project,
+                        "summary": "",
+                        "failure_reason": "",
+                    }
+                )
+    return records
+
+
+def _extract_codex_max_pct(path: Path) -> int | None:
+    best: float | None = None
+    for ln in _read_tail_lines(path, max_bytes=32_768):
+        if "rate_limits" not in ln:
+            continue
+        try:
+            obj = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        payload = obj.get("payload")
+        rl = None
+        if obj.get("type") == "event_msg" and isinstance(payload, dict) and payload.get("type") == "token_count":
+            rl = payload.get("rate_limits")
+        elif isinstance(obj.get("rate_limits"), dict):
+            rl = obj.get("rate_limits")
+        if not isinstance(rl, dict):
+            continue
+        for key in ("primary", "secondary"):
+            bucket = rl.get(key)
+            if isinstance(bucket, dict):
+                pct = bucket.get("used_percent")
+                if isinstance(pct, (int, float)) and not isinstance(pct, bool):
+                    val = max(0.0, min(100.0, float(pct)))
+                    if best is None or val > best:
+                        best = val
+    return int(round(best)) if best is not None else None
+
+
+def _pack_provider_tracker(counts: list[int], peaks: list[int]) -> dict[str, Any]:
+    earliest = -1
+    for i in range(MAX_TRACKER_DAYS):
+        if counts[i] > 0 or peaks[i] >= 0:
+            earliest = i
+            break
+
+    days: list[list[int]] = []
+    peak_samples: list[int] = []
+    max_days = 0
+    max_weeks = 0
+
+    for i in range(MAX_TRACKER_DAYS):
+        p = peaks[i]
+        c = counts[i]
+        if p >= 0:
+            p = max(0, min(100, int(p)))
+            act = 2 if c >= 3 or p >= 80 else 1
+            peak_samples.append(p)
+            if p >= 100:
+                max_days += 1
+        elif c > 0:
+            p = -1
+            act = 2 if c >= 3 else 1
+        elif earliest >= 0 and i >= earliest:
+            p = -1
+            act = 0
+        else:
+            p = -1
+            act = -1
+        days.append([p, act])
+
+    for w in range(MAX_TRACKER_WEEKS):
+        week_slice = days[w * 7 : (w + 1) * 7]
+        if any(d[0] >= 100 for d in week_slice):
+            max_weeks += 1
+
+    avg_peak = round(sum(peak_samples) / len(peak_samples), 1) if peak_samples else -1
+    return {
+        "avgPeakPct": avg_peak,
+        "maxWeeks": max_weeks,
+        "maxDays": max_days,
+        "days": days,
+    }
+
+
 class LocalAgentScanner:
     """Thread-safe cached scanner for Claude Code, Codex, and Antigravity sessions."""
 
@@ -437,6 +864,10 @@ class LocalAgentScanner:
         self._seq = 0
         self._cached_at = 0.0
         self._cached_payload: dict[str, Any] | None = None
+        self._history_cached_at = 0.0
+        self._history_cached_payload: dict[str, Any] | None = None
+        self._tracker_cached_at = 0.0
+        self._tracker_cached_payload: dict[str, Any] | None = None
 
     def get_agent_status_v2(
         self,
@@ -472,3 +903,157 @@ class LocalAgentScanner:
                 self._cached_at = now_ts
                 self._cached_payload = payload
             return payload
+
+    def get_agent_history_24h(
+        self,
+        now: float | None = None,
+        use_cache: bool = True,
+    ) -> dict[str, Any]:
+        now_ts = time.time() if now is None else float(now)
+        with self._lock:
+            if (
+                use_cache
+                and self._history_cached_payload is not None
+                and (now_ts - self._history_cached_at) < HISTORY_CACHE_TTL_SEC
+            ):
+                return self._history_cached_payload
+
+        generated_at = max(int(now_ts), DATA_MINIMA_TS)
+        raw_records = (
+            _scan_claude_history(self.claude_projects_dir, now_ts)
+            + _scan_codex_history(self.codex_sessions_dir, now_ts)
+            + _scan_antigravity_history(self.t3_providers_dir, now_ts)
+        )
+        by_id: dict[str, dict[str, Any]] = {}
+        min_ended = generated_at - HISTORY_WINDOW_SEC
+        for rec in raw_records:
+            rec_id = str(rec.get("id") or "")
+            if len(rec_id) != 24:
+                continue
+            ended_at = int(rec.get("ended_at") or generated_at)
+            if ended_at < min_ended:
+                continue
+            if ended_at > generated_at:
+                ended_at = generated_at
+            rec["ended_at"] = ended_at
+            prev = by_id.get(rec_id)
+            if prev is None or ended_at > int(prev["ended_at"]):
+                by_id[rec_id] = rec
+
+        deduped = sorted(by_id.values(), key=lambda r: (-int(r["ended_at"]), str(r["id"])))
+        partial = len(deduped) > HISTORY_MAX_RECORDS
+        payload = {
+            "v": 1,
+            "generated_at": generated_at,
+            "partial": partial,
+            "records": deduped[:HISTORY_MAX_RECORDS],
+        }
+        with self._lock:
+            if use_cache:
+                self._history_cached_at = now_ts
+                self._history_cached_payload = payload
+        return payload
+
+    def get_max_tracker_20w(
+        self,
+        now: float | None = None,
+        use_cache: bool = True,
+        current_tokens: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        now_ts = time.time() if now is None else float(now)
+        with self._lock:
+            if (
+                use_cache
+                and self._tracker_cached_payload is not None
+                and (now_ts - self._tracker_cached_at) < MAX_TRACKER_CACHE_TTL_SEC
+            ):
+                return self._tracker_cached_payload
+
+        today = datetime.fromtimestamp(now_ts).date()
+        claude_counts = [0] * MAX_TRACKER_DAYS
+        claude_peaks = [-1] * MAX_TRACKER_DAYS
+        codex_counts = [0] * MAX_TRACKER_DAYS
+        codex_peaks = [-1] * MAX_TRACKER_DAYS
+
+        if self.claude_projects_dir.is_dir():
+            try:
+                for proj_dir in self.claude_projects_dir.iterdir():
+                    if not proj_dir.is_dir():
+                        continue
+                    try:
+                        for entry in proj_dir.iterdir():
+                            if not entry.is_file() or entry.suffix != ".jsonl":
+                                continue
+                            try:
+                                mtime = entry.stat().st_mtime
+                            except OSError:
+                                continue
+                            d = datetime.fromtimestamp(mtime).date()
+                            delta = (today - d).days
+                            if 0 <= delta < MAX_TRACKER_DAYS:
+                                claude_counts[MAX_TRACKER_DAYS - 1 - delta] += 1
+                    except OSError:
+                        continue
+            except OSError:
+                pass
+
+        if self.codex_sessions_dir.is_dir():
+            for delta in range(MAX_TRACKER_DAYS):
+                d = today - timedelta(days=delta)
+                day_dir = self.codex_sessions_dir / d.strftime("%Y") / d.strftime("%m") / d.strftime("%d")
+                if not day_dir.is_dir():
+                    continue
+                idx = MAX_TRACKER_DAYS - 1 - delta
+                try:
+                    for entry in day_dir.iterdir():
+                        if not entry.is_file() or entry.suffix != ".jsonl":
+                            continue
+                        codex_counts[idx] += 1
+                        pct = _extract_codex_max_pct(entry)
+                        if pct is not None and pct > codex_peaks[idx]:
+                            codex_peaks[idx] = pct
+                except OSError:
+                    continue
+
+        if isinstance(current_tokens, dict):
+            for key in ("claudeSessionPct", "claudeWeekPct"):
+                val = current_tokens.get(key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    iv = max(0, min(100, int(round(float(val)))))
+                    if iv > claude_peaks[-1]:
+                        claude_peaks[-1] = iv
+            for key in ("codexSessionPct", "codexWeekPct"):
+                val = current_tokens.get(key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    iv = max(0, min(100, int(round(float(val)))))
+                    if iv > codex_peaks[-1]:
+                        codex_peaks[-1] = iv
+
+        claude_pack = _pack_provider_tracker(claude_counts, claude_peaks)
+        codex_pack = _pack_provider_tracker(codex_counts, codex_peaks)
+
+        active_any = [
+            (claude_pack["days"][i][1] > 0 or codex_pack["days"][i][1] > 0)
+            for i in range(MAX_TRACKER_DAYS)
+        ]
+        streak = 0
+        pos = MAX_TRACKER_DAYS - 1
+        if pos >= 0 and not active_any[pos] and pos > 0 and active_any[pos - 1]:
+            pos -= 1
+        while pos >= 0 and active_any[pos]:
+            streak += 1
+            pos -= 1
+
+        payload = {
+            "v": 1,
+            "weeks": MAX_TRACKER_WEEKS,
+            "stale": False,
+            "codingStreakDays": streak,
+            "claude": claude_pack,
+            "codex": codex_pack,
+        }
+        with self._lock:
+            if use_cache:
+                self._tracker_cached_at = now_ts
+                self._tracker_cached_payload = payload
+        return payload
