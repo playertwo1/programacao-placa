@@ -25,5 +25,6 @@
 
   <ItemGroup Condition="!$(TargetFramework.EndsWith('-windows'))">
     <Compile Include="..\tray\PairingHelpers.cs" Link="PairingHelpers.cs" />
+    <Compile Include="..\tray\TrayLogic.cs" Link="TrayLogic.cs" />
   </ItemGroup>
 </Project>

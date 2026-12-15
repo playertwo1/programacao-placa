@@ -1,8 +1,9 @@
 using System.Diagnostics;
+using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Reflection;
-using System.Text;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using Microsoft.Win32;
 
@@ -23,6 +24,99 @@ internal static class Program
 
         ApplicationConfiguration.Initialize();
         Application.Run(new TrayAppContext());
+    }
+}
+
+internal static class NativePortInspector
+{
+    private const int AfInet = 2;
+    private const int TcpTableOwnerPidListener = 3;
+
+    [DllImport("iphlpapi.dll", SetLastError = true)]
+    private static extern uint GetExtendedTcpTable(
+        IntPtr pTcpTable,
+        ref int pdwSize,
+        bool bOrder,
+        int ulAf,
+        int tableClass,
+        uint reserved = 0);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MibTcpRowOwnerPid
+    {
+        public uint State;
+        public uint LocalAddr;
+        public uint LocalPort;
+        public uint RemoteAddr;
+        public uint RemotePort;
+        public uint OwningPid;
+    }
+
+    public static PortOwnerInfo? TryGetTcpListenerOwner(int port)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return null;
+        }
+
+        try
+        {
+            int bufferSize = 0;
+            _ = GetExtendedTcpTable(IntPtr.Zero, ref bufferSize, true, AfInet, TcpTableOwnerPidListener);
+            if (bufferSize <= 0)
+            {
+                return null;
+            }
+
+            IntPtr tablePtr = Marshal.AllocHGlobal(bufferSize);
+            try
+            {
+                uint ret = GetExtendedTcpTable(tablePtr, ref bufferSize, true, AfInet, TcpTableOwnerPidListener);
+                if (ret != 0)
+                {
+                    return null;
+                }
+
+                int rowCount = Marshal.ReadInt32(tablePtr);
+                IntPtr rowPtr = IntPtr.Add(tablePtr, sizeof(int));
+                int rowSize = Marshal.SizeOf<MibTcpRowOwnerPid>();
+
+                for (int i = 0; i < rowCount; i++)
+                {
+                    var row = Marshal.PtrToStructure<MibTcpRowOwnerPid>(rowPtr);
+                    int localPort = ((int)(row.LocalPort & 0xFF) << 8) | (int)((row.LocalPort >> 8) & 0xFF);
+                    if (localPort == port && row.OwningPid > 0)
+                    {
+                        int pid = unchecked((int)row.OwningPid);
+                        string procName = TryGetProcessName(pid);
+                        return new PortOwnerInfo(pid, procName);
+                    }
+                    rowPtr = IntPtr.Add(rowPtr, rowSize);
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(tablePtr);
+            }
+        }
+        catch
+        {
+        }
+
+        return null;
+    }
+
+    private static string TryGetProcessName(int pid)
+    {
+        try
+        {
+            using var proc = Process.GetProcessById(pid);
+            return proc.ProcessName;
+        }
+        catch
+        {
+            return string.Empty;
+        }
     }
 }
 
@@ -47,9 +141,11 @@ internal sealed class TrayAppContext : ApplicationContext
 
     private readonly System.Windows.Forms.Timer _pollTimer;
     private readonly HttpClient _http;
+    private readonly WatchdogBackoff _watchdogBackoff = new();
 
     private readonly string _repoRoot;
     private readonly string _scriptPath;
+    private TraySettings _settings;
     private Process? _serverProcess;
     private StreamWriter? _serverLog;
     private PairingDialog? _pairingDialog;
@@ -58,15 +154,17 @@ internal sealed class TrayAppContext : ApplicationContext
     private bool _pairingConfigured;
     private string _pairingSource = "none";
     private string[] _pairingShadowedSources = Array.Empty<string>();
+    private string? _pairingKeyHint;
+    private PortOwnerInfo? _portConflictOwner;
     private int _consecutiveFailures;
     private Task? _inFlightRefresh;
     private long _startupDeadline;
-    private DateTime _nextRestartAllowed = DateTime.MinValue;
     private string _lastSummary = "Iniciando servidor...";
 
     private static readonly string DataDir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ProgramacaoPlaca");
     private static readonly string PairingPath = Path.Combine(DataDir, "pairing.json");
+    private static readonly string SettingsPath = Path.Combine(DataDir, "tray-settings.json");
     private static readonly string LogPath = Path.Combine(DataDir, "logs", "tokenserver.log");
 
     public TrayAppContext()
@@ -76,6 +174,7 @@ internal sealed class TrayAppContext : ApplicationContext
         _iconOff = LoadEmbeddedIcon("clawd_off.ico");
 
         (_repoRoot, _scriptPath) = ResolvePaths();
+        _settings = TraySettingsStore.Load(SettingsPath);
 
         _http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
 
@@ -84,16 +183,19 @@ internal sealed class TrayAppContext : ApplicationContext
         _itemAgentes = new ToolStripMenuItem("Agentes: aguardando...") { Enabled = false };
         _itemOpenUsage = new ToolStripMenuItem("OpenUsage: verificando...") { Enabled = false };
 
-        var itemPairBoard = new ToolStripMenuItem("Parear placa...", null, async (_, _) => await OpenPairingDialogAsync());
+        var itemPairBoard = new ToolStripMenuItem("Parear placa...", null, (_, _) => OpenPairingDialog());
+        itemPairBoard.Font = new Font(itemPairBoard.Font, FontStyle.Bold);
         var itemCopyLanUrls = new ToolStripMenuItem("Copiar URLs da rede local", null, (_, _) => CopyLanUrlsToClipboard());
 
         _itemRestart = new ToolStripMenuItem("Reiniciar servidor", null, (_, _) => RestartServer());
         _itemStartStop = new ToolStripMenuItem("Parar servidor", null, (_, _) => ToggleServer());
 
-        var itemOpenAgents = new ToolStripMenuItem("Ver /api/agent-status", null, (_, _) => OpenUrl($"http://127.0.0.1:{ServerPort}/api/agent-status"));
-        var itemOpenTokens = new ToolStripMenuItem("Ver /api/tokens", null, (_, _) => OpenUrl($"http://127.0.0.1:{ServerPort}/api/tokens"));
-        var itemOpenFolder = new ToolStripMenuItem("Abrir pasta do servidor", null, (_, _) => OpenUrl(_repoRoot));
-        var itemOpenLog = new ToolStripMenuItem("Abrir log do servidor", null, (_, _) => OpenUrl(LogPath));
+        var itemAdvanced = new ToolStripMenuItem("Avançado");
+        itemAdvanced.DropDownItems.Add(new ToolStripMenuItem("Ver /api/agent-status", null, (_, _) => OpenUrl($"http://127.0.0.1:{ServerPort}/api/agent-status")));
+        itemAdvanced.DropDownItems.Add(new ToolStripMenuItem("Ver /api/tokens", null, (_, _) => OpenUrl($"http://127.0.0.1:{ServerPort}/api/tokens")));
+        itemAdvanced.DropDownItems.Add(new ToolStripSeparator());
+        itemAdvanced.DropDownItems.Add(new ToolStripMenuItem("Abrir pasta do servidor", null, (_, _) => OpenUrl(_repoRoot)));
+        itemAdvanced.DropDownItems.Add(new ToolStripMenuItem("Abrir log do servidor", null, (_, _) => OpenUrl(LogPath)));
 
         _itemAutoStart = new ToolStripMenuItem("Iniciar com o Windows")
         {
@@ -120,11 +222,7 @@ internal sealed class TrayAppContext : ApplicationContext
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(_itemRestart);
         menu.Items.Add(_itemStartStop);
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(itemOpenAgents);
-        menu.Items.Add(itemOpenTokens);
-        menu.Items.Add(itemOpenFolder);
-        menu.Items.Add(itemOpenLog);
+        menu.Items.Add(itemAdvanced);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(_itemAutoStart);
         menu.Items.Add(itemExit);
@@ -136,10 +234,7 @@ internal sealed class TrayAppContext : ApplicationContext
             ContextMenuStrip = menu,
             Visible = true
         };
-        _notifyIcon.DoubleClick += (_, _) =>
-        {
-            _notifyIcon.ShowBalloonTip(3000, "Programação Placa", _lastSummary, ToolTipIcon.Info);
-        };
+        _notifyIcon.DoubleClick += (_, _) => HandleTrayDoubleClick();
 
         StartServer();
 
@@ -147,6 +242,16 @@ internal sealed class TrayAppContext : ApplicationContext
         _pollTimer.Tick += async (_, _) => await RefreshStatusAsync();
         _pollTimer.Start();
         _ = RefreshStatusAsync();
+    }
+
+    private void HandleTrayDoubleClick()
+    {
+        if (!_pairingConfigured)
+        {
+            OpenPairingDialog();
+            return;
+        }
+        _notifyIcon.ShowBalloonTip(3500, "Programação Placa", _lastSummary, ToolTipIcon.Info);
     }
 
     private static Icon LoadEmbeddedIcon(string name)
@@ -196,31 +301,50 @@ internal sealed class TrayAppContext : ApplicationContext
         }
     }
 
-    private static string GetLanIp()
+    private static IReadOnlyList<LanAdapterInfo> DiscoverLanAdapters()
     {
+        var snapshots = new List<LanInterfaceSnapshot>();
         try
         {
             foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
             {
-                if (ni.OperationalStatus != OperationalStatus.Up) continue;
-                if (ni.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel) continue;
-                foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                try
                 {
-                    if (ua.Address.AddressFamily == AddressFamily.InterNetwork)
-                    {
-                        var ip = ua.Address.ToString();
-                        if (!ip.StartsWith("127.") && !ip.StartsWith("169.254.") && !ip.StartsWith("100."))
-                        {
-                            return ip;
-                        }
-                    }
+                    var ipProps = ni.GetIPProperties();
+                    var ipv4s = ipProps.UnicastAddresses
+                        .Where(ua => ua.Address.AddressFamily == AddressFamily.InterNetwork)
+                        .Select(ua => ua.Address.ToString())
+                        .ToList();
+
+                    bool hasGateway = ipProps.GatewayAddresses.Any(g =>
+                        g.Address.AddressFamily == AddressFamily.InterNetwork &&
+                        !IPAddress.Any.Equals(g.Address));
+
+                    snapshots.Add(new LanInterfaceSnapshot(
+                        ni.Id,
+                        ni.Name,
+                        ni.Description,
+                        ni.NetworkInterfaceType,
+                        ni.OperationalStatus,
+                        ipv4s,
+                        hasGateway));
+                }
+                catch
+                {
                 }
             }
         }
         catch
         {
         }
-        return "127.0.0.1";
+
+        return LanSelector.RankAdapters(snapshots);
+    }
+
+    private string GetLanIp()
+    {
+        var adapters = DiscoverLanAdapters();
+        return LanSelector.ResolveEffectiveLanIp(adapters, _settings);
     }
 
     private static string? ResolvePython()
@@ -253,15 +377,37 @@ internal sealed class TrayAppContext : ApplicationContext
         return candidates.FirstOrDefault(File.Exists);
     }
 
-    private void StartServer()
+    private PortOwnerInfo? DetectExternalPortConflict()
+    {
+        if (!IsPortListening(ServerPort))
+        {
+            return null;
+        }
+        var owner = NativePortInspector.TryGetTcpListenerOwner(ServerPort);
+        if (owner is not null && _serverProcess is not null && !_serverProcess.HasExited && owner.Pid == _serverProcess.Id)
+        {
+            return null;
+        }
+        return owner ?? new PortOwnerInfo(0, "outro processo");
+    }
+
+    private void StartServer(bool manualTrigger = false)
     {
         _userStopped = false;
+        if (manualTrigger)
+        {
+            _watchdogBackoff.Reset();
+            _consecutiveFailures = 0;
+        }
         if (_serverProcess is not null && !_serverProcess.HasExited)
         {
             return;
         }
         if (IsPortListening(ServerPort))
         {
+            // Outra instância pode ser um tokenserver externo ou um processo conflitante.
+            // RefreshStatusAsync verifica /api/ping para diferenciar ambos.
+            _portConflictOwner = DetectExternalPortConflict();
             return;
         }
         if (string.IsNullOrWhiteSpace(_scriptPath) || !File.Exists(_scriptPath))
@@ -323,6 +469,7 @@ internal sealed class TrayAppContext : ApplicationContext
             proc.BeginErrorReadLine();
             _serverProcess = proc;
             _externalServerActive = false;
+            _portConflictOwner = null;
             _consecutiveFailures = 0;
             _startupDeadline = Environment.TickCount64 + 120_000;
             _itemStartStop.Text = "Parar servidor";
@@ -387,6 +534,8 @@ internal sealed class TrayAppContext : ApplicationContext
             CloseServerLog();
         }
         _externalServerActive = false;
+        _portConflictOwner = null;
+        _watchdogBackoff.Reset();
         _itemStartStop.Text = "Iniciar servidor";
         _itemStartStop.Enabled = true;
         _itemRestart.Enabled = true;
@@ -400,7 +549,7 @@ internal sealed class TrayAppContext : ApplicationContext
             return;
         }
         StopServer();
-        StartServer();
+        StartServer(manualTrigger: true);
         _ = RefreshStatusAsync();
     }
 
@@ -416,7 +565,7 @@ internal sealed class TrayAppContext : ApplicationContext
         }
         else
         {
-            StartServer();
+            StartServer(manualTrigger: true);
             _ = RefreshStatusAsync();
         }
     }
@@ -454,34 +603,23 @@ internal sealed class TrayAppContext : ApplicationContext
         {
             var pingJson = await _http.GetStringAsync($"http://127.0.0.1:{ServerPort}/api/ping");
             if (_userStopped || current != _serverProcess) return;
+
+            var ping = PairingHelpers.TryParsePingStatus(pingJson, File.Exists(PairingPath));
+            if (ping is null || !ping.Ok || (!string.IsNullOrEmpty(ping.Service) && !string.Equals(ping.Service, "lumen-bridge", StringComparison.OrdinalIgnoreCase)))
+            {
+                throw new InvalidOperationException("Resposta inesperada na porta 8737");
+            }
+
             online = true;
             _startupDeadline = 0;
             _consecutiveFailures = 0;
+            _portConflictOwner = null;
+            _watchdogBackoff.Reset();
+
             bool isManagedRunning = _serverProcess is not null && !_serverProcess.HasExited;
             _externalServerActive = !isManagedRunning;
             var agentsJson = await _http.GetStringAsync($"http://127.0.0.1:{ServerPort}/api/agent-status");
             if (_userStopped || current != _serverProcess) return;
-
-            bool ouConnected = false;
-            int ouAccounts = 0;
-            string? ouError = null;
-            bool pairingConfigured = File.Exists(PairingPath);
-            string pairingSource = pairingConfigured ? "app_data" : "none";
-            string[] pairingShadowed = Array.Empty<string>();
-            using (var pingDoc = JsonDocument.Parse(pingJson))
-            {
-                (pairingConfigured, pairingSource, pairingShadowed) =
-                    PairingHelpers.ParsePairingPingStatus(pingDoc.RootElement, pairingConfigured);
-                if (pingDoc.RootElement.TryGetProperty("openusage", out var ou))
-                {
-                    ouConnected = ou.TryGetProperty("connected", out var c) && c.GetBoolean();
-                    ouAccounts = ou.TryGetProperty("accounts", out var a) && a.TryGetInt32(out var n) ? n : 0;
-                    if (ou.TryGetProperty("error", out var err) && err.ValueKind == JsonValueKind.String)
-                    {
-                        ouError = err.GetString();
-                    }
-                }
-            }
 
             int claude = 0, codex = 0, agy = 0;
             using (var agDoc = JsonDocument.Parse(agentsJson))
@@ -496,31 +634,32 @@ internal sealed class TrayAppContext : ApplicationContext
 
             int total = claude + codex + agy;
             string lanIp = GetLanIp();
-            _pairingConfigured = pairingConfigured;
-            _pairingSource = pairingSource;
-            _pairingShadowedSources = pairingShadowed;
+            _pairingConfigured = ping.Configured;
+            _pairingSource = ping.Source;
+            _pairingShadowedSources = ping.ShadowedSources ?? Array.Empty<string>();
+            _pairingKeyHint = ping.KeyHint;
             _notifyIcon.Icon = _iconOn;
             if (isManagedRunning)
             {
                 _itemStartStop.Text = "Parar servidor";
                 _itemStartStop.Enabled = true;
                 _itemRestart.Enabled = true;
-                _itemStatus.Text = $"● Ativo · LAN {lanIp}:{ServerPort}";
+                _itemStatus.Text = $"● Servidor ativo · {lanIp}:{ServerPort}";
             }
             else
             {
                 _itemStartStop.Text = "Servidor externo ativo";
                 _itemStartStop.Enabled = false;
                 _itemRestart.Enabled = false;
-                _itemStatus.Text = $"● Ativo (externo) · LAN {lanIp}:{ServerPort}";
+                _itemStatus.Text = $"● Servidor ativo (externo) · {lanIp}:{ServerPort}";
             }
-            _itemPairing.Text = PairingHelpers.FormatPairingStatus(pairingConfigured, pairingSource);
+            _itemPairing.Text = FormatPairingMenuLabel(ping.Configured, ping.Source, ping.KeyHint);
             _itemAgentes.Text = $"Agentes: {total} ativo(s) (Claude {claude} · Codex {codex} · Agy {agy})";
-            _itemOpenUsage.Text = PairingHelpers.FormatOpenUsageStatus(ouConnected, ouAccounts, ouError);
+            _itemOpenUsage.Text = PairingHelpers.FormatOpenUsageStatus(ping.OpenUsageConnected, ping.OpenUsageAccounts, ping.OpenUsageError);
 
             string tip = $"Placa Programação · Ativo ({total} agente(s))";
             _notifyIcon.Text = tip.Length > 63 ? tip[..63] : tip;
-            _lastSummary = $"LAN {lanIp}:{ServerPort}\n{_itemPairing.Text}\n{_itemAgentes.Text}\n{_itemOpenUsage.Text}";
+            _lastSummary = $"Servidor ativo em {lanIp}:{ServerPort}\n{_itemPairing.Text}\n{_itemAgentes.Text}\n{_itemOpenUsage.Text}";
         }
         catch (Exception ex)
         {
@@ -537,7 +676,7 @@ internal sealed class TrayAppContext : ApplicationContext
                 }
                 else
                 {
-                    _itemStatus.Text = "Servidor ativo · dados indisponíveis";
+                    _itemStatus.Text = "● Servidor ativo · dados indisponíveis";
                 }
                 _itemAgentes.Text = "Agentes: aguardando atualização";
                 _notifyIcon.Text = "Placa Programação · aguardando dados";
@@ -549,25 +688,66 @@ internal sealed class TrayAppContext : ApplicationContext
                 UpdateUiOffline("tokenserver.py não encontrado (reinstale o app)");
                 return;
             }
-            UpdateUiOffline("Sem resposta na porta 8737");
-            Watchdog(ex.GetType().Name);
+
+            var conflictOwner = DetectExternalPortConflict();
+            _portConflictOwner = conflictOwner;
+            if (conflictOwner is not null)
+            {
+                string statusText = WatchdogBackoff.FormatConflictStatus(ServerPort, conflictOwner, _watchdogBackoff.PausedDueToPortConflict);
+                UpdateUiPortConflict(statusText, conflictOwner);
+                Watchdog(ex.GetType().Name, conflictOwner);
+                if (_watchdogBackoff.PausedDueToPortConflict)
+                {
+                    UpdateUiPortConflict(WatchdogBackoff.FormatConflictStatus(ServerPort, conflictOwner, paused: true), conflictOwner);
+                }
+            }
+            else
+            {
+                UpdateUiOffline("Sem resposta na porta 8737");
+                Watchdog(ex.GetType().Name, portConflictOwner: null);
+            }
         }
     }
 
-    // Reinicia o servidor se ele caiu ou travou (exceto se o usuário parou).
-    private void Watchdog(string reason)
+    private static string FormatPairingMenuLabel(bool configured, string? source, string? keyHint)
+    {
+        string baseStatus = PairingHelpers.FormatPairingStatus(configured, source);
+        if (!configured || string.IsNullOrWhiteSpace(keyHint))
+        {
+            return baseStatus;
+        }
+        return $"{baseStatus} · {keyHint}";
+    }
+
+    // Reinicia o servidor se ele caiu ou travou (exceto se o usuário parou ou se há conflito persistente de porta).
+    private void Watchdog(string reason, PortOwnerInfo? portConflictOwner)
     {
         if (_userStopped) return;
         bool dead = _serverProcess is null || _serverProcess.HasExited;
         // Dê tempo ao Python para abrir a porta durante uma partida lenta.
         if (!dead && Environment.TickCount64 < _startupDeadline) return;
-        _consecutiveFailures++;
-        if (!dead && _consecutiveFailures < 5) return;
-        if (DateTime.Now < _nextRestartAllowed) return;
-        _nextRestartAllowed = DateTime.Now.AddSeconds(10);
+
+        bool hasPortConflict = portConflictOwner is not null;
+        if (!hasPortConflict)
+        {
+            _consecutiveFailures++;
+            if (!dead && _consecutiveFailures < 5) return;
+        }
+
+        var decision = _watchdogBackoff.Evaluate(DateTime.UtcNow, hasPortConflict);
+        if (decision == WatchdogDecision.PausedForPortConflict)
+        {
+            WriteLog(_serverLog, $"--- {DateTime.Now:yyyy-MM-dd HH:mm:ss} watchdog pausado por conflito na porta {ServerPort} ({portConflictOwner?.DisplayText})");
+            return;
+        }
+        if (decision == WatchdogDecision.Wait)
+        {
+            return;
+        }
+
         if (!dead)
         {
-            if (_serverLog != null) WriteLog(_serverLog, $"--- {DateTime.Now:yyyy-MM-dd HH:mm:ss} reinício após 5 falhas de ping ({reason})");
+            if (_serverLog != null) WriteLog(_serverLog, $"--- {DateTime.Now:yyyy-MM-dd HH:mm:ss} reinício após falhas de ping ({reason})");
             try { _serverProcess!.Kill(entireProcessTree: true); _serverProcess.WaitForExit(2000); } catch { }
         }
         _serverProcess?.Dispose();
@@ -587,6 +767,22 @@ internal sealed class TrayAppContext : ApplicationContext
             return n;
         }
         return 0;
+    }
+
+    private void UpdateUiPortConflict(string statusText, PortOwnerInfo owner)
+    {
+        _externalServerActive = false;
+        _itemStartStop.Text = "Tentar iniciar novamente";
+        _itemStartStop.Enabled = true;
+        _itemRestart.Enabled = false;
+        _notifyIcon.Icon = _iconOff;
+        _itemStatus.Text = $"● {statusText}";
+        _itemPairing.Text = "Pareamento: —";
+        _itemAgentes.Text = "Agentes: —";
+        _itemOpenUsage.Text = "OpenUsage: —";
+        string tip = $"Placa Programação · Conflito na porta {ServerPort}";
+        _notifyIcon.Text = tip.Length > 63 ? tip[..63] : tip;
+        _lastSummary = $"A porta {ServerPort} está em uso por {owner.DisplayText}.\nFeche esse aplicativo e clique em \"Tentar iniciar novamente\".";
     }
 
     private void UpdateUiOffline(string reason)
@@ -612,12 +808,13 @@ internal sealed class TrayAppContext : ApplicationContext
     {
         try
         {
-            var (_, _, combined) = PairingHelpers.FormatLanUrls(GetLanIp(), ServerPort);
+            string lanIp = GetLanIp();
+            var (_, _, combined) = PairingHelpers.FormatLanUrls(lanIp, ServerPort);
             Clipboard.SetText(combined);
             _notifyIcon.ShowBalloonTip(
                 3000,
                 "Programação Placa",
-                "URLs da rede local copiadas para a área de transferência.",
+                $"URLs da rede local ({lanIp}:{ServerPort}) copiadas para a área de transferência.",
                 ToolTipIcon.Info);
         }
         catch
@@ -625,12 +822,12 @@ internal sealed class TrayAppContext : ApplicationContext
             _notifyIcon.ShowBalloonTip(
                 4000,
                 "Programação Placa",
-                "Não foi possível copiar as URLs da rede local.",
+                "Não foi possível acessar a área de transferência. Feche outros apps usando a área de transferência e tente novamente.",
                 ToolTipIcon.Warning);
         }
     }
 
-    private Task OpenPairingDialogAsync()
+    private void OpenPairingDialog()
     {
         if (_pairingDialog is { IsDisposed: false } existing)
         {
@@ -641,14 +838,19 @@ internal sealed class TrayAppContext : ApplicationContext
             existing.Show();
             existing.BringToFront();
             existing.Activate();
-            return Task.CompletedTask;
+            return;
         }
 
+        var adapters = DiscoverLanAdapters();
         var dialog = new PairingDialog(
-            GetLanIp(),
+            adapters,
+            _settings,
+            SettingsPath,
             ServerPort,
             _pairingConfigured,
+            _pairingKeyHint,
             PairingPath,
+            _http,
             _iconBase,
             pairingSource: _pairingSource,
             shadowedSources: _pairingShadowedSources);
@@ -660,11 +862,15 @@ internal sealed class TrayAppContext : ApplicationContext
                 _pairingDialog = null;
             }
 
+            _settings = dialog.UpdatedSettings;
             bool saved = dialog.DialogResult == DialogResult.OK;
+            string? verifiedHint = dialog.VerifiedKeyHint;
             dialog.Dispose();
 
             if (!saved)
             {
+                // Atualiza status caso o usuário tenha trocado o adaptador/IP antes de cancelar.
+                _ = RefreshStatusAsync();
                 return;
             }
 
@@ -679,6 +885,10 @@ internal sealed class TrayAppContext : ApplicationContext
             }
 
             await RefreshStatusAsync(waitIfBusy: true);
+            if (!string.IsNullOrWhiteSpace(verifiedHint) && string.IsNullOrWhiteSpace(_pairingKeyHint))
+            {
+                _pairingKeyHint = verifiedHint;
+            }
 
             if (PairingHelpers.IsOverrideSource(_pairingSource))
             {
@@ -690,10 +900,11 @@ internal sealed class TrayAppContext : ApplicationContext
             }
             else if (_pairingConfigured)
             {
+                string hintSuffix = !string.IsNullOrWhiteSpace(_pairingKeyHint) ? $" ({_pairingKeyHint})" : string.Empty;
                 _notifyIcon.ShowBalloonTip(
-                    3000,
+                    3500,
                     "Programação Placa",
-                    $"Chave de pareamento salva. {_itemPairing.Text}.",
+                    $"Pareamento ativo e verificado{hintSuffix}.",
                     ToolTipIcon.Info);
             }
             else
@@ -708,7 +919,6 @@ internal sealed class TrayAppContext : ApplicationContext
         dialog.Show();
         dialog.BringToFront();
         dialog.Activate();
-        return Task.CompletedTask;
     }
 
     private void OpenUrl(string target)
@@ -812,25 +1022,41 @@ internal sealed class TrayAppContext : ApplicationContext
 
 internal sealed class PairingDialog : Form
 {
+    private readonly int _port;
     private readonly string _pairingPath;
+    private readonly string _settingsPath;
+    private readonly HttpClient? _http;
+    private readonly IReadOnlyList<LanAdapterInfo> _adapters;
+    private readonly bool _initialPaired;
+    private readonly string _pairingSource;
+    private readonly string? _initialKeyHint;
     private readonly Action<string> _setClipboardText;
     private readonly List<Font> _ownedFonts = new();
     private readonly Dictionary<Button, System.Windows.Forms.Timer> _feedbackTimers = new();
 
     private readonly TableLayoutPanel _rootLayout;
     private readonly FlowLayoutPanel _copyActionsFlow;
+    private readonly Label _lblSub;
+    private readonly ComboBox _cmbAdapters;
+    private readonly LinkLabel _lnkManualIp;
+    private readonly TextBox _txtManualIp;
     private readonly TextBox _txtTokenUrl;
     private readonly TextBox _txtBridgeUrl;
     private readonly Button _btnCopyToken;
     private readonly Button _btnCopyBridge;
     private readonly Button _btnCopyBoth;
     private readonly Label _lblCopyFeedback;
+    private readonly Label _lblHelp;
     private readonly TextBox _txtKey;
+    private readonly Button _btnPaste;
     private readonly Button _btnToggleKey;
     private readonly Label _lblValidation;
     private readonly Button _btnCancel;
     private readonly Button _btnSave;
 
+    private bool _useManualIp;
+    private bool _saving;
+    private string _currentLanIp;
     private string _validatedKey = string.Empty;
     private bool _isKeyVisible;
     private bool _resourcesDisposed;
@@ -847,6 +1073,7 @@ internal sealed class PairingDialog : Form
     internal static readonly Color WarningTextColor = Color.FromArgb(0xFD, 0xE6, 0x8A);
     internal static readonly Color AccentAmber = Color.FromArgb(0xE0, 0x9F, 0x3E);
     internal static readonly Color AccentAmberHover = Color.FromArgb(0xFF, 0xBA, 0x56);
+    internal static readonly Color AccentLink = Color.FromArgb(0xFF, 0xBA, 0x56);
     internal static readonly Color AccentTextDark = Color.FromArgb(0x29, 0x18, 0x00);
     internal static readonly Color DisabledSaveBack = Color.FromArgb(0x2B, 0x2A, 0x29);
     internal static readonly Color DisabledSaveBorder = Color.FromArgb(0x51, 0x45, 0x36);
@@ -874,6 +1101,9 @@ internal sealed class PairingDialog : Form
     internal IReadOnlyList<Font> OwnedFonts => _ownedFonts;
     internal int ActiveFeedbackTimerCount => _feedbackTimers.Count;
 
+    public TraySettings UpdatedSettings { get; }
+    public string? VerifiedKeyHint { get; private set; }
+
     public PairingDialog(
         string lanIp,
         int port,
@@ -883,12 +1113,56 @@ internal sealed class PairingDialog : Form
         Action<string>? clipboardSetter = null,
         string pairingSource = "none",
         IReadOnlyList<string>? shadowedSources = null)
+        : this(
+            BuildSingleAdapterList(lanIp),
+            new TraySettings { SelectedIp = string.IsNullOrWhiteSpace(lanIp) ? "127.0.0.1" : lanIp.Trim() },
+            string.Empty,
+            port,
+            isPaired,
+            currentKeyHint: null,
+            pairingPath,
+            httpClient: null,
+            appIcon: appIcon,
+            clipboardSetter: clipboardSetter,
+            pairingSource: pairingSource,
+            shadowedSources: shadowedSources)
+    {
+    }
+
+    public PairingDialog(
+        IReadOnlyList<LanAdapterInfo> adapters,
+        TraySettings currentSettings,
+        string settingsPath,
+        int port,
+        bool isPaired,
+        string? currentKeyHint,
+        string pairingPath,
+        HttpClient? httpClient,
+        Icon? appIcon = null,
+        Action<string>? clipboardSetter = null,
+        string pairingSource = "none",
+        IReadOnlyList<string>? shadowedSources = null)
     {
         _ = shadowedSources;
+        _adapters = adapters;
+        _settingsPath = settingsPath;
+        _port = port;
+        _initialPaired = isPaired;
+        _pairingSource = string.IsNullOrWhiteSpace(pairingSource) ? (isPaired ? "unknown" : "none") : pairingSource;
+        _initialKeyHint = currentKeyHint;
         _pairingPath = pairingPath;
+        _http = httpClient;
         _setClipboardText = clipboardSetter ?? Clipboard.SetText;
-        var (tokenUrl, bridgeUrl, combinedUrls) = PairingHelpers.FormatLanUrls(lanIp, port);
-        string? overrideWarning = PairingHelpers.FormatOverrideWarning(pairingSource);
+
+        UpdatedSettings = new TraySettings
+        {
+            SelectedIp = currentSettings.SelectedIp,
+            ManualIp = currentSettings.ManualIp,
+            UseManualIp = currentSettings.UseManualIp
+        };
+        _useManualIp = UpdatedSettings.UseManualIp && LanSelector.IsValidIpv4(UpdatedSettings.ManualIp);
+        _currentLanIp = LanSelector.ResolveEffectiveLanIp(adapters, UpdatedSettings);
+        string? overrideWarning = PairingHelpers.FormatOverrideWarning(_pairingSource);
 
         SuspendLayout();
 
@@ -915,6 +1189,7 @@ internal sealed class PairingDialog : Form
         var buttonBoldFont = TrackFont(new Font("Segoe UI", 9.5f, FontStyle.Bold));
 
         Font = baseFont;
+        MinimumSize = new Size(560, 0);
 
         _rootLayout = new TableLayoutPanel
         {
@@ -924,19 +1199,16 @@ internal sealed class PairingDialog : Form
             ColumnCount = 1,
             RowCount = 5,
             BackColor = BgSurface,
-            Padding = Padding.Empty,
             Margin = Padding.Empty,
-            MinimumSize = new Size(620, 0),
-            MaximumSize = new Size(660, 0)
+            Padding = Padding.Empty
         };
         _rootLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-        _rootLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize)); // Header
-        _rootLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 1)); // Header divider
-        _rootLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize)); // Body
-        _rootLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 1)); // Footer divider
-        _rootLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize)); // Footer
+        for (int i = 0; i < 5; i++)
+        {
+            _rootLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        }
 
-        // 1. Header area
+        // 1. Header
         var headerPanel = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
@@ -961,10 +1233,8 @@ internal sealed class PairingDialog : Form
             Dock = DockStyle.Fill,
             Margin = new Padding(0, 0, 0, 4)
         };
-        string displayIp = string.IsNullOrWhiteSpace(lanIp) ? "127.0.0.1" : lanIp.Trim();
-        var lblSub = new Label
+        _lblSub = new Label
         {
-            Text = $"LAN {displayIp}:{port} · {PairingHelpers.FormatPairingStatus(isPaired, pairingSource)}",
             Font = monoSmallFont,
             ForeColor = TextMuted,
             AutoSize = true,
@@ -972,7 +1242,7 @@ internal sealed class PairingDialog : Form
             Margin = Padding.Empty
         };
         headerPanel.Controls.Add(lblTitle, 0, 0);
-        headerPanel.Controls.Add(lblSub, 0, 1);
+        headerPanel.Controls.Add(_lblSub, 0, 1);
 
         // 2. Body area
         var bodyPanel = new TableLayoutPanel
@@ -981,18 +1251,13 @@ internal sealed class PairingDialog : Form
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
-            RowCount = 11,
             BackColor = BgSurface,
             Padding = new Padding(24, 20, 24, 20),
             Margin = Padding.Empty
         };
         bodyPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-        for (int i = 0; i < 11; i++)
-        {
-            bodyPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        }
 
-        // Section 1: PC LAN URLs
+        // Step 1
         var lblStep1 = new Label
         {
             Text = "1. Endereços do PC para o portal da placa",
@@ -1000,36 +1265,104 @@ internal sealed class PairingDialog : Form
             ForeColor = TextPrimary,
             AutoSize = true,
             Dock = DockStyle.Fill,
-            Margin = new Padding(0, 0, 0, 12)
+            Margin = new Padding(0, 0, 0, 10)
         };
+
+        var adapterHeader = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 2,
+            RowCount = 1,
+            BackColor = BgSurface,
+            Margin = new Padding(0, 0, 0, 4),
+            Padding = Padding.Empty
+        };
+        adapterHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        adapterHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        adapterHeader.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        var lblAdapter = new Label
+        {
+            Text = "Adaptador de rede local",
+            Font = labelFont,
+            ForeColor = TextMuted,
+            AutoSize = true,
+            Anchor = AnchorStyles.Left,
+            Margin = Padding.Empty
+        };
+        _lnkManualIp = new LinkLabel
+        {
+            Text = _useManualIp ? "Usar adaptador detectado" : "Usar IP manual",
+            Font = labelFont,
+            AutoSize = true,
+            LinkColor = AccentLink,
+            ActiveLinkColor = AccentAmber,
+            VisitedLinkColor = AccentLink,
+            Anchor = AnchorStyles.Right,
+            Margin = Padding.Empty
+        };
+        _lnkManualIp.LinkClicked += (_, _) => ToggleManualIpMode();
+        adapterHeader.Controls.Add(lblAdapter, 0, 0);
+        adapterHeader.Controls.Add(_lnkManualIp, 1, 0);
+
+        _cmbAdapters = new ComboBox
+        {
+            Dock = DockStyle.Fill,
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            BackColor = BgInput,
+            ForeColor = TextPrimary,
+            FlatStyle = FlatStyle.Flat,
+            Font = baseFont,
+            Margin = new Padding(0, 0, 0, 10),
+            Visible = !_useManualIp
+        };
+        PopulateAdapters();
+        _cmbAdapters.SelectedIndexChanged += (_, _) => OnAdapterSelectionChanged();
+
+        _txtManualIp = new TextBox
+        {
+            Dock = DockStyle.Fill,
+            BackColor = BgInput,
+            ForeColor = TextPrimary,
+            BorderStyle = BorderStyle.FixedSingle,
+            Font = monoFont,
+            MaxLength = 32,
+            PlaceholderText = "Ex.: 192.168.1.42",
+            Text = UpdatedSettings.ManualIp ?? _currentLanIp,
+            Margin = new Padding(0, 0, 0, 10),
+            Visible = _useManualIp
+        };
+        _txtManualIp.TextChanged += (_, _) => OnManualIpChanged();
 
         var lblToken = new Label
         {
-            Text = "Tokenserver do PC",
+            Text = "Tokenserver URL",
             Font = labelFont,
             ForeColor = TextMuted,
             AutoSize = true,
             Dock = DockStyle.Fill,
             Margin = new Padding(0, 0, 0, 4)
         };
-        _txtTokenUrl = CreateReadOnlyUrlBox(tokenUrl, monoFont);
+        _txtTokenUrl = CreateReadOnlyUrlBox(string.Empty, monoFont);
         _btnCopyToken = CreateSecondaryButton("Copiar", baseFont, minWidth: 88);
-        _btnCopyToken.Click += (_, _) => CopyWithFeedback(tokenUrl, _btnCopyToken, "Copiar");
+        _btnCopyToken.Click += (_, _) => CopyWithFeedback(_txtTokenUrl.Text, _btnCopyToken, "Copiar");
         var tokenRow = CreateInputWithButtonRow(_txtTokenUrl, _btnCopyToken, bottomMargin: 12);
 
         var lblBridge = new Label
         {
-            Text = "Ponte Lumen do PC",
+            Text = "Bridge URL",
             Font = labelFont,
             ForeColor = TextMuted,
             AutoSize = true,
             Dock = DockStyle.Fill,
             Margin = new Padding(0, 0, 0, 4)
         };
-        _txtBridgeUrl = CreateReadOnlyUrlBox(bridgeUrl, monoFont);
+        _txtBridgeUrl = CreateReadOnlyUrlBox(string.Empty, monoFont);
         _btnCopyBridge = CreateSecondaryButton("Copiar", baseFont, minWidth: 88);
-        _btnCopyBridge.Click += (_, _) => CopyWithFeedback(bridgeUrl, _btnCopyBridge, "Copiar");
-        var bridgeRow = CreateInputWithButtonRow(_txtBridgeUrl, _btnCopyBridge, bottomMargin: 14);
+        _btnCopyBridge.Click += (_, _) => CopyWithFeedback(_txtBridgeUrl.Text, _btnCopyBridge, "Copiar");
+        var bridgeRow = CreateInputWithButtonRow(_txtBridgeUrl, _btnCopyBridge, bottomMargin: 12);
 
         _copyActionsFlow = new FlowLayoutPanel
         {
@@ -1039,34 +1372,34 @@ internal sealed class PairingDialog : Form
             FlowDirection = FlowDirection.LeftToRight,
             WrapContents = true,
             BackColor = BgSurface,
-            Margin = new Padding(0, 0, 0, 4),
+            Margin = new Padding(0, 0, 0, 16),
             Padding = Padding.Empty
         };
 
-        _btnCopyBoth = CreateSecondaryButton("Copiar ambas as URLs", baseFont, minWidth: 168);
-        _btnCopyBoth.Margin = new Padding(0, 0, 10, 4);
-        _btnCopyBoth.Click += (_, _) => CopyWithFeedback(combinedUrls, _btnCopyBoth, "Copiar ambas as URLs");
+        _btnCopyBoth = CreateSecondaryButton("Copiar as duas URLs", baseFont, minWidth: 160);
+        _btnCopyBoth.Margin = new Padding(0, 0, 12, 0);
+        _btnCopyBoth.Click += (_, _) =>
+        {
+            var (_, _, combinedUrls) = PairingHelpers.FormatLanUrls(_currentLanIp, _port);
+            CopyWithFeedback(combinedUrls, _btnCopyBoth, "Copiar as duas URLs");
+        };
 
         _lblCopyFeedback = new Label
         {
             Text = string.Empty,
             Font = labelFont,
             ForeColor = SuccessColor,
-            BackColor = BgControl,
-            BorderStyle = BorderStyle.FixedSingle,
             AutoSize = true,
-            MaximumSize = new Size(572, 0),
             Visible = false,
-            Padding = new Padding(10, 5, 10, 5),
-            Margin = new Padding(0, 1, 0, 4)
+            MaximumSize = new Size(340, 0),
+            Margin = new Padding(0, 6, 0, 0)
         };
-
         _copyActionsFlow.Controls.Add(_btnCopyBoth);
         _copyActionsFlow.Controls.Add(_lblCopyFeedback);
 
-        var midLine = CreateDivider(new Padding(0, 14, 0, 18));
+        var midLine = CreateDivider(new Padding(0, 0, 0, 16));
 
-        // Section 2: Pairing Key
+        // Step 2
         var lblStep2 = new Label
         {
             Text = "2. Chave de pareamento da placa",
@@ -1125,7 +1458,7 @@ internal sealed class PairingDialog : Form
             warningBanner.Controls.Add(lblWarnText, 1, 0);
         }
 
-        var lblHelp = new Label
+        _lblHelp = new Label
         {
             Text = "Abra Pareamento na placa (sem precisar de MQTT) ou copie a chave no portal da placa.",
             Font = labelFont,
@@ -1150,9 +1483,31 @@ internal sealed class PairingDialog : Form
         };
         _txtKey.TextChanged += (_, _) => ValidateInput();
 
+        _btnPaste = CreateSecondaryButton("Colar", baseFont, minWidth: 74);
+        _btnPaste.Margin = new Padding(0, 0, 8, 0);
+        _btnPaste.Click += (_, _) => PasteKeyFromClipboard();
+
         _btnToggleKey = CreateSecondaryButton("Mostrar", baseFont, minWidth: 88);
         _btnToggleKey.Click += (_, _) => ToggleKeyVisibility();
-        var keyRow = CreateInputWithButtonRow(_txtKey, _btnToggleKey, bottomMargin: 8);
+
+        var keyRow = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 3,
+            RowCount = 1,
+            BackColor = BgSurface,
+            Padding = Padding.Empty,
+            Margin = new Padding(0, 0, 0, 8)
+        };
+        keyRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        keyRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        keyRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        keyRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        keyRow.Controls.Add(_txtKey, 0, 0);
+        keyRow.Controls.Add(_btnPaste, 1, 0);
+        keyRow.Controls.Add(_btnToggleKey, 2, 0);
 
         _lblValidation = new Label
         {
@@ -1164,24 +1519,32 @@ internal sealed class PairingDialog : Form
             Margin = Padding.Empty
         };
 
-        int row = 0;
-        bodyPanel.Controls.Add(lblStep1, 0, row++);
-        bodyPanel.Controls.Add(lblToken, 0, row++);
-        bodyPanel.Controls.Add(tokenRow, 0, row++);
-        bodyPanel.Controls.Add(lblBridge, 0, row++);
-        bodyPanel.Controls.Add(bridgeRow, 0, row++);
-        bodyPanel.Controls.Add(_copyActionsFlow, 0, row++);
-        bodyPanel.Controls.Add(midLine, 0, row++);
-        bodyPanel.Controls.Add(lblStep2, 0, row++);
+        int bodyRow = 0;
+        void AddBodyRow(Control control)
+        {
+            bodyPanel.RowCount = bodyRow + 1;
+            bodyPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            bodyPanel.Controls.Add(control, 0, bodyRow++);
+        }
+
+        AddBodyRow(lblStep1);
+        AddBodyRow(adapterHeader);
+        AddBodyRow(_cmbAdapters);
+        AddBodyRow(_txtManualIp);
+        AddBodyRow(lblToken);
+        AddBodyRow(tokenRow);
+        AddBodyRow(lblBridge);
+        AddBodyRow(bridgeRow);
+        AddBodyRow(_copyActionsFlow);
+        AddBodyRow(midLine);
+        AddBodyRow(lblStep2);
         if (warningBanner is not null)
         {
-            bodyPanel.RowCount++;
-            bodyPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            bodyPanel.Controls.Add(warningBanner, 0, row++);
+            AddBodyRow(warningBanner);
         }
-        bodyPanel.Controls.Add(lblHelp, 0, row++);
-        bodyPanel.Controls.Add(keyRow, 0, row++);
-        bodyPanel.Controls.Add(_lblValidation, 0, row++);
+        AddBodyRow(_lblHelp);
+        AddBodyRow(keyRow);
+        AddBodyRow(_lblValidation);
 
         // 3. Docked Footer Bar
         var footerPanel = new TableLayoutPanel
@@ -1211,7 +1574,7 @@ internal sealed class PairingDialog : Form
 
         _btnSave = new Button
         {
-            Text = "Salvar chave",
+            Text = _http is not null ? "Salvar e verificar" : "Salvar chave",
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             MinimumSize = new Size(124, 0),
@@ -1222,7 +1585,7 @@ internal sealed class PairingDialog : Form
             Font = buttonBoldFont,
             UseVisualStyleBackColor = false
         };
-        _btnSave.Click += (_, _) => SaveKey();
+        _btnSave.Click += async (_, _) => await SaveKeyAsync();
         _btnSave.Paint += OnSaveButtonPaint;
         ApplySaveButtonStyle(enabled: false);
 
@@ -1240,13 +1603,165 @@ internal sealed class PairingDialog : Form
         CancelButton = _btnCancel;
         AcceptButton = _btnSave;
 
+        RefreshLanUrlsDisplay();
+        ApplyDpiWrappingWidths();
         ResumeLayout(performLayout: true);
+    }
+
+    private static IReadOnlyList<LanAdapterInfo> BuildSingleAdapterList(string lanIp)
+    {
+        string ip = string.IsNullOrWhiteSpace(lanIp) ? "127.0.0.1" : lanIp.Trim();
+        return new[]
+        {
+            new LanAdapterInfo(
+                "lan",
+                "Rede local",
+                "Endereço LAN",
+                ip,
+                HasDefaultGateway: true,
+                IsVirtual: false,
+                Score: 1000,
+                IsRecommended: true)
+        };
     }
 
     private Font TrackFont(Font font)
     {
         _ownedFonts.Add(font);
         return font;
+    }
+
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        base.OnDpiChanged(e);
+        ApplyDpiWrappingWidths();
+    }
+
+    private void ApplyDpiWrappingWidths()
+    {
+        int contentWidth = LogicalToDeviceUnits(512);
+        MinimumSize = new Size(LogicalToDeviceUnits(560), 0);
+        _lblHelp.MaximumSize = new Size(contentWidth, 0);
+        _lblValidation.MaximumSize = new Size(contentWidth, 0);
+        _lblCopyFeedback.MaximumSize = new Size(LogicalToDeviceUnits(340), 0);
+    }
+
+    private void PopulateAdapters()
+    {
+        _cmbAdapters.Items.Clear();
+        if (_adapters.Count == 0)
+        {
+            _cmbAdapters.Items.Add(new LanAdapterInfo(
+                "loopback",
+                "Localhost",
+                "Nenhum adaptador LAN ativo encontrado",
+                "127.0.0.1",
+                HasDefaultGateway: false,
+                IsVirtual: true,
+                Score: 0,
+                IsRecommended: false));
+            _cmbAdapters.SelectedIndex = 0;
+            return;
+        }
+
+        int selectedIdx = 0;
+        for (int i = 0; i < _adapters.Count; i++)
+        {
+            _cmbAdapters.Items.Add(_adapters[i]);
+            if (string.Equals(_adapters[i].IpAddress, _currentLanIp, StringComparison.Ordinal))
+            {
+                selectedIdx = i;
+            }
+        }
+        _cmbAdapters.SelectedIndex = selectedIdx;
+    }
+
+    private void ToggleManualIpMode()
+    {
+        _useManualIp = !_useManualIp;
+        _cmbAdapters.Visible = !_useManualIp;
+        _txtManualIp.Visible = _useManualIp;
+        _lnkManualIp.Text = _useManualIp ? "Usar adaptador detectado" : "Usar IP manual";
+
+        if (_useManualIp)
+        {
+            if (string.IsNullOrWhiteSpace(_txtManualIp.Text))
+            {
+                _txtManualIp.Text = _currentLanIp;
+            }
+            OnManualIpChanged();
+            _txtManualIp.Focus();
+            _txtManualIp.SelectAll();
+        }
+        else
+        {
+            HideCopyFeedback();
+            OnAdapterSelectionChanged();
+        }
+        PerformLayout();
+    }
+
+    private void OnAdapterSelectionChanged()
+    {
+        if (_useManualIp) return;
+        if (_cmbAdapters.SelectedItem is LanAdapterInfo adapter)
+        {
+            _currentLanIp = adapter.IpAddress;
+            UpdatedSettings.UseManualIp = false;
+            UpdatedSettings.SelectedIp = adapter.IpAddress;
+            PersistSettingsQuietly();
+            RefreshLanUrlsDisplay();
+            UpdateSaveButtonEnabled();
+        }
+    }
+
+    private void OnManualIpChanged()
+    {
+        if (!_useManualIp) return;
+        string candidate = _txtManualIp.Text.Trim();
+        if (LanSelector.IsValidIpv4(candidate))
+        {
+            _currentLanIp = candidate;
+            UpdatedSettings.UseManualIp = true;
+            UpdatedSettings.ManualIp = candidate;
+            PersistSettingsQuietly();
+            HideCopyFeedback();
+            RefreshLanUrlsDisplay();
+        }
+        else
+        {
+            ShowCopyFeedback("Informe um endereço IPv4 válido da sua rede local (ex.: 192.168.1.42).", isError: true);
+        }
+        UpdateSaveButtonEnabled();
+    }
+
+    private void PersistSettingsQuietly()
+    {
+        if (string.IsNullOrWhiteSpace(_settingsPath))
+        {
+            return;
+        }
+        try
+        {
+            TraySettingsStore.SaveAtomic(_settingsPath, UpdatedSettings);
+        }
+        catch
+        {
+        }
+    }
+
+    private void RefreshLanUrlsDisplay()
+    {
+        var (tokenUrl, bridgeUrl, _) = PairingHelpers.FormatLanUrls(_currentLanIp, _port);
+        _txtTokenUrl.Text = tokenUrl;
+        _txtBridgeUrl.Text = bridgeUrl;
+
+        string statusPart = PairingHelpers.FormatPairingStatus(_initialPaired, _pairingSource);
+        if (_initialPaired && !string.IsNullOrWhiteSpace(_initialKeyHint))
+        {
+            statusPart = $"{statusPart} · {_initialKeyHint}";
+        }
+        _lblSub.Text = $"LAN {_currentLanIp}:{_port} · {statusPart}";
     }
 
     private static Panel CreateDivider(Padding margin) => new()
@@ -1276,16 +1791,15 @@ internal sealed class PairingDialog : Form
         var btn = new Button
         {
             Text = text,
-            Font = font,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             MinimumSize = new Size(minWidth, 0),
-            Padding = new Padding(12, 5, 12, 5),
+            Padding = new Padding(12, 4, 12, 4),
             Margin = Padding.Empty,
-            Anchor = AnchorStyles.Left | AnchorStyles.Right,
             FlatStyle = FlatStyle.Flat,
             BackColor = BgControl,
             ForeColor = TextPrimary,
+            Font = font,
             Cursor = Cursors.Hand,
             UseVisualStyleBackColor = false
         };
@@ -1323,6 +1837,30 @@ internal sealed class PairingDialog : Form
         _btnToggleKey.Text = _isKeyVisible ? "Ocultar" : "Mostrar";
     }
 
+    private void PasteKeyFromClipboard()
+    {
+        try
+        {
+            if (!Clipboard.ContainsText())
+            {
+                ShowCopyFeedback("A área de transferência não contém texto para colar.", isError: true);
+                return;
+            }
+            string text = Clipboard.GetText();
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                ShowCopyFeedback("A área de transferência está vazia.", isError: true);
+                return;
+            }
+            HideCopyFeedback();
+            _txtKey.Text = text.Trim();
+        }
+        catch
+        {
+            ShowCopyFeedback("Não foi possível ler a área de transferência do Windows. Use Ctrl+V diretamente no campo da chave.", isError: true);
+        }
+    }
+
     internal void CopyWithFeedback(string text, Button button, string originalLabel)
     {
         try
@@ -1347,6 +1885,7 @@ internal sealed class PairingDialog : Form
                 if (!IsDisposed && !button.IsDisposed)
                 {
                     button.Text = originalLabel;
+                    button.ForeColor = TextPrimary;
                 }
             };
             timer.Start();
@@ -1372,6 +1911,12 @@ internal sealed class PairingDialog : Form
         _lblCopyFeedback.Text = message;
         _lblCopyFeedback.ForeColor = isError ? ErrorColor : SuccessColor;
         _lblCopyFeedback.Visible = true;
+    }
+
+    private void HideCopyFeedback()
+    {
+        _lblCopyFeedback.Text = string.Empty;
+        _lblCopyFeedback.Visible = false;
     }
 
     private void ApplySaveButtonStyle(bool enabled)
@@ -1431,30 +1976,134 @@ internal sealed class PairingDialog : Form
             PairingValidationState.Invalid => ErrorColor,
             _ => TextMuted
         };
-        ApplySaveButtonStyle(result.CanSave);
+        UpdateSaveButtonEnabled();
     }
 
-    private void SaveKey()
+    private void UpdateSaveButtonEnabled()
     {
-        if (string.IsNullOrEmpty(_validatedKey))
+        bool manualIpValid = !_useManualIp || LanSelector.IsValidIpv4(_txtManualIp.Text);
+        ApplySaveButtonStyle(!_saving && !string.IsNullOrEmpty(_validatedKey) && manualIpValid);
+    }
+
+    private async Task SaveKeyAsync()
+    {
+        if (_saving || string.IsNullOrEmpty(_validatedKey))
         {
             return;
         }
+
+        string defaultSaveText = _http is not null ? "Salvar e verificar" : "Salvar chave";
+        _saving = true;
+        UpdateSaveButtonEnabled();
+        _btnSave.Text = _http is not null ? "Verificando..." : "Salvando...";
+        _btnCancel.Enabled = false;
+        HideCopyFeedback();
+
+        string expectedHint = PairingHelpers.FormatKeyHint(_validatedKey);
+
         try
         {
             PairingHelpers.SavePairingKeyAtomic(_pairingPath, _validatedKey);
-            DialogResult = DialogResult.OK;
-            Close();
+            PersistSettingsQuietly();
         }
         catch
         {
-            // Never expose the pairing key in any error dialog.
-            MessageBox.Show(
-                this,
-                "Não foi possível salvar o arquivo pairing.json. Verifique as permissões da pasta de dados.",
-                "Programação Placa",
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Error);
+            // Nunca exibir a chave de pareamento em mensagens de erro.
+            _saving = false;
+            _btnSave.Text = defaultSaveText;
+            _btnCancel.Enabled = true;
+            UpdateSaveButtonEnabled();
+            ShowCopyFeedback("Não foi possível salvar o arquivo pairing.json. Verifique as permissões da pasta de dados.", isError: true);
+            return;
+        }
+
+        if (_http is null)
+        {
+            VerifiedKeyHint = expectedHint;
+            DialogResult = DialogResult.OK;
+            Close();
+            return;
+        }
+
+        // 1. Verificar recarregamento da chave no servidor local (/api/ping)
+        PingPairingStatus? localPing = null;
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            localPing = await TryFetchPingAsync($"http://127.0.0.1:{_port}/api/ping", TimeSpan.FromSeconds(2.5));
+            if (localPing is not null &&
+                localPing.Ok &&
+                localPing.Configured &&
+                string.Equals(localPing.KeyHint, expectedHint, StringComparison.OrdinalIgnoreCase))
+            {
+                break;
+            }
+            if (attempt < 2)
+            {
+                await Task.Delay(350);
+            }
+        }
+
+        if (localPing is null || !localPing.Ok)
+        {
+            _saving = false;
+            _btnSave.Text = defaultSaveText;
+            _btnCancel.Enabled = true;
+            UpdateSaveButtonEnabled();
+            ShowCopyFeedback($"Chave {expectedHint} salva em disco, mas o servidor local não respondeu em 127.0.0.1:{_port}. Verifique se o servidor está ativo e tente novamente.", isError: true);
+            return;
+        }
+
+        if (!localPing.Configured || !string.Equals(localPing.KeyHint, expectedHint, StringComparison.OrdinalIgnoreCase))
+        {
+            _saving = false;
+            _btnSave.Text = defaultSaveText;
+            _btnCancel.Enabled = true;
+            UpdateSaveButtonEnabled();
+            string loadedInfo = string.IsNullOrWhiteSpace(localPing.KeyHint) ? "nenhuma chave carregada" : $"chave ativa {localPing.KeyHint}";
+            ShowCopyFeedback($"Chave {expectedHint} salva, mas o servidor reportou {loadedInfo}. Reinicie o servidor ou verifique variáveis de ambiente.", isError: true);
+            return;
+        }
+
+        // 2. Testar acessibilidade local no IP LAN selecionado
+        if (!string.Equals(_currentLanIp, "127.0.0.1", StringComparison.Ordinal))
+        {
+            var lanPing = await TryFetchPingAsync($"http://{_currentLanIp}:{_port}/api/ping", TimeSpan.FromSeconds(2.5));
+            if (lanPing is null || !lanPing.Ok || !string.Equals(lanPing.KeyHint, expectedHint, StringComparison.OrdinalIgnoreCase))
+            {
+                _saving = false;
+                _btnSave.Text = defaultSaveText;
+                _btnCancel.Enabled = true;
+                UpdateSaveButtonEnabled();
+                ShowCopyFeedback($"Chave {expectedHint} ativa no PC, mas {_currentLanIp}:{_port} não respondeu na rede local. Escolha outro adaptador ou verifique o Firewall do Windows.", isError: true);
+                return;
+            }
+        }
+
+        VerifiedKeyHint = expectedHint;
+        DialogResult = DialogResult.OK;
+        Close();
+    }
+
+    private async Task<PingPairingStatus?> TryFetchPingAsync(string url, TimeSpan timeout)
+    {
+        if (_http is null)
+        {
+            return null;
+        }
+        try
+        {
+            using var cts = new CancellationTokenSource(timeout);
+            using var resp = await _http.GetAsync(url, cts.Token);
+            if (!resp.IsSuccessStatusCode)
+            {
+                return null;
+            }
+            string json = await resp.Content.ReadAsStringAsync(cts.Token);
+            return PairingHelpers.TryParsePingStatus(json);
+        }
+        catch
+        {
+            return null;
         }
     }
 

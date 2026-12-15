@@ -239,4 +239,72 @@ internal static class PairingHelpers
 
         return (configured, source, shadowed.ToArray());
     }
+
+    public static string FormatKeyHint(string? hexKey)
+    {
+        if (string.IsNullOrWhiteSpace(hexKey))
+        {
+            return string.Empty;
+        }
+        string trimmed = hexKey.Trim().ToLowerInvariant();
+        if (trimmed.Length < 8)
+        {
+            return string.Empty;
+        }
+        return $"{trimmed[..4]}...{trimmed[^4..]}";
+    }
+
+    public static PingPairingStatus? TryParsePingStatus(string? pingJson, bool fallbackPairingConfigured = false)
+    {
+        if (string.IsNullOrWhiteSpace(pingJson))
+        {
+            return null;
+        }
+        try
+        {
+            using var doc = JsonDocument.Parse(pingJson);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+            var root = doc.RootElement;
+            bool ok = root.TryGetProperty("ok", out var okEl) && okEl.ValueKind == JsonValueKind.True;
+            string service = root.TryGetProperty("service", out var svcEl) && svcEl.ValueKind == JsonValueKind.String
+                ? svcEl.GetString() ?? string.Empty
+                : string.Empty;
+
+            var (configured, source, shadowed) = ParsePairingPingStatus(root, fallbackPairingConfigured);
+            string? keyHint = null;
+            if (root.TryGetProperty("pairing", out var pairingEl) &&
+                pairingEl.ValueKind == JsonValueKind.Object &&
+                pairingEl.TryGetProperty("key_hint", out var hintEl) &&
+                hintEl.ValueKind == JsonValueKind.String)
+            {
+                string? rawHint = hintEl.GetString();
+                if (!string.IsNullOrWhiteSpace(rawHint))
+                {
+                    keyHint = rawHint.Trim();
+                }
+            }
+
+            bool ouConnected = false;
+            int ouAccounts = 0;
+            string? ouError = null;
+            if (root.TryGetProperty("openusage", out var ou) && ou.ValueKind == JsonValueKind.Object)
+            {
+                ouConnected = ou.TryGetProperty("connected", out var c) && c.ValueKind == JsonValueKind.True;
+                ouAccounts = ou.TryGetProperty("accounts", out var a) && a.TryGetInt32(out var n) ? n : 0;
+                if (ou.TryGetProperty("error", out var err) && err.ValueKind == JsonValueKind.String)
+                {
+                    ouError = err.GetString();
+                }
+            }
+
+            return new PingPairingStatus(ok, service, configured, keyHint, ouConnected, ouAccounts, ouError, source, shadowed);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
 }
