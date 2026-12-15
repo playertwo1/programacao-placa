@@ -1779,9 +1779,13 @@ def run_self_test() -> int:
         print("4) Real read_tokens() sanitized output:", json.dumps(real_safe))
 
         # 5) /api/agent-status v2 scanner test
+        import agent_scanner as _agent_scanner_mod
+
+        base_ts = float(now_s)
         claude_dir = tmp / "claude_projects" / "C--Users-test-projetos-meu-app"
         claude_dir.mkdir(parents=True)
-        (claude_dir / "sess-claude-1.jsonl").write_text(
+        claude_file = claude_dir / "sess-claude-1.jsonl"
+        claude_file.write_text(
             json.dumps({
                 "type": "assistant",
                 "cwd": r"C:\Users\test\projetos\meu-app",
@@ -1793,9 +1797,35 @@ def run_self_test() -> int:
             }) + "\n",
             encoding="utf-8",
         )
+        os.utime(claude_file, (base_ts - 1.0, base_ts - 1.0))
+
+        codex_day = datetime.fromtimestamp(base_ts)
+        codex_day_dir = (
+            tmp
+            / "codex_sessions"
+            / codex_day.strftime("%Y")
+            / codex_day.strftime("%m")
+            / codex_day.strftime("%d")
+        )
+        codex_day_dir.mkdir(parents=True)
+        codex_file = codex_day_dir / "rollout-codex-1.jsonl"
+        codex_file.write_text(
+            json.dumps({
+                "type": "session_meta",
+                "payload": {"cwd": r"C:\Users\test\projetos\codex-app", "model": "gpt-5-codex"},
+            }) + "\n"
+            + json.dumps({
+                "type": "event_msg",
+                "payload": {"type": "exec_command_begin"},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        os.utime(codex_file, (base_ts - 1.0, base_ts - 1.0))
+
         t3_dir = tmp / "t3_providers" / "antigravity" / "inst1" / "antigravity-acp" / "brain" / "conv-agy-1" / ".system_generated" / "logs"
         t3_dir.mkdir(parents=True)
-        (t3_dir / "transcript.jsonl").write_text(
+        agy_file = t3_dir / "transcript.jsonl"
+        agy_file.write_text(
             json.dumps({
                 "type": "PLANNER_RESPONSE",
                 "model": "gemini-4-neon-medium",
@@ -1804,19 +1834,106 @@ def run_self_test() -> int:
             }) + "\n",
             encoding="utf-8",
         )
+        os.utime(agy_file, (base_ts - 1.0, base_ts - 1.0))
+
         test_scanner = LocalAgentScanner(
             claude_projects_dir=tmp / "claude_projects",
             codex_sessions_dir=tmp / "codex_sessions",
             t3_providers_dir=tmp / "t3_providers",
         )
-        st_v2 = test_scanner.get_agent_status_v2(use_cache=False)
+        st_v2 = test_scanner.get_agent_status_v2(now=base_ts, use_cache=False)
         assert st_v2["v"] == 2 and st_v2["seq"] >= 1, st_v2
         assert st_v2["agents"]["claude"]["active_count"] == 1, st_v2
         assert st_v2["agents"]["claude"]["jobs"][0]["project"] == "meu-app", st_v2
         assert st_v2["agents"]["claude"]["jobs"][0]["model"] == "opus", st_v2
         assert st_v2["agents"]["claude"]["jobs"][0]["activity"] == "bash", st_v2
+        assert st_v2["agents"]["codex"]["active_count"] == 1, st_v2
+        assert st_v2["agents"]["codex"]["jobs"][0]["project"] == "codex-app", st_v2
+        assert st_v2["agents"]["codex"]["jobs"][0]["activity"] == "bash", st_v2
         assert st_v2["agents"]["antigravity"]["active_count"] == 1, st_v2
         assert st_v2["agents"]["antigravity"]["jobs"][0]["project"] == "programacao-placa", st_v2
+        assert len(test_scanner._parse_cache) == 3, test_scanner._parse_cache
+
+        # Verify parse-cache hits, invalidation on writes, age transitions, and stale pruning
+        orig_scanner_loads = _agent_scanner_mod.json.loads
+        parse_calls = 0
+
+        def _counting_loads(*args, **kwargs):
+            nonlocal parse_calls
+            parse_calls += 1
+            return orig_scanner_loads(*args, **kwargs)
+
+        _agent_scanner_mod.json.loads = _counting_loads
+        try:
+            # 5a) Unchanged files hit parse cache (0 json.loads calls)
+            st_hit = test_scanner.get_agent_status_v2(now=base_ts + 0.5, use_cache=False)
+            assert parse_calls == 0, f"Expected 0 json.loads on parse-cache hit, got {parse_calls}"
+            assert st_hit["agents"]["claude"]["jobs"][0]["updated_ms"] == 1500, st_hit
+
+            # 5b) File writes invalidate cache and re-parse updated metadata
+            claude_file.write_text(
+                json.dumps({
+                    "type": "assistant",
+                    "cwd": r"C:\Users\test\projetos\novo-app",
+                    "message": {
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-5",
+                        "stop_reason": "end_turn",
+                        "content": [{"type": "text", "text": "done"}],
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+            os.utime(claude_file, (base_ts + 2.0, base_ts + 2.0))
+            agy_file.write_text(
+                json.dumps({
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-4-neon-medium",
+                    "workspace": r"C:\Users\test\projetos\programacao-placa",
+                }) + "\n",
+                encoding="utf-8",
+            )
+            os.utime(agy_file, (base_ts + 2.0, base_ts + 2.0))
+
+            st_reparse = test_scanner.get_agent_status_v2(now=base_ts + 3.0, use_cache=False)
+            assert parse_calls == 2, f"Expected 2 json.loads after modifying 2 files, got {parse_calls}"
+            assert st_reparse["agents"]["claude"]["jobs"][0]["project"] == "novo-app", st_reparse
+            assert st_reparse["agents"]["claude"]["jobs"][0]["model"] == "sonnet", st_reparse
+            assert st_reparse["agents"]["claude"]["jobs"][0]["state"] == "working", st_reparse
+            assert st_reparse["agents"]["antigravity"]["jobs"][0]["state"] == "working", st_reparse
+
+            # 5c) Age-based working -> done transitions still fire on cache hits
+            parse_calls = 0
+            st_age_claude = test_scanner.get_agent_status_v2(now=base_ts + 9.0, use_cache=False)
+            assert parse_calls == 0, f"Expected 0 json.loads on age transition, got {parse_calls}"
+            assert st_age_claude["agents"]["claude"]["jobs"][0]["state"] == "done", st_age_claude
+            assert st_age_claude["agents"]["claude"]["jobs"][0]["activity"] == "", st_age_claude
+            assert st_age_claude["agents"]["antigravity"]["jobs"][0]["state"] == "working", st_age_claude
+            assert st_age_claude["agents"]["codex"]["jobs"][0]["state"] == "working", st_age_claude
+
+            st_age_agy = test_scanner.get_agent_status_v2(now=base_ts + 15.0, use_cache=False)
+            assert parse_calls == 0, f"Expected 0 json.loads on antigravity age transition, got {parse_calls}"
+            assert st_age_agy["agents"]["antigravity"]["jobs"][0]["state"] == "done", st_age_agy
+            assert st_age_agy["agents"]["antigravity"]["jobs"][0]["activity"] == "", st_age_agy
+
+            st_age_codex = test_scanner.get_agent_status_v2(now=base_ts + 95.0, use_cache=False)
+            assert parse_calls == 0, f"Expected 0 json.loads on codex age transition, got {parse_calls}"
+            assert st_age_codex["agents"]["codex"]["jobs"][0]["state"] == "done", st_age_codex
+            assert st_age_codex["agents"]["codex"]["jobs"][0]["activity"] == "", st_age_codex
+
+            # 5d) Stale-entry pruning when files are deleted or age out past STATUS_VALIDADE_MS
+            claude_file.unlink()
+            test_scanner.get_agent_status_v2(now=base_ts + 96.0, use_cache=False)
+            assert str(claude_file) not in test_scanner._parse_cache, test_scanner._parse_cache
+            assert len(test_scanner._parse_cache) == 2, test_scanner._parse_cache
+
+            st_expired = test_scanner.get_agent_status_v2(now=base_ts + 200.0, use_cache=False)
+            assert len(test_scanner._parse_cache) == 0, test_scanner._parse_cache
+            assert st_expired["agents"]["claude"]["jobs"] == [], st_expired
+            assert st_expired["agents"]["codex"]["jobs"] == [], st_expired
+            assert st_expired["agents"]["antigravity"]["jobs"] == [], st_expired
+        finally:
+            _agent_scanner_mod.json.loads = orig_scanner_loads
         print("5) /api/agent-status v2 scanner OK")
 
         # 6) OpenUsage SnapshotV1 parser test (multi-account best margin + Antigravity)
