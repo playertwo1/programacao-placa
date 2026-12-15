@@ -616,6 +616,12 @@ class PairingKeyStore:
             self._refresh_locked()
             return self._key
 
+    @staticmethod
+    def _format_key_hint(key: str) -> str | None:
+        if len(key) < 8:
+            return None
+        return f"{key[:4]}...{key[-4:]}"
+
     def get_status(self) -> dict[str, object]:
         with self._lock:
             self._refresh_locked()
@@ -623,6 +629,7 @@ class PairingKeyStore:
             return {
                 "configured": configured,
                 "source": self._source if configured else "none",
+                "key_hint": self._format_key_hint(self._key) if configured else None,
             }
 
 
