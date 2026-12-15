@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+import contextlib
+from datetime import UTC, datetime
 import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -136,7 +137,7 @@ def _epoch_to_seconds(value: object) -> float | None:
         except ValueError:
             return None
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
+            dt = dt.replace(tzinfo=UTC)
         return dt.timestamp()
     return None
 
@@ -244,8 +245,7 @@ def _scan_numeric_subdirs(parent: Path, width: int) -> list[Path]:
 def _iter_dated_day_dirs(root: Path):
     for year_dir in _scan_numeric_subdirs(root, 4):
         for month_dir in _scan_numeric_subdirs(year_dir, 2):
-            for day_dir in _scan_numeric_subdirs(month_dir, 2):
-                yield day_dir
+            yield from _scan_numeric_subdirs(month_dir, 2)
 
 
 def _list_jsonl_in_dir(day_dir: Path) -> list[tuple[int, int, Path]]:
@@ -795,11 +795,7 @@ def build_usage_payload(tokens: dict) -> dict[str, object]:
         if key not in tokens:
             continue
         val = tokens[key]
-        if val is None or isinstance(val, bool):
-            clean[key] = val
-        elif isinstance(val, int):
-            clean[key] = val
-        elif isinstance(val, float) and math.isfinite(val):
+        if val is None or isinstance(val, bool | int) or (isinstance(val, float) and math.isfinite(val)):
             clean[key] = val
     return clean
 
@@ -1290,7 +1286,7 @@ def make_handler(
 
         def _log_auth_rejection(self, status: int, route: str, reason: str) -> None:
             # Redacted auth audit line: never print keys, HMACs, headers, or request bodies.
-            ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             print(
                 f"[{ts}] auth rejected status={status} route={route} reason={reason}",
                 file=sys.stderr,
@@ -2132,7 +2128,7 @@ def run_self_test() -> int:
         print("5) /api/agent-status v2 scanner OK")
 
         # 6) OpenUsage SnapshotV1 parser test (multi-account best margin + Antigravity)
-        future_iso = datetime.fromtimestamp(now_s + 3600, tz=timezone.utc).isoformat()
+        future_iso = datetime.fromtimestamp(now_s + 3600, tz=UTC).isoformat()
         snap_v1 = {
             "schemaVersion": 1,
             "accounts": [
@@ -2890,7 +2886,7 @@ def run_self_test() -> int:
             def read(self, n: int = -1) -> bytes:
                 return self._raw if n < 0 else self._raw[:n]
 
-            def __enter__(self) -> "_MockResp":
+            def __enter__(self) -> _MockResp:
                 return self
 
             def __exit__(self, *args) -> None:
@@ -2919,7 +2915,7 @@ def run_self_test() -> int:
                     time.sleep(mock_cfg["ou_delay"])
                 if mock_cfg["ou_empty"]:
                     return _MockResp({"schemaVersion": 1, "accounts": []})
-                fut = datetime.fromtimestamp(time.time() + 3600, tz=timezone.utc).isoformat()
+                fut = datetime.fromtimestamp(time.time() + 3600, tz=UTC).isoformat()
                 return _MockResp(
                     {
                         "schemaVersion": 1,
@@ -2940,7 +2936,7 @@ def run_self_test() -> int:
                     call_counts["anthropic"] += 1
                 if mock_cfg["cl_delay"] > 0:
                     time.sleep(mock_cfg["cl_delay"])
-                fut = datetime.fromtimestamp(time.time() + 3600, tz=timezone.utc).isoformat()
+                fut = datetime.fromtimestamp(time.time() + 3600, tz=UTC).isoformat()
                 return _MockResp(
                     {
                         "five_hour": {"utilization": 42.0, "resets_at": fut},
@@ -3113,10 +3109,8 @@ def start_openusage_probe(
 
     def _loop() -> None:
         while not stop_event.is_set():
-            try:
+            with contextlib.suppress(Exception):
                 runner()
-            except Exception:
-                pass
             if stop_event.wait(interval_sec):
                 break
 

@@ -1,9 +1,11 @@
 {
   "name": "assistente-relay",
   "private": true,
+  "type": "module",
   "scripts": {
     "deploy": "wrangler deploy",
-    "logs": "wrangler tail"
+    "logs": "wrangler tail",
+    "test": "node ../tools/relay/test_rotas_locais.mjs"
   },
   "devDependencies": {
     "wrangler": "^4"

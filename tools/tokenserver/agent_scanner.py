@@ -12,7 +12,7 @@ import re
 import stat
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 from pathlib import Path
 from typing import Any
 
@@ -352,9 +352,8 @@ def _scan_codex(
                                 activity = "bash"
                             elif ptype == "patch_apply_begin":
                                 activity = "edit"
-                        elif obj.get("type") == "response_item":
-                            if payload.get("type") == "function_call":
-                                activity = _normalize_activity(payload.get("name"))
+                        elif obj.get("type") == "response_item" and payload.get("type") == "function_call":
+                            activity = _normalize_activity(payload.get("name"))
 
                     meta = {
                         "project": project,
@@ -507,9 +506,7 @@ def _scan_antigravity(
                                 meta["last_type"] == "PLANNER_RESPONSE"
                                 and not meta["last_has_tools"]
                                 and age_ms > 10_000
-                            ):
-                                state = "done"
-                            elif age_ms > 60_000:
+                            ) or age_ms > 60_000:
                                 state = "done"
 
                             jobs.append(
@@ -545,7 +542,7 @@ def _sort_and_pack(jobs: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _record_id(provider: str, key: str) -> str:
-    return hashlib.sha256(f"{provider}:{key}".encode("utf-8")).hexdigest()[:24]
+    return hashlib.sha256(f"{provider}:{key}".encode()).hexdigest()[:24]
 
 
 def _parse_ts_seconds(value: Any) -> float | None:
@@ -565,7 +562,7 @@ def _parse_ts_seconds(value: Any) -> float | None:
         except ValueError:
             return None
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
+            dt = dt.replace(tzinfo=UTC)
         return dt.timestamp()
     return None
 
@@ -769,11 +766,10 @@ def _scan_codex_history(codex_sessions_dir: Path, now_ts: float) -> list[dict[st
                     msg = payload.get("last_agent_message") or payload.get("message")
                     if isinstance(msg, str) and msg.strip():
                         summary = _sanitize_label(msg, 90)
-                elif obj.get("type") == "response_item":
-                    if payload.get("type") == "function_call" and not summary:
-                        act = _normalize_activity(payload.get("name"))
-                        if act:
-                            summary = f"Atividade: {act}"
+                elif obj.get("type") == "response_item" and payload.get("type") == "function_call" and not summary:
+                    act = _normalize_activity(payload.get("name"))
+                    if act:
+                        summary = f"Atividade: {act}"
 
             if last_ev_type == "task_complete":
                 state = "done"
@@ -864,9 +860,7 @@ def _scan_antigravity_history(t3_providers_dir: Path, now_ts: float) -> list[dic
                     elif t in ("TOOL_CALL", "RUN_COMMAND"):
                         last_has_tools = True
 
-                if last_type == "PLANNER_RESPONSE" and not last_has_tools and age_ms > 10_000:
-                    state = "done"
-                elif age_ms > 60_000:
+                if last_type == "PLANNER_RESPONSE" and not last_has_tools and age_ms > 10_000 or age_ms > 60_000:
                     state = "done"
 
                 if state == "working":
