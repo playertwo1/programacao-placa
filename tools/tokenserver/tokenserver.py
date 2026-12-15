@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+import contextlib
+from datetime import UTC, datetime
 import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -113,7 +114,7 @@ def _epoch_to_seconds(value: object) -> float | None:
         except ValueError:
             return None
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
+            dt = dt.replace(tzinfo=UTC)
         return dt.timestamp()
     return None
 
@@ -442,11 +443,11 @@ def build_usage_payload(tokens: dict) -> dict[str, object]:
         if key not in tokens:
             continue
         val = tokens[key]
-        if val is None or isinstance(val, bool):
-            clean[key] = val
-        elif isinstance(val, int):
-            clean[key] = val
-        elif isinstance(val, float) and math.isfinite(val):
+        if (
+            val is None
+            or isinstance(val, (bool, int))
+            or (isinstance(val, float) and math.isfinite(val))
+        ):
             clean[key] = val
     return clean
 
@@ -533,10 +534,6 @@ def _default_pairing_key_candidates() -> list[tuple[str, Path]]:
     if local_app_data:
         candidates.append(("app_data", Path(local_app_data) / "ProgramacaoPlaca" / "pairing.json"))
     return candidates
-
-
-def _default_pairing_key_paths() -> list[Path]:
-    return [path for _, path in _default_pairing_key_candidates()]
 
 
 def _resolve_pairing_key_with_source(key_file: Path | None = None) -> tuple[str, str]:
@@ -850,7 +847,7 @@ def make_handler(
 
         def _log_auth_rejection(self, status: int, route: str, reason: str) -> None:
             # Redacted auth audit line: never print keys, HMACs, headers, or request bodies.
-            ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             print(
                 f"[{ts}] auth rejected status={status} route={route} reason={reason}",
                 file=sys.stderr,
@@ -1352,7 +1349,7 @@ def run_self_test() -> int:
         print("5) /api/agent-status v2 scanner OK")
 
         # 6) OpenUsage SnapshotV1 parser test (multi-account best margin + Antigravity)
-        future_iso = datetime.fromtimestamp(now_s + 3600, tz=timezone.utc).isoformat()
+        future_iso = datetime.fromtimestamp(now_s + 3600, tz=UTC).isoformat()
         snap_v1 = {
             "schemaVersion": 1,
             "accounts": [
@@ -1801,10 +1798,8 @@ def start_openusage_probe(
 
     def _loop() -> None:
         while not stop_event.is_set():
-            try:
+            with contextlib.suppress(Exception):
                 probe_fn()
-            except Exception:
-                pass
             if stop_event.wait(interval_sec):
                 break
 

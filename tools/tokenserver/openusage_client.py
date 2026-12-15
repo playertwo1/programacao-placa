@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path
@@ -125,7 +125,7 @@ def _parse_iso_ts(value: Any) -> float | None:
     try:
         dt = datetime.fromisoformat(s)
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
+            dt = dt.replace(tzinfo=UTC)
         return dt.timestamp()
     except ValueError:
         return None

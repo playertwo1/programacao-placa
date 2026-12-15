@@ -6,7 +6,6 @@ para alimentar o endpoint GET /api/agent-status (contrato v2) da placa ESP32-S3.
 from __future__ import annotations
 
 import json
-import os
 import re
 import threading
 import time
@@ -172,9 +171,12 @@ def _scan_claude(claude_projects_dir: Path, now_ts: float) -> list[dict[str, Any
                     has_tool = isinstance(content, list) and any(
                         isinstance(x, dict) and x.get("type") == "tool_use" for x in content
                     )
-                    if stop_reason == "end_turn" and not has_tool and age_ms > 5_000:
-                        state = "done"
-                    elif not has_tool and stop_reason is not None and stop_reason != "tool_use" and age_ms > 5_000:
+                    if (
+                        not has_tool
+                        and stop_reason is not None
+                        and stop_reason != "tool_use"
+                        and age_ms > 5_000
+                    ):
                         state = "done"
 
             if age_ms > 90_000 and state == "working":
@@ -283,9 +285,11 @@ def _scan_codex(codex_sessions_dir: Path, now_ts: float) -> list[dict[str, Any]]
                         activity = "bash"
                     elif ptype == "patch_apply_begin":
                         activity = "edit"
-                elif obj.get("type") == "response_item":
-                    if payload.get("type") == "function_call":
-                        activity = _normalize_activity(payload.get("name"))
+                elif (
+                    obj.get("type") == "response_item"
+                    and payload.get("type") == "function_call"
+                ):
+                    activity = _normalize_activity(payload.get("name"))
 
             if last_ev_type == "task_complete":
                 state = "done"
@@ -383,9 +387,9 @@ def _scan_antigravity(t3_providers_dir: Path, now_ts: float) -> list[dict[str, A
                         last_has_tools = True
                         activity = _normalize_activity(obj.get("name") or t)
 
-                if last_type == "PLANNER_RESPONSE" and not last_has_tools and age_ms > 10_000:
-                    state = "done"
-                elif age_ms > 60_000:
+                if (
+                    last_type == "PLANNER_RESPONSE" and not last_has_tools and age_ms > 10_000
+                ) or age_ms > 60_000:
                     state = "done"
 
                 jobs.append(
