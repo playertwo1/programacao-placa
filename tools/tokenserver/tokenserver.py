@@ -81,6 +81,8 @@ ALLOWED_USAGE_KEYS = (
 
 _claude_cache_lock = threading.Lock()
 _claude_cache: dict[str, object] = {"ts": 0.0, "ttl": 0.0, "data": None}
+_claude_refresh_in_flight = False
+_claude_refresh_done_event: threading.Event | None = None
 
 
 def _clean_pct(value: object) -> int | float | None:
@@ -315,57 +317,140 @@ def _parse_claude_usage(payload: dict, now_ts: float) -> dict[str, object]:
     }
 
 
+def _fetch_claude_quota(
+    credentials_path: Path | None,
+    now_ts: float,
+) -> tuple[dict[str, object], float]:
+    """Perform a single synchronous Claude OAuth usage fetch."""
+    cred_path = default_claude_credentials_path() if credentials_path is None else Path(credentials_path)
+    token = _extract_claude_access_token(cred_path)
+    if not token:
+        return _empty_claude_quota(), float(CLAUDE_CACHE_TTL_SEC)
+
+    req = urllib.request.Request(
+        ANTHROPIC_USAGE_URL,
+        method="GET",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "anthropic-beta": ANTHROPIC_BETA_HEADER,
+            "Accept": "application/json",
+            "User-Agent": "tokenserver/1.0",
+        },
+    )
+    # Clear token reference as soon as request is built.
+    del token
+    try:
+        with urllib.request.urlopen(req, timeout=CLAUDE_HTTP_TIMEOUT_SEC) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        parsed = json.loads(raw)
+        result = _parse_claude_usage(parsed, now_ts)
+        ttl = float(CLAUDE_ERROR_CACHE_TTL_SEC if result.get("claudeStale") else CLAUDE_CACHE_TTL_SEC)
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, json.JSONDecodeError):
+        result = _empty_claude_quota()
+        ttl = float(CLAUDE_ERROR_CACHE_TTL_SEC)
+    return result, ttl
+
+
+def _complete_claude_refresh(
+    done_event: threading.Event,
+    result: dict[str, object] | None,
+    ttl: float | None,
+    ts: float,
+) -> None:
+    global _claude_refresh_in_flight, _claude_refresh_done_event
+    with _claude_cache_lock:
+        if result is not None and ttl is not None:
+            _claude_cache["ts"] = ts
+            _claude_cache["ttl"] = ttl
+            _claude_cache["data"] = dict(result)
+        _claude_refresh_in_flight = False
+        if _claude_refresh_done_event is done_event:
+            _claude_refresh_done_event = None
+        done_event.set()
+
+
 def read_claude_quota(
     credentials_path: Path | None = None,
     now: float | None = None,
     use_cache: bool = True,
+    allow_blocking: bool = True,
 ) -> dict[str, object]:
-    """Fetch Claude OAuth usage keeping credentials strictly in memory (240s cache)."""
+    """Fetch Claude OAuth usage keeping credentials strictly in memory (240s single-flight cache)."""
+    global _claude_refresh_in_flight, _claude_refresh_done_event
     now_ts = time.time() if now is None else float(now)
+    wait_event: threading.Event | None = None
+    done_event: threading.Event | None = None
+    start_bg = False
 
-    if use_cache:
+    with _claude_cache_lock:
+        cached_data = _claude_cache.get("data")
+        cached_ts = float(_claude_cache.get("ts") or 0.0)
+        cached_ttl = float(_claude_cache.get("ttl") or 0.0)
+        if use_cache and isinstance(cached_data, dict) and (now_ts - cached_ts) < cached_ttl:
+            return dict(cached_data)
+
+        if use_cache and not allow_blocking:
+            if isinstance(cached_data, dict):
+                snapshot = dict(cached_data)
+                snapshot["claudeStale"] = True
+            else:
+                snapshot = _empty_claude_quota()
+            if not _claude_refresh_in_flight:
+                _claude_refresh_in_flight = True
+                done_event = threading.Event()
+                _claude_refresh_done_event = done_event
+                start_bg = True
+        else:
+            snapshot = None
+            if _claude_refresh_in_flight and _claude_refresh_done_event is not None:
+                wait_event = _claude_refresh_done_event
+            else:
+                _claude_refresh_in_flight = True
+                done_event = threading.Event()
+                _claude_refresh_done_event = done_event
+
+    if use_cache and not allow_blocking:
+        if start_bg and done_event is not None:
+            def _bg_worker(ev: threading.Event) -> None:
+                result_res: dict[str, object] | None = None
+                ttl_res: float | None = None
+                try:
+                    result_res, ttl_res = _fetch_claude_quota(credentials_path, now_ts)
+                except Exception:
+                    pass
+                finally:
+                    ts_val = time.time() if now is None else now_ts
+                    _complete_claude_refresh(ev, result_res, ttl_res, ts_val)
+
+            try:
+                thread = threading.Thread(
+                    target=_bg_worker,
+                    args=(done_event,),
+                    name="claude-quota-refresh",
+                    daemon=True,
+                )
+                thread.start()
+            except Exception:
+                _complete_claude_refresh(done_event, None, None, now_ts)
+        assert snapshot is not None
+        return snapshot
+
+    if wait_event is not None:
+        wait_event.wait()
         with _claude_cache_lock:
             cached_data = _claude_cache.get("data")
-            cached_ts = float(_claude_cache.get("ts") or 0.0)
-            cached_ttl = float(_claude_cache.get("ttl") or 0.0)
-            if isinstance(cached_data, dict) and (now_ts - cached_ts) < cached_ttl:
-                return dict(cached_data)
+            return dict(cached_data) if isinstance(cached_data, dict) else _empty_claude_quota()
 
-    cred_path = default_claude_credentials_path() if credentials_path is None else Path(credentials_path)
-    token = _extract_claude_access_token(cred_path)
-    if not token:
-        result = _empty_claude_quota()
-        ttl = CLAUDE_CACHE_TTL_SEC
-    else:
-        req = urllib.request.Request(
-            ANTHROPIC_USAGE_URL,
-            method="GET",
-            headers={
-                "Authorization": f"Bearer {token}",
-                "anthropic-beta": ANTHROPIC_BETA_HEADER,
-                "Accept": "application/json",
-                "User-Agent": "tokenserver/1.0",
-            },
-        )
-        # Clear token reference as soon as request is built.
-        del token
-        try:
-            with urllib.request.urlopen(req, timeout=CLAUDE_HTTP_TIMEOUT_SEC) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
-            parsed = json.loads(raw)
-            result = _parse_claude_usage(parsed, now_ts)
-            ttl = CLAUDE_ERROR_CACHE_TTL_SEC if result.get("claudeStale") else CLAUDE_CACHE_TTL_SEC
-        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, json.JSONDecodeError):
-            result = _empty_claude_quota()
-            ttl = CLAUDE_ERROR_CACHE_TTL_SEC
+    assert done_event is not None
+    result_res: dict[str, object] | None = None
+    ttl_res: float | None = None
+    try:
+        result_res, ttl_res = _fetch_claude_quota(credentials_path, now_ts)
+    finally:
+        ts_val = time.time() if now is None else now_ts
+        _complete_claude_refresh(done_event, result_res, ttl_res, ts_val)
 
-    if use_cache:
-        with _claude_cache_lock:
-            _claude_cache["ts"] = now_ts
-            _claude_cache["ttl"] = ttl
-            _claude_cache["data"] = dict(result)
-
-    return result
+    return dict(result_res) if isinstance(result_res, dict) else _empty_claude_quota()
 
 
 def read_tokens(
@@ -374,16 +459,35 @@ def read_tokens(
     now: float | None = None,
     use_claude_cache: bool = True,
     use_openusage: bool = True,
+    allow_blocking: bool = False,
 ) -> dict[str, object]:
     """Return VibePulse-compatible token usage snapshot (with local OpenUsage integration)."""
     now_ts = time.time() if now is None else float(now)
-    ou = read_openusage_quotas(now=now_ts, use_cache=use_claude_cache) if use_openusage else {}
-
-    claude = read_claude_quota(
-        credentials_path=credentials_path,
-        now=now_ts,
-        use_cache=use_claude_cache,
+    effective_blocking = True if not use_claude_cache else allow_blocking
+    ou = (
+        read_openusage_quotas(
+            now=now_ts,
+            use_cache=use_claude_cache,
+            allow_blocking=effective_blocking,
+        )
+        if use_openusage
+        else {}
     )
+
+    ou_has_fresh_claude = bool(
+        ou
+        and (ou.get("claudeSessionPct") is not None or ou.get("claudeWeekPct") is not None)
+        and not ou.get("claudeStale")
+    )
+    if ou_has_fresh_claude:
+        claude = _empty_claude_quota()
+    else:
+        claude = read_claude_quota(
+            credentials_path=credentials_path,
+            now=now_ts,
+            use_cache=use_claude_cache,
+            allow_blocking=effective_blocking,
+        )
     codex = read_codex_quota(sessions_dir=sessions_dir, now=now_ts)
 
     merged: dict[str, object] = {
@@ -1092,7 +1196,11 @@ def publish_relay_once(
         return False
 
     payload = build_usage_payload(
-        read_tokens(sessions_dir=sessions_dir, credentials_path=credentials_path)
+        read_tokens(
+            sessions_dir=sessions_dir,
+            credentials_path=credentials_path,
+            allow_blocking=True,
+        )
     )
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = {
@@ -1757,6 +1865,215 @@ def run_self_test() -> int:
             lan_server.shutdown()
             lan_server.server_close()
 
+        # 11) Non-blocking /api/tokens, single-flight caching, OpenUsage skip & blocking relay publish
+        import openusage_client as _ou_mod
+
+        def _wait_in_flight(timeout: float = 3.0) -> None:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if not _ou_mod._refresh_in_flight and not _claude_refresh_in_flight:
+                    return
+                time.sleep(0.01)
+
+        def _clear_quota_caches() -> None:
+            with _ou_mod._cache_lock:
+                _ou_mod._cache_state["ts"] = 0.0
+                _ou_mod._cache_state["ttl"] = 0.0
+                _ou_mod._cache_state["quotas"] = None
+                _ou_mod._cache_state["status"] = {"connected": False, "accounts": 0, "error": "not_checked"}
+            with _claude_cache_lock:
+                _claude_cache["ts"] = 0.0
+                _claude_cache["ttl"] = 0.0
+                _claude_cache["data"] = None
+
+        _wait_in_flight()
+
+        class _MockResp:
+            def __init__(self, payload: dict) -> None:
+                self._raw = json.dumps(payload).encode("utf-8")
+                self.status = 200
+
+            def read(self, n: int = -1) -> bytes:
+                return self._raw if n < 0 else self._raw[:n]
+
+            def __enter__(self) -> "_MockResp":
+                return self
+
+            def __exit__(self, *args) -> None:
+                return None
+
+        nb_cred = tmp / "claude_creds_nonblocking.json"
+        nb_cred.write_text(
+            json.dumps({"claudeAiOauth": {"accessToken": "synthetic-test-token"}}),
+            encoding="utf-8",
+        )
+        orig_ou_urlopen = _ou_mod.urllib.request.urlopen
+        orig_ts_urlopen = urllib.request.urlopen
+        orig_ou_cred = _ou_mod._read_windows_credential
+
+        call_counts = {"openusage": 0, "anthropic": 0, "relay": 0}
+        count_lock = threading.Lock()
+        relay_captured: dict[str, object] = {}
+        mock_cfg = {"ou_delay": 0.0, "ou_empty": False, "cl_delay": 0.25}
+
+        def _mock_urlopen(req, timeout=None):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if "/companion/v1/snapshot" in url:
+                with count_lock:
+                    call_counts["openusage"] += 1
+                if mock_cfg["ou_delay"] > 0:
+                    time.sleep(mock_cfg["ou_delay"])
+                if mock_cfg["ou_empty"]:
+                    return _MockResp({"schemaVersion": 1, "accounts": []})
+                fut = datetime.fromtimestamp(time.time() + 3600, tz=timezone.utc).isoformat()
+                return _MockResp(
+                    {
+                        "schemaVersion": 1,
+                        "accounts": [
+                            {
+                                "accountId": "acc-ou-1",
+                                "provider": "claude",
+                                "limits": [
+                                    {"metricId": "session", "usedPercent": 19.0, "resetsAt": fut, "status": "ok"},
+                                    {"metricId": "weekly", "usedPercent": 38.0, "resetsAt": fut, "status": "ok"},
+                                ],
+                            }
+                        ],
+                    }
+                )
+            if "api.anthropic.com" in url:
+                with count_lock:
+                    call_counts["anthropic"] += 1
+                if mock_cfg["cl_delay"] > 0:
+                    time.sleep(mock_cfg["cl_delay"])
+                fut = datetime.fromtimestamp(time.time() + 3600, tz=timezone.utc).isoformat()
+                return _MockResp(
+                    {
+                        "five_hour": {"utilization": 42.0, "resets_at": fut},
+                        "seven_day": {"utilization": 77.0, "resets_at": fut},
+                    }
+                )
+            if "/v1/usage" in url:
+                with count_lock:
+                    call_counts["relay"] += 1
+                body_bytes = req.data if hasattr(req, "data") and req.data else b"{}"
+                relay_captured.clear()
+                relay_captured.update(json.loads(body_bytes.decode("utf-8")))
+                return _MockResp({"ok": True})
+            return orig_ts_urlopen(req, timeout=timeout)
+
+        try:
+            _ou_mod.urllib.request.urlopen = _mock_urlopen
+            urllib.request.urlopen = _mock_urlopen
+            _ou_mod._read_windows_credential = lambda target=_ou_mod.CRED_TARGET: "synthetic-ou-token"
+
+            assert _ou_mod.CACHE_TTL_ERR_SEC == 30.0, _ou_mod.CACHE_TTL_ERR_SEC
+
+            # 11a) Fresh OpenUsage skips Anthropic calls completely
+            _clear_quota_caches()
+            call_counts["openusage"] = call_counts["anthropic"] = 0
+            now_nb = time.time()
+            with _ou_mod._cache_lock:
+                _ou_mod._cache_state["ts"] = now_nb
+                _ou_mod._cache_state["ttl"] = _ou_mod.CACHE_TTL_OK_SEC
+                _ou_mod._cache_state["quotas"] = {
+                    "claudeSessionPct": 19,
+                    "claudeSessionResetMin": 60,
+                    "claudeWeekPct": 38,
+                    "claudeWeekResetMin": 120,
+                    "claudeStale": False,
+                }
+            t_start = time.perf_counter()
+            tok_fresh_ou = read_tokens(
+                sessions_dir=tmp / "codex_sessions",
+                credentials_path=nb_cred,
+                now=now_nb + 1.0,
+            )
+            dt_fresh_ou = time.perf_counter() - t_start
+            _wait_in_flight()
+            assert dt_fresh_ou < 0.1, f"Expected fast return with fresh OpenUsage, took {dt_fresh_ou:.3f}s"
+            assert call_counts["anthropic"] == 0, f"Expected 0 Anthropic calls, got {call_counts['anthropic']}"
+            assert tok_fresh_ou["claudeSessionPct"] == 19 and tok_fresh_ou["claudeStale"] is False, tok_fresh_ou
+
+            # 11b) Expired caches return immediately without blocking GET /api/tokens
+            _clear_quota_caches()
+            call_counts["openusage"] = call_counts["anthropic"] = 0
+            mock_cfg.update({"ou_delay": 0.3, "ou_empty": True, "cl_delay": 0.3})
+            with _claude_cache_lock:
+                _claude_cache["ts"] = time.time() - 600.0
+                _claude_cache["ttl"] = float(CLAUDE_CACHE_TTL_SEC)
+                _claude_cache["data"] = {
+                    "claudeSessionPct": 11,
+                    "claudeSessionResetMin": 30,
+                    "claudeWeekPct": 22,
+                    "claudeWeekResetMin": 90,
+                    "claudeStale": False,
+                }
+            nb_state = AgentState()
+            nb_server = ThreadingHTTPServer(
+                ("127.0.0.1", 0),
+                make_handler(nb_state, sessions_dir=tmp / "codex_sessions", credentials_path=nb_cred),
+            )
+            nb_port = nb_server.server_address[1]
+            nb_thread = threading.Thread(target=nb_server.serve_forever, daemon=True)
+            nb_thread.start()
+            try:
+                t_start = time.perf_counter()
+                with orig_ts_urlopen(f"http://127.0.0.1:{nb_port}/api/tokens", timeout=2.0) as resp:
+                    nb_status = resp.status
+                    nb_body = json.loads(resp.read().decode("utf-8"))
+                dt_nb_http = time.perf_counter() - t_start
+                assert nb_status == 200, nb_status
+                assert dt_nb_http < 0.15, f"GET /api/tokens blocked for {dt_nb_http:.3f}s"
+                assert nb_body["claudeSessionPct"] == 11 and nb_body["claudeStale"] is True, nb_body
+                _wait_in_flight()
+                # Cache should now hold the background-refreshed Claude reading
+                with orig_ts_urlopen(f"http://127.0.0.1:{nb_port}/api/tokens", timeout=2.0) as resp:
+                    nb_body2 = json.loads(resp.read().decode("utf-8"))
+                assert nb_body2["claudeSessionPct"] == 42 and nb_body2["claudeStale"] is False, nb_body2
+            finally:
+                nb_server.shutdown()
+                nb_server.server_close()
+
+            # 11c) Concurrent cache misses trigger at most one upstream call per provider
+            _clear_quota_caches()
+            call_counts["openusage"] = call_counts["anthropic"] = 0
+            mock_cfg.update({"ou_delay": 0.2, "ou_empty": True, "cl_delay": 0.2})
+            conc_threads = [
+                threading.Thread(
+                    target=read_tokens,
+                    kwargs={"sessions_dir": tmp / "codex_sessions", "credentials_path": nb_cred},
+                )
+                for _ in range(5)
+            ]
+            for th in conc_threads:
+                th.start()
+            for th in conc_threads:
+                th.join()
+            _wait_in_flight()
+            assert call_counts["openusage"] == 1, f"Expected 1 OpenUsage call, got {call_counts['openusage']}"
+            assert call_counts["anthropic"] == 1, f"Expected 1 Anthropic call, got {call_counts['anthropic']}"
+
+            # 11d) publish_relay_once still performs a blocking read for fresh upstream data
+            _clear_quota_caches()
+            call_counts["openusage"] = call_counts["anthropic"] = call_counts["relay"] = 0
+            mock_cfg.update({"ou_delay": 0.05, "ou_empty": True, "cl_delay": 0.15})
+            relay_ok = publish_relay_once(
+                relay_url="http://127.0.0.1:19999",
+                sessions_dir=tmp / "codex_sessions",
+                credentials_path=nb_cred,
+            )
+            assert relay_ok is True, "Expected publish_relay_once to succeed"
+            assert call_counts["relay"] == 1, call_counts
+            assert relay_captured.get("claudeSessionPct") == 42 and relay_captured.get("claudeWeekPct") == 77, relay_captured
+            print("11) Non-blocking /api/tokens, single-flight caching & blocking relay publish OK")
+        finally:
+            _wait_in_flight()
+            _ou_mod.urllib.request.urlopen = orig_ou_urlopen
+            urllib.request.urlopen = orig_ts_urlopen
+            _ou_mod._read_windows_credential = orig_ou_cred
+            _clear_quota_caches()
+
     print("SELF-TEST OK")
     return 0
 
@@ -1795,14 +2112,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def start_openusage_probe(
     stop_event: threading.Event,
     interval_sec: float = OPENUSAGE_PROBE_INTERVAL_SEC,
-    probe_fn=read_openusage_quotas,
+    probe_fn=None,
 ) -> threading.Thread:
     """Start a background daemon thread to probe OpenUsage on startup and periodically."""
+    runner = (lambda: read_openusage_quotas(use_cache=False)) if probe_fn is None else probe_fn
 
     def _loop() -> None:
         while not stop_event.is_set():
             try:
-                probe_fn()
+                runner()
             except Exception:
                 pass
             if stop_event.wait(interval_sec):
