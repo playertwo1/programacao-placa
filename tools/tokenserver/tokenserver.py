@@ -2215,6 +2215,7 @@ def run_self_test() -> int:
                 "configured": True,
                 "source": "local_state",
                 "shadowed_sources": [],
+                "key_hint": PairingKeyStore._format_key_hint(legacy_key),
             }, pstore.get_status()
 
             # 7b) Hot reload when app_data is created -> app_data precedes local_state
@@ -2226,6 +2227,7 @@ def run_self_test() -> int:
                 "configured": True,
                 "source": "app_data",
                 "shadowed_sources": ["local_state"],
+                "key_hint": PairingKeyStore._format_key_hint(tray_key),
             }, st_appdata
             # Never leak key material in status
             assert tray_key not in json.dumps(st_appdata) and legacy_key not in json.dumps(st_appdata)
@@ -2237,6 +2239,7 @@ def run_self_test() -> int:
                 "configured": True,
                 "source": "local_state",
                 "shadowed_sources": [],
+                "key_hint": PairingKeyStore._format_key_hint(legacy_key),
             }, pstore.get_status()
 
             # Restore app_data for override checks
@@ -2251,6 +2254,7 @@ def run_self_test() -> int:
                 "configured": True,
                 "source": "env_file",
                 "shadowed_sources": ["app_data", "local_state"],
+                "key_hint": PairingKeyStore._format_key_hint(env_file_key),
             }, pstore.get_status()
 
             # 7e) --pairing-key-file (cli_file) overrides env_file, app_data & local_state
@@ -2265,6 +2269,7 @@ def run_self_test() -> int:
                 "configured": True,
                 "source": "cli_file",
                 "shadowed_sources": ["env_file", "app_data", "local_state"],
+                "key_hint": PairingKeyStore._format_key_hint(cli_file_key),
             }, cli_store.get_status()
 
             # 7f) TOKENSERVER_PAIRING_KEY (env) overrides everything
@@ -2275,6 +2280,7 @@ def run_self_test() -> int:
                 "configured": True,
                 "source": "env",
                 "shadowed_sources": ["cli_file", "env_file", "app_data", "local_state"],
+                "key_hint": PairingKeyStore._format_key_hint(env_direct_key),
             }, st_env
             assert env_direct_key not in json.dumps(st_env)
 
@@ -2302,6 +2308,7 @@ def run_self_test() -> int:
                     "configured": True,
                     "source": "local_state",
                     "shadowed_sources": [],
+                    "key_hint": PairingKeyStore._format_key_hint(legacy_key),
                 }, (st, ping_legacy)
 
                 # Save tray key (app_data) without restarting server
@@ -2311,6 +2318,7 @@ def run_self_test() -> int:
                     "configured": True,
                     "source": "app_data",
                     "shadowed_sources": ["local_state"],
+                    "key_hint": PairingKeyStore._format_key_hint(tray_key),
                 }, (st, ping_tray)
 
                 # Create pending event and verify stale legacy_key is rejected (401) while tray_key succeeds (200)
