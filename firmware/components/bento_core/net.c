@@ -365,6 +365,23 @@ bool net_ap_start(const char *ap_ssid, const char *ap_pass)
         esp_wifi_set_mode(WIFI_MODE_STA);
         return false;
     }
+    // RFC 8910 (DHCP Option 114): informa o URI do portal cativo para iOS e Android abrirem automaticamente.
+    static const char captive_uri[] = "http://192.168.4.1/";
+    esp_err_t dhcps_err = esp_netif_dhcps_stop(s_ap_netif);
+    if (dhcps_err == ESP_OK || dhcps_err == ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED) {
+        esp_err_t opt_err = esp_netif_dhcps_option(
+            s_ap_netif, ESP_NETIF_OP_SET, ESP_NETIF_CAPTIVEPORTAL_URI,
+            (void *)captive_uri, strlen(captive_uri));
+        if (opt_err != ESP_OK) {
+            ESP_LOGW(TAG, "falha ao definir DHCP Option 114 (%s)", esp_err_to_name(opt_err));
+        }
+        esp_err_t start_err = esp_netif_dhcps_start(s_ap_netif);
+        if (start_err != ESP_OK && start_err != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED) {
+            ESP_LOGW(TAG, "falha ao reiniciar DHCPS (%s)", esp_err_to_name(start_err));
+        }
+    } else {
+        ESP_LOGW(TAG, "falha ao pausar DHCPS para Option 114 (%s)", esp_err_to_name(dhcps_err));
+    }
     s_ap_active = true;
     ESP_LOGI(TAG, "rede própria ligada: \"%s\" canal %d (192.168.4.1)", name, ap.ap.channel);
     return true;

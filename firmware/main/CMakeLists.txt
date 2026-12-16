@@ -10,7 +10,7 @@ idf_component_register(
     INCLUDE_DIRS "."
     REQUIRES bento_core
     PRIV_REQUIRES nvs_flash esp_wifi esp_netif esp_event esp_driver_i2c
-                  esp_driver_usb_serial_jtag esp_hal_usb esp_hw_support soc
+                  esp_driver_usb_serial_jtag esp_hal_usb esp_hw_support soc lwip
                   fatfs wear_levelling sdmmc esp_http_client esp_http_server esp-tls mbedtls esp_timer mqtt esp_app_format espressif__zlib)
 
 # O LVGL (outro componente) chama o alocador definido em lv_mem_psram.c; sem -u o linker

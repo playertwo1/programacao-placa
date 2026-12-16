@@ -59,8 +59,8 @@ O app verifica a resposta do servidor periodicamente e reinicia o processo se el
 
 ## Configurar a placa
 
-1. Abra o portal de configuração da placa. Quando o ponto de acesso de configuração estiver ativo, acesse `http://192.168.4.1` em um dispositivo conectado a ele.
-2. Configure o Wi-Fi da placa para a mesma rede local do PC.
+1. Abra o portal de configuração da placa e conecte o celular à rede `Programacao-Placa` (pelo QR code ou senha exibidos na tela). O portal cativo abre automaticamente; se o navegador não abrir sozinho, acesse `http://192.168.4.1` como alternativa.
+2. Escolha a mesma rede Wi-Fi local do PC na lista de redes próximas (ou use **Outra rede** para SSID oculto) e informe a senha e o código de 6 dígitos mostrado na tela da placa.
 3. Preencha os dois campos do PC com o endereço LAN dele:
 
    | Campo no portal | Valor |

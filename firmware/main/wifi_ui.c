@@ -419,7 +419,7 @@ static void on_portal_open(lv_event_t *e)
     lv_obj_align(c, LV_ALIGN_TOP_MID, 0, 334);
     memset(t, 0, sizeof(t));
 
-    lv_obj_t *a = ui_label(s_panel, &font_inter_20, COL_MUTED, "Abra 192.168.4.1");
+    lv_obj_t *a = ui_label(s_panel, &font_inter_20, COL_MUTED, "O portal abre sozinho (ou 192.168.4.1)");
     lv_obj_align(a, LV_ALIGN_TOP_MID, 0, 378);
     char sta_ip[16] = "";
     net_ip(sta_ip, sizeof(sta_ip));
