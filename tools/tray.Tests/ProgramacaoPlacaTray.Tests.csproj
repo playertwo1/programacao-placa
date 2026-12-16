@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework Condition="'$(TargetFramework)' == '' and $([MSBuild]::IsOSPlatform('Windows'))">net10.0-windows</TargetFramework>
+    <TargetFramework Condition="'$(TargetFramework)' == '' and !$([MSBuild]::IsOSPlatform('Windows'))">net10.0</TargetFramework>
+    <UseWindowsForms Condition="$(TargetFramework.EndsWith('-windows'))">true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="$(TargetFramework.EndsWith('-windows'))">
+    <DefineConstants>$(DefineConstants);WINDOWS_FORMS_TESTS</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.13.0" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.0.2" />
+  </ItemGroup>
+
+  <ItemGroup Condition="$(TargetFramework.EndsWith('-windows'))">
+    <ProjectReference Include="..\tray\ProgramacaoPlacaTray.csproj" />
+  </ItemGroup>
+
+  <ItemGroup Condition="!$(TargetFramework.EndsWith('-windows'))">
+    <Compile Include="..\tray\PairingHelpers.cs" Link="PairingHelpers.cs" />
+    <Compile Include="..\tray\TrayLogic.cs" Link="TrayLogic.cs" />
+  </ItemGroup>
+</Project>

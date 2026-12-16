@@ -31,6 +31,7 @@ static void build_home_view(void);
 static void build_list_view(bool rescan);
 static void build_password_view(void);
 static void build_connecting_view(void);
+static void on_portal_open(lv_event_t *e);
 static void nav_voltar(void);
 
 static void stop_poll(void)
@@ -121,13 +122,6 @@ static void on_retry_connect(lv_event_t *e)
     }
 }
 
-static void on_other_network(lv_event_t *e)
-{
-    (void)e;
-    if (nav_gesture_consumed()) return;
-    build_list_view(false);
-}
-
 static void build_connect_failed_view(void)
 {
     stop_poll();
@@ -152,10 +146,10 @@ static void build_connect_failed_view(void)
     lv_obj_set_pos(msg, 60, 198);
 
     ui_button(s_panel, 432, 80, 14, COL_SURFACE, COL_DIVIDER, 1, &font_inter_24, COL_IVORY,
-              "Tentar de novo", on_retry_connect, NULL);
+              s_chosen_secure ? "Tentar senha" : "Tentar de novo", on_retry_connect, NULL);
     lv_obj_set_pos(lv_obj_get_child(s_panel, -1), 24, 292);
-    ui_button(s_panel, 432, 80, 14, COL_SURFACE, COL_DIVIDER, 1, &font_inter_24, COL_IVORY,
-              "Outra rede", on_other_network, NULL);
+    ui_button(s_panel, 432, 80, 14, COL_SURFACE, COL_DIVIDER, 1, &font_inter_24, COL_AMBER,
+              "Configurar pelo celular", on_portal_open, NULL);
     lv_obj_set_pos(lv_obj_get_child(s_panel, -1), 24, 376);
 }
 

@@ -50,7 +50,7 @@ static void conexoes(char *broker, size_t nb, char *titulo, size_t nt, char *det
     bool on = tem && uso.online;
     strlcpy(titulo, on ? "Lumen online" : "Lumen offline", nt);
     if (!on) strlcpy(detalhe, tem && uso.has_data ? "Sem dados recentes" : "Sem dados do Lumen", nd);
-    else snprintf(detalhe, nd, "Origem dos dados · %s", uso.via_mqtt ? "Broker" : (uso.via_relay ? "LAN" : "Local"));
+    else snprintf(detalhe, nd, "Origem dos dados · %s", uso.via_mqtt ? "Broker" : (uso.via_relay ? "Relay" : "LAN"));
 
     if (st.last_error[0] && !st.connected) snprintf(msgs, nm, "%.46s", st.last_error);
     else snprintf(msgs, nm, "%lu recebidas · %lu enviadas", (unsigned long)st.rx, (unsigned long)st.tx);
@@ -113,7 +113,7 @@ static void saude_linhas(char *sub, size_t ns, char t[3][48], char d[3][96], uin
     } else {
         snprintf(t[1], 48, "Wi-Fi · Desconectado");
         cor_t[1] = COL_AMBER;
-        snprintf(d[1], 96, "Abra Redes Wi-Fi para conectar");
+        snprintf(d[1], 96, "Toque para conectar ao Wi-Fi");
     }
 
     // Linha 3: Lumen / MQTT

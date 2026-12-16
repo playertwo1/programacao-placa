@@ -12,11 +12,6 @@ extern "C" {
 #endif
 
 typedef enum {
-    HUB_BRIDGE_ALONE = 0,
-    HUB_BRIDGE_LAN = 1,
-} hub_bridge_mode_t;
-
-typedef enum {
     HUB_RITMO_INDISPONIVEL,
     HUB_RITMO_APRENDENDO,
     HUB_RITMO_ATE_RESET,
@@ -84,18 +79,11 @@ void hub_get_urls(char *usage_url, size_t ulen,
                   char *relay_url, size_t rlen);
 bool hub_has_relay_key(void);
 
-hub_bridge_mode_t hub_bridge_mode(void);
 const char *hub_bridge_mode_label(void);
 
 bool hub_usage_snapshot(hub_usage_t *out);
 time_t hub_uso_atualizado_em(void);
 bool hub_agenda_idle(char *buf, size_t len);
-// Eventos de hoje vindos do PC (até 6). time pode vir vazio. Copia sob lock.
-typedef struct {
-    char time[16];
-    char title[64];
-} hub_agenda_ev_t;
-int hub_agenda_get(hub_agenda_ev_t *out, int max);
 // Presenca do Lumen pelo topico retido sm/<sala>/presenca/lumen (LWT). mqtt_link
 // chama isto a cada mudanca; o hub considera a fonte MQTT valida enquanto online.
 void hub_lumen_presenca(bool online);
@@ -106,8 +94,6 @@ bool hub_alert_active(void);
 bool hub_command_is_dangerous(const char *tool, const char *cmd);
 bool hub_approval_gate_allows(bool dangerous, int held_ms);
 
-lv_obj_t *hub_faixa_agentes(lv_obj_t *pai, int x, int y, int largura);
-bool hub_atualizar_faixa(lv_obj_t *faixa);
 // Ordem: Claude, Codex e Antigravity. False quando a fonte está indisponível.
 bool hub_contar_trabalhando(unsigned contagem[3]);
 #ifdef CONFIG_APP_DEV_TOOLS
@@ -127,10 +113,8 @@ void hub_usage_ui_close(void);
 bool hub_usage_ui_is_open(void);
 
 void hub_agentes_ui_open(void);
-void hub_agentes_ui_open_filtrado(int provedor);
 void hub_agentes_ui_close(void);
 void hub_agente_encerrar_ao_vivo(const char *session_id, uint8_t provedor, uint8_t resultado, const char *projeto);
-bool hub_animacao_ativa(void);
 void hub_pedido_abrir(void);
 
 void hub_agent_ui_close(void);
@@ -140,6 +124,7 @@ void hub_needs_you_preview(unsigned modo);
 #endif
 bool hub_pedido_pendente(void);
 void hub_panico(void);
+void hub_panico_progresso(int pct);
 #ifdef CONFIG_APP_DEV_TOOLS
 void hub_agent_ui_preview(bool approval, bool dangerous);
 #endif

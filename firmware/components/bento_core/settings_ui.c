@@ -325,6 +325,8 @@ static void con_voltar(void);
 static void sobre_voltar(void);
 static void troca_voltar(void);
 static void on_sd(lv_event_t *e);
+static void on_wifi(lv_event_t *e);
+static void on_pair(lv_event_t *e);
 
 // ---------- Tela (Orientação por posição do carregador e Brilho) ----------
 
@@ -530,17 +532,57 @@ static void close_con_panel(void)
 
 static void con_voltar(void) { close_con_panel(); }
 
+static void nova_linha_clicavel(lv_obj_t *p, int y, lv_obj_t **t_out, lv_obj_t **d_out, lv_event_cb_t cb)
+{
+    lv_obj_t *row = lv_obj_create(p);
+    lv_obj_remove_style_all(row);
+    lv_obj_set_size(row, 432, 68);
+    lv_obj_set_pos(row, 24, y - 4);
+    lv_obj_set_scrollable(row, false);
+    lv_obj_set_clickable(row, true);
+    lv_obj_set_style_radius(row, 10, 0);
+    lv_obj_set_style_bg_color(row, lv_color_hex(COL_SURFACE), LV_STATE_PRESSED);
+    lv_obj_set_style_bg_opa(row, LV_OPA_COVER, LV_STATE_PRESSED);
+    lv_obj_add_event_cb(row, cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *t = ui_label(row, &font_inter_24, COL_IVORY, "");
+    lv_obj_set_pos(t, 0, 4);
+    lv_obj_set_width(t, 400);
+    lv_label_set_long_mode(t, LV_LABEL_LONG_MODE_DOTS);
+
+    lv_obj_t *d = ui_label(row, &font_inter_20, COL_MUTED, "");
+    lv_obj_set_pos(d, 0, 34);
+    lv_obj_set_width(d, 400);
+    lv_label_set_long_mode(d, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_height(d, lv_font_get_line_height(&font_inter_20));
+
+    lv_obj_t *ch = ui_label(row, &font_inter_20, COL_MUTED, LV_SYMBOL_RIGHT);
+    lv_obj_align(ch, LV_ALIGN_RIGHT_MID, -4, 0);
+
+    ui_divider(p, 24, y + 70, 432);
+    if (t_out) *t_out = t;
+    if (d_out) *d_out = d;
+}
+
 static void open_con_panel(void)
 {
     close_con_panel();
     s_con_panel = nova_tela("Saúde", "", &s_con_lbl[0]);
     nova_linha(s_con_panel, 134, "", "", &s_con_lbl[1], &s_con_lbl[4]);
-    nova_linha(s_con_panel, 214, "", "", &s_con_lbl[2], &s_con_lbl[5]);
-    nova_linha(s_con_panel, 294, "", "", &s_con_lbl[3], &s_con_lbl[6]);
-    for (int i = 0; i < 3; i++) {
-        lv_obj_set_width(s_con_lbl[4 + i], 432);
-        lv_label_set_long_mode(s_con_lbl[4 + i], LV_LABEL_LONG_MODE_DOTS);
-        lv_obj_set_height(s_con_lbl[4 + i], lv_font_get_line_height(&font_inter_20));
+    if (produto()->saude) {
+        nova_linha_clicavel(s_con_panel, 214, &s_con_lbl[2], &s_con_lbl[5], on_wifi);
+        nova_linha_clicavel(s_con_panel, 294, &s_con_lbl[3], &s_con_lbl[6], on_pair);
+        lv_obj_set_width(s_con_lbl[4], 432);
+        lv_label_set_long_mode(s_con_lbl[4], LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_set_height(s_con_lbl[4], lv_font_get_line_height(&font_inter_20));
+    } else {
+        nova_linha(s_con_panel, 214, "", "", &s_con_lbl[2], &s_con_lbl[5]);
+        nova_linha(s_con_panel, 294, "", "", &s_con_lbl[3], &s_con_lbl[6]);
+        for (int i = 0; i < 3; i++) {
+            lv_obj_set_width(s_con_lbl[4 + i], 432);
+            lv_label_set_long_mode(s_con_lbl[4 + i], LV_LABEL_LONG_MODE_DOTS);
+            lv_obj_set_height(s_con_lbl[4 + i], lv_font_get_line_height(&font_inter_20));
+        }
     }
     atualizar_conexoes();
     s_con_timer = lv_timer_create(on_con_timer, 1000, NULL);

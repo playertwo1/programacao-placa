@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path
@@ -25,7 +25,7 @@ CRED_TARGET = "openusage:quota-router"
 CRED_TYPE_GENERIC = 1
 DEFAULT_BRIDGE_URL = "http://127.0.0.1:18736"
 CACHE_TTL_OK_SEC = 30.0
-CACHE_TTL_ERR_SEC = 10.0
+CACHE_TTL_ERR_SEC = 30.0
 HTTP_TIMEOUT_SEC = 2.0
 MAX_RESPONSE_BYTES = 256 * 1024
 
@@ -36,6 +36,8 @@ _cache_state: dict[str, Any] = {
     "quotas": None,
     "status": {"connected": False, "accounts": 0, "error": "not_checked"},
 }
+_refresh_in_flight = False
+_refresh_done_event: threading.Event | None = None
 
 
 def default_router_config_path() -> Path:
@@ -125,7 +127,7 @@ def _parse_iso_ts(value: Any) -> float | None:
     try:
         dt = datetime.fromisoformat(s)
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
+            dt = dt.replace(tzinfo=UTC)
         return dt.timestamp()
     except ValueError:
         return None
@@ -255,19 +257,11 @@ def get_openusage_status() -> dict[str, Any]:
         return dict(_cache_state["status"])
 
 
-def read_openusage_quotas(
-    config_path: Path | None = None,
-    now: float | None = None,
-    use_cache: bool = True,
-) -> dict[str, Any]:
-    """Consulta a ponte local do OpenUsage (loopback) com cache curto."""
-    now_ts = time.time() if now is None else float(now)
-    if use_cache:
-        with _cache_lock:
-            if (now_ts - float(_cache_state["ts"])) < float(_cache_state["ttl"]):
-                cached = _cache_state["quotas"]
-                return dict(cached) if isinstance(cached, dict) else {}
-
+def _fetch_openusage_quotas(
+    config_path: Path | None,
+    now_ts: float,
+) -> tuple[dict[str, Any], dict[str, Any], float]:
+    """Perform a single synchronous fetch from the local OpenUsage bridge."""
     base_url = _read_bridge_url(config_path)
     token = _read_windows_credential(CRED_TARGET)
     if not token:
@@ -307,11 +301,102 @@ def read_openusage_quotas(
             quotas = {}
             ttl = CACHE_TTL_ERR_SEC
 
-    if use_cache:
-        with _cache_lock:
-            _cache_state["ts"] = now_ts
+    return quotas, status, ttl
+
+
+def _complete_openusage_refresh(
+    done_event: threading.Event,
+    quotas: dict[str, Any] | None,
+    status: dict[str, Any] | None,
+    ttl: float | None,
+    ts: float,
+) -> None:
+    global _refresh_in_flight, _refresh_done_event
+    with _cache_lock:
+        if quotas is not None and status is not None and ttl is not None:
+            _cache_state["ts"] = ts
             _cache_state["ttl"] = ttl
             _cache_state["quotas"] = dict(quotas)
             _cache_state["status"] = dict(status)
+        _refresh_in_flight = False
+        if _refresh_done_event is done_event:
+            _refresh_done_event = None
+        done_event.set()
 
-    return quotas
+
+def read_openusage_quotas(
+    config_path: Path | None = None,
+    now: float | None = None,
+    use_cache: bool = True,
+    allow_blocking: bool = True,
+) -> dict[str, Any]:
+    """Consulta a ponte local do OpenUsage (loopback) com cache curto e single-flight."""
+    global _refresh_in_flight, _refresh_done_event
+    now_ts = time.time() if now is None else float(now)
+    wait_event: threading.Event | None = None
+    done_event: threading.Event | None = None
+    start_bg = False
+
+    with _cache_lock:
+        cached = _cache_state["quotas"]
+        cached_snapshot = dict(cached) if isinstance(cached, dict) else {}
+        if use_cache and (now_ts - float(_cache_state["ts"])) < float(_cache_state["ttl"]):
+            return cached_snapshot
+
+        if use_cache and not allow_blocking:
+            if not _refresh_in_flight:
+                _refresh_in_flight = True
+                done_event = threading.Event()
+                _refresh_done_event = done_event
+                start_bg = True
+        else:
+            if _refresh_in_flight and _refresh_done_event is not None:
+                wait_event = _refresh_done_event
+            else:
+                _refresh_in_flight = True
+                done_event = threading.Event()
+                _refresh_done_event = done_event
+
+    if use_cache and not allow_blocking:
+        if start_bg and done_event is not None:
+            def _bg_worker(ev: threading.Event) -> None:
+                quotas_res: dict[str, Any] | None = None
+                status_res: dict[str, Any] | None = None
+                ttl_res: float | None = None
+                try:
+                    quotas_res, status_res, ttl_res = _fetch_openusage_quotas(config_path, now_ts)
+                except Exception:
+                    pass
+                finally:
+                    ts_val = time.time() if now is None else now_ts
+                    _complete_openusage_refresh(ev, quotas_res, status_res, ttl_res, ts_val)
+
+            try:
+                thread = threading.Thread(
+                    target=_bg_worker,
+                    args=(done_event,),
+                    name="openusage-refresh",
+                    daemon=True,
+                )
+                thread.start()
+            except Exception:
+                _complete_openusage_refresh(done_event, None, None, None, now_ts)
+        return cached_snapshot
+
+    if wait_event is not None:
+        wait_event.wait()
+        with _cache_lock:
+            cached = _cache_state["quotas"]
+            return dict(cached) if isinstance(cached, dict) else {}
+
+    assert done_event is not None
+    quotas_res: dict[str, Any] | None = None
+    status_res: dict[str, Any] | None = None
+    ttl_res: float | None = None
+    try:
+        quotas_res, status_res, ttl_res = _fetch_openusage_quotas(config_path, now_ts)
+    finally:
+        ts_val = time.time() if now is None else now_ts
+        _complete_openusage_refresh(done_event, quotas_res, status_res, ttl_res, ts_val)
+
+    return dict(quotas_res) if isinstance(quotas_res, dict) else {}

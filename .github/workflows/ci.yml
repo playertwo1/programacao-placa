@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python-tokenserver:
+    name: Python TokenServer (Ruff + Self-Test)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Ruff
+        run: python -m pip install --disable-pip-version-check ruff
+
+      - name: Lint tools/tokenserver with Ruff
+        run: ruff check tools/tokenserver/
+
+      - name: Run tokenserver self-test
+        run: python3 tools/tokenserver/tokenserver.py --self-test
+
+  node-relay:
+    name: Node Relay Local Route Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run relay local route tests (fail on warnings)
+        shell: bash
+        run: |
+          set -euo pipefail
+          stderr_file="$(mktemp)"
+          trap 'rm -f "$stderr_file"' EXIT
+          node tools/relay/test_rotas_locais.mjs 2>"$stderr_file"
+          if [ -s "$stderr_file" ]; then
+            cat "$stderr_file" >&2
+            echo "Relay local tests emitted unexpected stderr/warnings." >&2
+            exit 1
+          fi

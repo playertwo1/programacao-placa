@@ -362,8 +362,7 @@ static esp_err_t handle_get_root(httpd_req_t *req)
         "h2{font-size:15px;margin:0 0 6px;font-weight:600;color:#E99A3D;}"
         ".sub{margin:0 0 16px;font-size:13px;color:#A8A29A;}"
         ".card{border:1px solid #6E6E6E;border-radius:10px;padding:12px;background:#0B0B0B;}"
-        ".msg{display:none;margin:0 0 14px;padding:11px 12px;border-radius:8px;font-size:13px;line-height:1.4;}"
-        ".msg.show{display:block;}"
+        ".msg{margin:0 0 14px;padding:11px 12px;border-radius:8px;font-size:13px;line-height:1.4;}"
         ".msg.err{background:#2A1212;border:1px solid #C94A4A;color:#FFD6D6;}"
         ".msg.ok{background:#122618;border:1px solid #3B9C5A;color:#CFF5D9;}"
         ".msg.info{background:#1E1A12;border:1px solid #E99A3D;color:#F7DFB9;}"
@@ -401,7 +400,7 @@ static esp_err_t handle_get_root(httpd_req_t *req)
         "</style></head><body><main class=\"wrap\">"
         "<h1>Programação Placa</h1>"
         "<p class=\"sub\">Configure o Wi-Fi e a conexão com o seu PC na rede local.</p>"
-        "<div id=\"msg\" class=\"msg\" role=\"status\" aria-live=\"polite\"></div>"
+        "<div id=\"msg\" class=\"msg sr\" role=\"status\" aria-live=\"polite\"></div>"
         "<section id=\"sess\" class=\"sess\" hidden>"
         "<span id=\"sess-al\" class=\"sr\" role=\"alert\"></span>"
         "<p id=\"sess-cnt\" class=\"sess-p\">O portal será fechado em <span id=\"sess-s\">60</span> s por inatividade.</p>"
@@ -411,7 +410,8 @@ static esp_err_t handle_get_root(httpd_req_t *req)
         "<form id=\"f\" method=\"post\" action=\"/save\" novalidate>"
         "<section class=\"card\"><h2>Essencial (Wi-Fi e PC)</h2>"
         "<label for=\"code\">Código mostrado na tela da placa</label>"
-        "<input id=\"code\" name=\"code\" inputmode=\"numeric\" maxlength=\"6\" autocomplete=\"off\" required>"
+        "<input id=\"code\" name=\"code\" inputmode=\"numeric\" maxlength=\"6\" autocomplete=\"off\" aria-describedby=\"hint-code\" required>"
+        "<p id=\"hint-code\" class=\"hint\">6 dígitos (ex.: 123456).</p>"
         "<label for=\"ssid\">Rede Wi-Fi (SSID)</label>"
         "<input id=\"ssid\" name=\"ssid\" maxlength=\"32\" value=\"%s\" aria-describedby=\"hint-ssid\">"
         "<p id=\"hint-ssid\" class=\"hint\">Deixe vazio para manter.</p>"
@@ -424,10 +424,11 @@ static esp_err_t handle_get_root(httpd_req_t *req)
         n += snprintf(
             html + n, (size_t)(PORTAL_HTML_BUF_SIZE - n),
             "<label for=\"usage_url\">Tokenserver do PC</label>"
-            "<input id=\"usage_url\" name=\"usage_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://192.168.1.10:8737/api/tokens\">"
+            "<input id=\"usage_url\" name=\"usage_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://192.168.1.10:8737/api/tokens\" aria-describedby=\"hint-usage_url\">"
+            "<p id=\"hint-usage_url\" class=\"hint\">https:// ou http:// local.</p>"
             "<label for=\"bridge_url\">Ponte Lumen do PC</label>"
-            "<input id=\"bridge_url\" name=\"bridge_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://192.168.1.10:8737\">"
-            "<p class=\"hint\">Use a porta <strong>:8737</strong> (não use :8787, que pode causar pausa de até 10 min).</p>"
+            "<input id=\"bridge_url\" name=\"bridge_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://192.168.1.10:8737\" aria-describedby=\"hint-bridge_url\">"
+            "<p id=\"hint-bridge_url\" class=\"hint\">Use https:// ou http:// local; porta <strong>:8737</strong> (não use :8787, que pode causar pausa de até 10 min).</p>"
             "<div class=\"pairbox\">"
             "<label for=\"pair_key\">Chave de pareamento (rede local)</label>"
             "<p class=\"hint\">Digite o código de 6 dígitos acima para revelar e copiar a chave para o app da bandeja do PC.</p>"
@@ -449,12 +450,14 @@ static esp_err_t handle_get_root(httpd_req_t *req)
         n += snprintf(
             html + n, (size_t)(PORTAL_HTML_BUF_SIZE - n),
             "<label for=\"relay_url\">Relay Cloudflare</label>"
-            "<input id=\"relay_url\" name=\"relay_url\" maxlength=\"127\" value=\"%s\" placeholder=\"https://seu-relay.workers.dev\">"
+            "<input id=\"relay_url\" name=\"relay_url\" maxlength=\"127\" value=\"%s\" placeholder=\"https://seu-relay.workers.dev\" aria-describedby=\"hint-relay_url\">"
+            "<p id=\"hint-relay_url\" class=\"hint\">Apenas https://.</p>"
             "<div class=\"lbl\"><label for=\"relay_key\">Chave do Relay</label>%s</div>"
             "<input id=\"relay_key\" name=\"relay_key\" type=\"password\" maxlength=\"127\" aria-describedby=\"hint-relay_key\">"
             "<p id=\"hint-relay_key\" class=\"hint\">Deixe vazio para manter.</p>"
             "<label for=\"mqtt_uri\">Servidor MQTT</label>"
-            "<input id=\"mqtt_uri\" name=\"mqtt_uri\" maxlength=\"127\" value=\"%s\" placeholder=\"mqtts://host.hivemq.cloud:8883\">"
+            "<input id=\"mqtt_uri\" name=\"mqtt_uri\" maxlength=\"127\" value=\"%s\" placeholder=\"mqtts://host.hivemq.cloud:8883\" aria-describedby=\"hint-mqtt_uri\">"
+            "<p id=\"hint-mqtt_uri\" class=\"hint\">Apenas mqtts://.</p>"
             "<label for=\"mqtt_user\">Usuário MQTT</label>"
             "<input id=\"mqtt_user\" name=\"mqtt_user\" maxlength=\"63\" value=\"%s\">"
             "<div class=\"lbl\"><label for=\"mqtt_pass\">Senha MQTT</label>%s</div>"
@@ -466,7 +469,8 @@ static esp_err_t handle_get_root(httpd_req_t *req)
         n += snprintf(
             html + n, (size_t)(PORTAL_HTML_BUF_SIZE - n),
             "<label for=\"ha_url\">Home Assistant</label>"
-            "<input id=\"ha_url\" name=\"ha_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://homeassistant.local:8123\">"
+            "<input id=\"ha_url\" name=\"ha_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://homeassistant.local:8123\" aria-describedby=\"hint-ha_url\">"
+            "<p id=\"hint-ha_url\" class=\"hint\">https:// ou http:// local.</p>"
             "<div class=\"lbl\"><label for=\"ha_token\">Token do Home Assistant</label>%s</div>"
             "<input id=\"ha_token\" name=\"ha_token\" type=\"password\" maxlength=\"255\" aria-describedby=\"hint-ha_token\">"
             "<p id=\"hint-ha_token\" class=\"hint\">Deixe vazio para manter.</p>"
@@ -480,7 +484,8 @@ static esp_err_t handle_get_root(httpd_req_t *req)
             "sb=$('sess'),sa=$('sess-al'),sc=$('sess-cnt'),se=$('sess-exp'),"
             "ss=$('sess-s'),eb=$('ext'),"
             "tm=null,dl=Date.now()+300000,warned=false,expired=false;"
-            "function show(t,c){m.textContent=t;m.className='msg show '+c;}"
+            "function at(el,k,v){v?el.setAttribute(k,v):el.removeAttribute(k);}"
+            "function show(t,c){var e=c==='err';at(m,'role',e?'alert':'status');at(m,'aria-live',e?'assertive':'polite');m.textContent=t;m.className='msg '+c;}"
             "function resetSess(sec){"
             "var s=(typeof sec==='number'&&sec>0)?sec:300;"
             "dl=Date.now()+s*1000;"
@@ -512,12 +517,13 @@ static esp_err_t handle_get_root(httpd_req_t *req)
             "show('Não foi possível renovar a sessão. O portal pode ter sido fechado; reabra o portal na tela da placa.','err');"
             "});"
             "});"
-            "function clr(){var xs=f.querySelectorAll('input.err');for(var i=0;i<xs.length;i++)xs[i].classList.remove('err');}"
+            "function clrEl(el){if(!el||!el.classList)return;el.classList.remove('err');at(el,'aria-invalid');at(el,'aria-describedby',(el.getAttribute('aria-describedby')||'').replace(/(^|\\s)msg(?=\\s|$)/g,'').trim());}"
+            "function clr(){f.querySelectorAll('.err,[aria-invalid]').forEach(clrEl);}"
             "function stopPoll(){if(tm){clearTimeout(tm);tm=null;}}"
             "function flag(name,txt){"
             "show(txt,'err');"
             "var el=name&&f.elements[name];"
-            "if(el){el.classList.add('err');if(adv&&adv.contains(el))adv.open=true;el.focus();}"
+            "if(el){el.classList.add('err');at(el,'aria-invalid','true');var d=el.getAttribute('aria-describedby')||'';if(!/(^|\\s)msg(\\s|$)/.test(d))at(el,'aria-describedby',(d?d+' ':'')+'msg');if(adv&&adv.contains(el))adv.open=true;el.focus();}"
             "}"
             "function isPriv(h){"
             "if(!h||h.indexOf('@')>=0)return false;"
@@ -551,7 +557,7 @@ static esp_err_t handle_get_root(httpd_req_t *req)
             "}"
             "return true;"
             "}"
-            "f.addEventListener('input',function(e){if(e.target&&e.target.classList)e.target.classList.remove('err');});"
+            "f.addEventListener('input',function(e){var t=e.target;if(t&&t.classList&&t.classList.contains('err'))clrEl(t);});"
             "var bp=document.getElementById('btn_pair'),pr=document.getElementById('pair_row'),"
             "pk=document.getElementById('pair_key'),bc=document.getElementById('btn_copy_pair');"
             "if(bp&&pr&&pk&&bc){"
@@ -849,7 +855,6 @@ static esp_err_t handle_post_save(httpd_req_t *req)
     return ESP_OK;
 }
 
-#ifndef CONFIG_APP_TRABALHO
 static esp_err_t handle_post_pairing_key(httpd_req_t *req)
 {
     s_last_req_us = esp_timer_get_time();
@@ -929,7 +934,6 @@ static esp_err_t handle_post_pairing_key(httpd_req_t *req)
     send_json_resp(req, "200 OK", resp);
     return ESP_OK;
 }
-#endif
 
 bool portal_start(bool with_softap)
 {
@@ -976,14 +980,12 @@ bool portal_start(bool with_softap)
     httpd_register_uri_handler(s_srv, &get_root);
     httpd_register_uri_handler(s_srv, &post_save);
     httpd_register_uri_handler(s_srv, &get_status);
-#ifndef CONFIG_APP_TRABALHO
     const httpd_uri_t post_pairing_key = {
         .uri = "/pairing-key",
         .method = HTTP_POST,
         .handler = handle_post_pairing_key,
     };
     httpd_register_uri_handler(s_srv, &post_pairing_key);
-#endif
 
     if (s_idle_tmr) esp_timer_start_periodic(s_idle_tmr, 10 * 1000000);
     ESP_LOGI(TAG, "portal ativo (softap=%d)", with_softap ? 1 : 0);
