@@ -110,6 +110,7 @@ public sealed class PairingDialogTests
                     copied = text;
                 });
 
+            dialog.Show();
             dialog.KeyTextBox.Text = ValidHexKey;
             dialog.CopyWithFeedback(dialog.TokenUrlTextBox.Text, dialog.CopyTokenButton, "Copiar");
 
