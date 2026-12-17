@@ -12,14 +12,11 @@ import re
 import stat
 import threading
 import time
-from datetime import date, datetime, timedelta, UTC
+from datetime import datetime, timedelta, UTC
 from pathlib import Path
 from typing import Any
 
 ParseCache = dict[str, tuple[int, int, dict[str, Any]]]
-TrackerClaudeFileCache = dict[str, tuple[int, int, date]]
-TrackerCodexFileCache = dict[str, tuple[int, int, str, int | None]]
-TrackerSealedCodexDays = dict[str, tuple[int, int, int]]
 
 STATUS_VALIDADE_MS = 120_000
 MAX_JOBS_PER_PROVIDER = 4
@@ -884,9 +881,9 @@ def _scan_antigravity_history(t3_providers_dir: Path, now_ts: float) -> list[dic
     return records
 
 
-def _extract_codex_max_pct(path: Path | str, file_size: int | None = None) -> int | None:
+def _extract_codex_max_pct(path: Path) -> int | None:
     best: float | None = None
-    for ln in _read_tail_lines(path, max_bytes=32_768, file_size=file_size):
+    for ln in _read_tail_lines(path, max_bytes=32_768):
         if "rate_limits" not in ln:
             continue
         try:
@@ -982,9 +979,7 @@ class LocalAgentScanner:
         self._tracker_cached_at = 0.0
         self._tracker_cached_payload: dict[str, Any] | None = None
         self._parse_cache: ParseCache = {}
-        self._tracker_claude_file_cache: TrackerClaudeFileCache = {}
-        self._tracker_codex_file_cache: TrackerCodexFileCache = {}
-        self._tracker_sealed_codex_days: TrackerSealedCodexDays = {}
+        self._codex_peak_cache: dict[str, tuple[int, int, int | None]] = {}
 
     def get_agent_status_v2(
         self,
@@ -1110,141 +1105,71 @@ class LocalAgentScanner:
                 and (now_ts - self._tracker_cached_at) < MAX_TRACKER_CACHE_TTL_SEC
             ):
                 return self._tracker_cached_payload
-            claude_file_cache_snapshot = dict(self._tracker_claude_file_cache)
-            codex_file_cache_snapshot = dict(self._tracker_codex_file_cache)
-            sealed_codex_days_snapshot = dict(self._tracker_sealed_codex_days)
+            codex_peak_snapshot = dict(self._codex_peak_cache)
+
+        codex_peak_updates: dict[str, tuple[int, int, int | None]] = {}
+        seen_codex_keys: set[str] = set()
 
         today = datetime.fromtimestamp(now_ts).date()
-        today_key = today.isoformat()
         claude_counts = [0] * MAX_TRACKER_DAYS
         claude_peaks = [-1] * MAX_TRACKER_DAYS
         codex_counts = [0] * MAX_TRACKER_DAYS
         codex_peaks = [-1] * MAX_TRACKER_DAYS
 
-        seen_claude_keys: set[str] = set()
-        claude_cache_updates: TrackerClaudeFileCache = {}
-        claude_dir_scanned = False
         if self.claude_projects_dir.is_dir():
             try:
-                proj_it = os.scandir(self.claude_projects_dir)
-            except OSError:
-                proj_it = None
-            if proj_it is not None:
-                claude_dir_scanned = True
-                with proj_it:
-                    for proj_entry in proj_it:
-                        try:
-                            if not proj_entry.is_dir():
+                for proj_dir in self.claude_projects_dir.iterdir():
+                    if not proj_dir.is_dir():
+                        continue
+                    try:
+                        for entry in proj_dir.iterdir():
+                            if not entry.is_file() or entry.suffix != ".jsonl":
                                 continue
-                            file_it = os.scandir(proj_entry.path)
-                        except OSError:
-                            continue
-                        with file_it:
-                            for entry in file_it:
-                                if not entry.name.endswith(".jsonl"):
-                                    continue
-                                try:
-                                    if not entry.is_file():
-                                        continue
-                                    st = entry.stat()
-                                except OSError:
-                                    continue
-                                cache_key = entry.path
-                                seen_claude_keys.add(cache_key)
-                                cached_claude = claude_file_cache_snapshot.get(cache_key)
-                                if (
-                                    cached_claude is not None
-                                    and cached_claude[0] == st.st_mtime_ns
-                                    and cached_claude[1] == st.st_size
-                                ):
-                                    d = cached_claude[2]
-                                else:
-                                    d = datetime.fromtimestamp(st.st_mtime).date()
-                                    claude_cache_updates[cache_key] = (
-                                        st.st_mtime_ns,
-                                        st.st_size,
-                                        d,
-                                    )
-                                delta = (today - d).days
-                                if 0 <= delta < MAX_TRACKER_DAYS:
-                                    claude_counts[MAX_TRACKER_DAYS - 1 - delta] += 1
-        else:
-            claude_dir_scanned = True
+                            try:
+                                mtime = entry.stat().st_mtime
+                            except OSError:
+                                continue
+                            d = datetime.fromtimestamp(mtime).date()
+                            delta = (today - d).days
+                            if 0 <= delta < MAX_TRACKER_DAYS:
+                                claude_counts[MAX_TRACKER_DAYS - 1 - delta] += 1
+                    except OSError:
+                        continue
+            except OSError:
+                pass
 
-        valid_date_keys: set[str] = set()
-        walked_codex_dirs: dict[str, set[str]] = {}
-        missing_codex_dates: set[str] = set()
-        codex_file_cache_updates: TrackerCodexFileCache = {}
-        sealed_codex_days_updates: TrackerSealedCodexDays = {}
-        codex_root_exists = self.codex_sessions_dir.is_dir()
-
-        if codex_root_exists:
+        if self.codex_sessions_dir.is_dir():
             for delta in range(MAX_TRACKER_DAYS):
                 d = today - timedelta(days=delta)
-                date_key = d.isoformat()
-                valid_date_keys.add(date_key)
                 day_dir = self.codex_sessions_dir / d.strftime("%Y") / d.strftime("%m") / d.strftime("%d")
-                try:
-                    dir_st = os.stat(day_dir)
-                except OSError:
-                    missing_codex_dates.add(date_key)
-                    continue
-                if not stat.S_ISDIR(dir_st.st_mode):
-                    missing_codex_dates.add(date_key)
+                if not day_dir.is_dir():
                     continue
                 idx = MAX_TRACKER_DAYS - 1 - delta
-                if delta > 0:
-                    sealed = sealed_codex_days_snapshot.get(date_key)
-                    if sealed is not None and sealed[0] == dir_st.st_mtime_ns:
-                        codex_counts[idx] = sealed[1]
-                        codex_peaks[idx] = sealed[2]
-                        continue
                 try:
-                    file_it = os.scandir(day_dir)
-                except OSError:
-                    continue
-                seen_in_dir: set[str] = set()
-                day_count = 0
-                day_peak = -1
-                with file_it:
-                    for entry in file_it:
-                        if not entry.name.endswith(".jsonl"):
+                    for entry in day_dir.iterdir():
+                        if not entry.is_file() or entry.suffix != ".jsonl":
                             continue
                         try:
-                            if not entry.is_file():
-                                continue
                             st = entry.stat()
                         except OSError:
                             continue
-                        cache_key = entry.path
-                        seen_in_dir.add(cache_key)
-                        day_count += 1
-                        cached_codex = codex_file_cache_snapshot.get(cache_key)
+                        codex_counts[idx] += 1
+                        cache_key = str(entry)
+                        seen_codex_keys.add(cache_key)
+                        cached = codex_peak_snapshot.get(cache_key)
                         if (
-                            cached_codex is not None
-                            and cached_codex[0] == st.st_mtime_ns
-                            and cached_codex[1] == st.st_size
+                            cached is not None
+                            and cached[0] == st.st_mtime_ns
+                            and cached[1] == st.st_size
                         ):
-                            pct = cached_codex[3]
+                            pct = cached[2]
                         else:
-                            pct = _extract_codex_max_pct(cache_key, file_size=st.st_size)
-                            codex_file_cache_updates[cache_key] = (
-                                st.st_mtime_ns,
-                                st.st_size,
-                                date_key,
-                                pct,
-                            )
-                        if pct is not None and pct > day_peak:
-                            day_peak = pct
-                codex_counts[idx] = day_count
-                codex_peaks[idx] = day_peak
-                walked_codex_dirs[date_key] = seen_in_dir
-                if delta > 0:
-                    sealed_codex_days_updates[date_key] = (
-                        dir_st.st_mtime_ns,
-                        day_count,
-                        day_peak,
-                    )
+                            pct = _extract_codex_max_pct(entry)
+                            codex_peak_updates[cache_key] = (st.st_mtime_ns, st.st_size, pct)
+                        if pct is not None and pct > codex_peaks[idx]:
+                            codex_peaks[idx] = pct
+                except OSError:
+                    continue
 
         if isinstance(current_tokens, dict):
             for key in ("claudeSessionPct", "claudeWeekPct"):
@@ -1284,35 +1209,10 @@ class LocalAgentScanner:
             "codex": codex_pack,
         }
         with self._lock:
-            if claude_dir_scanned:
-                for k in list(self._tracker_claude_file_cache):
-                    if k not in seen_claude_keys:
-                        del self._tracker_claude_file_cache[k]
-                self._tracker_claude_file_cache.update(claude_cache_updates)
-
-            if not codex_root_exists:
-                self._tracker_sealed_codex_days.clear()
-                self._tracker_codex_file_cache.clear()
-            else:
-                for date_key in list(self._tracker_sealed_codex_days):
-                    if (
-                        date_key not in valid_date_keys
-                        or date_key == today_key
-                        or date_key in missing_codex_dates
-                    ):
-                        del self._tracker_sealed_codex_days[date_key]
-                self._tracker_sealed_codex_days.update(sealed_codex_days_updates)
-
-                for path_key, entry_val in list(self._tracker_codex_file_cache.items()):
-                    entry_date = entry_val[2]
-                    if (
-                        entry_date not in valid_date_keys
-                        or entry_date in missing_codex_dates
-                        or (entry_date in walked_codex_dirs and path_key not in walked_codex_dirs[entry_date])
-                    ):
-                        del self._tracker_codex_file_cache[path_key]
-                self._tracker_codex_file_cache.update(codex_file_cache_updates)
-
+            for k in list(self._codex_peak_cache):
+                if k not in seen_codex_keys:
+                    del self._codex_peak_cache[k]
+            self._codex_peak_cache.update(codex_peak_updates)
             if use_cache:
                 self._tracker_cached_at = now_ts
                 self._tracker_cached_payload = payload

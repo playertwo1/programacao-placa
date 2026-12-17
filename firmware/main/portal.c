@@ -25,7 +25,7 @@ static httpd_handle_t s_srv;
 // Sessao do portal: senha do AP, codigo de acesso e controle de inatividade.
 #define PORTAL_IDLE_US (5LL * 60 * 1000000)
 #define CODE_MAX_FAILS 5
-#define PORTAL_HTML_BUF_SIZE 16384
+#define PORTAL_HTML_BUF_SIZE 32768
 #define PORTAL_BODY_MAX_LEN 4096
 static char s_ap_pass[9];
 static char s_code[7];
@@ -88,8 +88,12 @@ static bool origem_ok(httpd_req_t *req)
 static bool codigo_ok(const char *c)
 {
     if (s_fails >= CODE_MAX_FAILS) return false;
-    unsigned diff = strlen(c) == 6 ? 0 : 1;
-    for (int i = 0; i < 6; i++) diff |= (unsigned char)(c[i] ^ s_code[i]);
+    size_t len = c ? strlen(c) : 0;
+    unsigned diff = len == 6 ? 0 : 1;
+    for (int i = 0; i < 6; i++) {
+        unsigned char ch = (size_t)i < len ? (unsigned char)c[i] : 0;
+        diff |= (unsigned char)(ch ^ (unsigned char)s_code[i]);
+    }
     if (diff) { s_fails++; return false; }
     return true;
 }
@@ -244,10 +248,25 @@ static void send_save_error(httpd_req_t *req, bool as_json, const char *status,
         return;
     }
 
-    char m_esc[256] = {0};
-    char html[1280];
-    html_escape(msg ? msg : "Erro ao salvar.", m_esc, sizeof(m_esc));
-    snprintf(html, sizeof(html),
+    if (status) httpd_resp_set_status(req, status);
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+
+    struct {
+        char m_esc[256];
+        char html[1280];
+    } *err_buf = heap_caps_malloc(sizeof(*err_buf), MALLOC_CAP_SPIRAM);
+    if (!err_buf) {
+        static const char fallback_html[] =
+            "<!DOCTYPE html><html lang=\"pt-BR\"><head><meta charset=\"utf-8\">"
+            "<title>Erro ao salvar</title></head><body><main>"
+            "<h1>Não foi possível salvar</h1><a href=\"/\">Voltar</a>"
+            "</main></body></html>";
+        httpd_resp_send(req, fallback_html, HTTPD_RESP_USE_STRLEN);
+        return;
+    }
+    err_buf->m_esc[0] = '\0';
+    html_escape(msg ? msg : "Erro ao salvar.", err_buf->m_esc, sizeof(err_buf->m_esc));
+    snprintf(err_buf->html, sizeof(err_buf->html),
              "<!DOCTYPE html><html lang=\"pt-BR\"><head>"
              "<meta charset=\"utf-8\">"
              "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
@@ -265,10 +284,9 @@ static void send_save_error(httpd_req_t *req, bool as_json, const char *status,
              "<div class=\"err\" role=\"alert\"><h1>Não foi possível salvar</h1><p>%s</p><p class=\"rem\">Tentativas restantes: %d de %d</p></div>"
              "<a href=\"/\">Voltar</a>"
              "</main></body></html>",
-             m_esc, remaining_attempts(), CODE_MAX_FAILS);
-    if (status) httpd_resp_set_status(req, status);
-    httpd_resp_set_type(req, "text/html; charset=utf-8");
-    httpd_resp_send(req, html, HTTPD_RESP_USE_STRLEN);
+             err_buf->m_esc, remaining_attempts(), CODE_MAX_FAILS);
+    httpd_resp_send(req, err_buf->html, HTTPD_RESP_USE_STRLEN);
+    free(err_buf);
 }
 
 static esp_err_t handle_get_status(httpd_req_t *req)
@@ -348,7 +366,9 @@ static esp_err_t handle_get_root(httpd_req_t *req)
         return ESP_OK;
     }
 
-    int n = snprintf(
+    int n = 0;
+    bool html_ok = true;
+    int w = snprintf(
         html, PORTAL_HTML_BUF_SIZE,
         "<!DOCTYPE html><html lang=\"pt-BR\"><head>"
         "<meta charset=\"utf-8\">"
@@ -419,10 +439,16 @@ static esp_err_t handle_get_root(httpd_req_t *req)
         "<input id=\"pass\" name=\"pass\" type=\"password\" maxlength=\"64\" aria-describedby=\"hint-pass\">"
         "<p id=\"hint-pass\" class=\"hint\">Deixe vazio para manter.</p>",
         ssid_esc, wifi_saved);
+    if (w < 0 || w >= PORTAL_HTML_BUF_SIZE) {
+        html_ok = false;
+    } else {
+        n += w;
+    }
 
-    if (n > 0 && n < PORTAL_HTML_BUF_SIZE) {
-        n += snprintf(
-            html + n, (size_t)(PORTAL_HTML_BUF_SIZE - n),
+    if (html_ok) {
+        int rem = PORTAL_HTML_BUF_SIZE - n;
+        w = snprintf(
+            html + n, (size_t)rem,
             "<label for=\"usage_url\">Tokenserver do PC</label>"
             "<input id=\"usage_url\" name=\"usage_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://192.168.1.10:8737/api/tokens\" aria-describedby=\"hint-usage_url\">"
             "<p id=\"hint-usage_url\" class=\"hint\">https:// ou http:// local.</p>"
@@ -439,16 +465,28 @@ static esp_err_t handle_get_root(httpd_req_t *req)
             "</div>"
             "</div>",
             u_esc, b_esc);
+        if (w < 0 || w >= rem) {
+            html_ok = false;
+        } else {
+            n += w;
+        }
     }
-    if (n > 0 && n < PORTAL_HTML_BUF_SIZE) {
-        n += snprintf(
-            html + n, (size_t)(PORTAL_HTML_BUF_SIZE - n),
+    if (html_ok) {
+        int rem = PORTAL_HTML_BUF_SIZE - n;
+        w = snprintf(
+            html + n, (size_t)rem,
             "</section>"
             "<details id=\"adv\"><summary>Integrações opcionais</summary>");
+        if (w < 0 || w >= rem) {
+            html_ok = false;
+        } else {
+            n += w;
+        }
     }
-    if (n > 0 && n < PORTAL_HTML_BUF_SIZE) {
-        n += snprintf(
-            html + n, (size_t)(PORTAL_HTML_BUF_SIZE - n),
+    if (html_ok) {
+        int rem = PORTAL_HTML_BUF_SIZE - n;
+        w = snprintf(
+            html + n, (size_t)rem,
             "<label for=\"relay_url\">Relay Cloudflare</label>"
             "<input id=\"relay_url\" name=\"relay_url\" maxlength=\"127\" value=\"%s\" placeholder=\"https://seu-relay.workers.dev\" aria-describedby=\"hint-relay_url\">"
             "<p id=\"hint-relay_url\" class=\"hint\">Apenas https://.</p>"
@@ -464,10 +502,16 @@ static esp_err_t handle_get_root(httpd_req_t *req)
             "<input id=\"mqtt_pass\" name=\"mqtt_pass\" type=\"password\" maxlength=\"95\" aria-describedby=\"hint-mqtt_pass\">"
             "<p id=\"hint-mqtt_pass\" class=\"hint\">Deixe vazio para manter.</p>",
             r_esc, relay_saved, m_uri_esc, m_user_esc, mqtt_saved);
+        if (w < 0 || w >= rem) {
+            html_ok = false;
+        } else {
+            n += w;
+        }
     }
-    if (n > 0 && n < PORTAL_HTML_BUF_SIZE) {
-        n += snprintf(
-            html + n, (size_t)(PORTAL_HTML_BUF_SIZE - n),
+    if (html_ok) {
+        int rem = PORTAL_HTML_BUF_SIZE - n;
+        w = snprintf(
+            html + n, (size_t)rem,
             "<label for=\"ha_url\">Home Assistant</label>"
             "<input id=\"ha_url\" name=\"ha_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://homeassistant.local:8123\" aria-describedby=\"hint-ha_url\">"
             "<p id=\"hint-ha_url\" class=\"hint\">https:// ou http:// local.</p>"
@@ -637,10 +681,15 @@ static esp_err_t handle_get_root(httpd_req_t *req)
             "</script>"
             "</body></html>",
             ha_esc, ha_saved);
+        if (w < 0 || w >= rem) {
+            html_ok = false;
+        } else {
+            n += w;
+        }
     }
 
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    if (n > 0 && n < PORTAL_HTML_BUF_SIZE) {
+    if (html_ok && n > 0 && n < PORTAL_HTML_BUF_SIZE) {
         httpd_resp_send(req, html, n);
     } else {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Erro HTML");
@@ -816,7 +865,7 @@ static esp_err_t handle_post_save(httpd_req_t *req)
         return ESP_OK;
     }
 
-    static const char *resp_html_ok =
+    static const char resp_html_tpl[] =
         "<!DOCTYPE html><html lang=\"pt-BR\"><head>"
         "<meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
@@ -830,38 +879,40 @@ static esp_err_t handle_post_save(httpd_req_t *req)
         "a:focus-visible{outline:2px solid #F3EEE6;outline-offset:2px;}"
         "</style></head><body><main>"
         "<h1>Configurações salvas na placa!</h1>"
-        "<a href=\"/\">Voltar</a>"
-        "</main></body></html>";
-    static const char *resp_html_wifi =
-        "<!DOCTYPE html><html lang=\"pt-BR\"><head>"
-        "<meta charset=\"utf-8\">"
-        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-        "<title>Configurações salvas - Programação Placa</title>"
-        "<style>"
-        ":root{color-scheme:dark;}"
-        "body{margin:0;padding:24px;background:#000;color:#F3EEE6;font-family:system-ui,sans-serif;text-align:center;}"
-        "h1{font-size:20px;margin:0 0 8px;font-weight:700;}"
-        "a{display:inline-block;margin-top:16px;padding:10px 18px;border-radius:8px;"
-        "background:#E99A3D;color:#000;text-decoration:none;font-weight:700;}"
-        "a:focus-visible{outline:2px solid #F3EEE6;outline-offset:2px;}"
-        "</style></head><body><main>"
-        "<h1>Configurações salvas na placa!</h1>"
-        "<p>Conectando ao Wi-Fi...</p>"
+        "%s"
         "<a href=\"/\">Voltar</a>"
         "</main></body></html>";
 
+    const char *wifi_msg = wifi_connecting ? "<p>Conectando ao Wi-Fi...</p>" : "";
+    size_t html_cap = sizeof(resp_html_tpl) + strlen(wifi_msg);
+    char *resp_html = heap_caps_malloc(html_cap, MALLOC_CAP_SPIRAM);
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    httpd_resp_send(req, wifi_connecting ? resp_html_wifi : resp_html_ok, HTTPD_RESP_USE_STRLEN);
+    if (resp_html) {
+        int n = snprintf(resp_html, html_cap, resp_html_tpl, wifi_msg);
+        if (n > 0 && (size_t)n < html_cap) {
+            httpd_resp_send(req, resp_html, n);
+        } else {
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Erro HTML");
+        }
+        free(resp_html);
+    } else {
+        static const char fallback_ok[] =
+            "<!DOCTYPE html><html lang=\"pt-BR\"><head><meta charset=\"utf-8\">"
+            "<title>Configurações salvas</title></head><body><main>"
+            "<h1>Configurações salvas na placa!</h1><a href=\"/\">Voltar</a>"
+            "</main></body></html>";
+        httpd_resp_send(req, fallback_ok, HTTPD_RESP_USE_STRLEN);
+    }
     return ESP_OK;
 }
 
 static esp_err_t handle_post_pairing_key(httpd_req_t *req)
 {
-    s_last_req_us = esp_timer_get_time();
     if (!origem_ok(req)) {
         send_save_error(req, true, "403 Forbidden", "", "Acesso negado.");
         return ESP_OK;
     }
+    s_last_req_us = esp_timer_get_time();
     if (s_fails >= CODE_MAX_FAILS) {
         send_save_error(req, true, "403 Forbidden", "code",
                         "Muitas tentativas. Reabra o portal na placa.");

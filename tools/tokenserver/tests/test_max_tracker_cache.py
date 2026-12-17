@@ -8,244 +8,154 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import agent_scanner
 
 
-def _write_codex_log(path: Path, pct: float) -> None:
+def _write_codex_session(path: Path, used_percent: float | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    record = {
-        "type": "event_msg",
-        "payload": {
-            "type": "token_count",
-            "rate_limits": {
-                "primary": {"used_percent": pct},
-                "secondary": {"used_percent": max(0.0, pct - 10.0)},
-            },
-        },
-    }
-    path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    lines = [json.dumps({"type": "session_meta", "payload": {"id": path.stem}})]
+    if used_percent is not None:
+        lines.append(
+            json.dumps(
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "rate_limits": {"primary": {"used_percent": used_percent}},
+                    },
+                }
+            )
+        )
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _append_codex_log(path: Path, pct: float) -> None:
-    record = {
-        "type": "event_msg",
-        "payload": {
-            "type": "token_count",
-            "rate_limits": {
-                "primary": {"used_percent": pct},
-            },
-        },
-    }
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(record) + "\n")
-
-
-def _codex_day_dir(root: Path, dt: datetime) -> Path:
-    return root / dt.strftime("%Y") / dt.strftime("%m") / dt.strftime("%d")
-
-
-def _bump_mtime(path: Path, delta_ns: int = 10_000_000) -> None:
-    st = path.stat()
-    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + delta_ns))
-
-
-def test_ttl_expiry_skips_past_day_tail_reads_and_picks_up_today_peaks(
-    tmp_path: Path,
-    monkeypatch,
+def test_codex_peak_cache_avoids_reparsing_and_invalidates_on_change(
+    tmp_path: Path, monkeypatch
 ) -> None:
-    claude_dir = tmp_path / "claude"
-    codex_dir = tmp_path / "codex"
-    now_dt = datetime(2026, 6, 15, 14, 0, 0)
-    now_ts = now_dt.timestamp()
-
-    past_days = [now_dt - timedelta(days=offset) for offset in (1, 5, 30)]
-    past_files: list[Path] = []
-    for i, dt in enumerate(past_days):
-        f = _codex_day_dir(codex_dir, dt) / f"session_{i}.jsonl"
-        _write_codex_log(f, 40 + i * 15)
-        past_files.append(f)
-
-    today_file = _codex_day_dir(codex_dir, now_dt) / "today_a.jsonl"
-    _write_codex_log(today_file, 35)
-
-    read_paths: list[str] = []
-    orig_read_tail = agent_scanner._read_tail_lines
-
-    def spy_read_tail(path, max_bytes=agent_scanner.TAIL_BYTES, file_size=None):
-        read_paths.append(str(path))
-        return orig_read_tail(path, max_bytes=max_bytes, file_size=file_size)
-
-    monkeypatch.setattr(agent_scanner, "_read_tail_lines", spy_read_tail)
-
-    scanner = agent_scanner.LocalAgentScanner(
-        claude_projects_dir=claude_dir,
-        codex_sessions_dir=codex_dir,
-        t3_providers_dir=tmp_path / "t3",
-    )
-
-    first = scanner.get_max_tracker_20w(now=now_ts)
-    assert first["codex"]["days"][-1][0] == 35
-    assert first["codex"]["days"][-2][0] == 40
-    assert first["codex"]["days"][-6][0] == 55
-    assert first["codex"]["days"][-31][0] == 70
-    assert len(read_paths) == 4
-
-    # Write a new peak to today's directory and advance past the 60s TTL.
-    read_paths.clear()
-    today_file_2 = _codex_day_dir(codex_dir, now_dt) / "today_b.jsonl"
-    _write_codex_log(today_file_2, 88)
-
-    after_ttl = now_ts + agent_scanner.MAX_TRACKER_CACHE_TTL_SEC + 5.0
-    second = scanner.get_max_tracker_20w(now=after_ttl)
-
-    # Zero tail reads on unchanged past-day files and unchanged today_a.jsonl.
-    past_set = {str(p) for p in past_files}
-    assert past_set.isdisjoint(read_paths)
-    assert str(today_file) not in read_paths
-    assert read_paths == [str(today_file_2)]
-
-    # Updated today peak and preserved past-day peaks.
-    assert second["codex"]["days"][-1][0] == 88
-    assert second["codex"]["days"][-2][0] == 40
-    assert second["codex"]["days"][-6][0] == 55
-    assert second["codex"]["days"][-31][0] == 70
-
-    # Output must match a fresh uncached scanner bit-for-bit.
-    fresh = agent_scanner.LocalAgentScanner(
-        claude_projects_dir=claude_dir,
-        codex_sessions_dir=codex_dir,
-        t3_providers_dir=tmp_path / "t3",
-    ).get_max_tracker_20w(now=after_ttl)
-    assert second == fresh
-
-
-def test_midnight_rollover_rescans_yesterday_once_before_sealing(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    codex_dir = tmp_path / "codex"
-    late_night = datetime(2026, 6, 15, 23, 58, 0)
-    day1_file = _codex_day_dir(codex_dir, late_night) / "late.jsonl"
-    _write_codex_log(day1_file, 42)
-
-    read_paths: list[str] = []
-    orig_read_tail = agent_scanner._read_tail_lines
-
-    def spy_read_tail(path, max_bytes=agent_scanner.TAIL_BYTES, file_size=None):
-        read_paths.append(str(path))
-        return orig_read_tail(path, max_bytes=max_bytes, file_size=file_size)
-
-    monkeypatch.setattr(agent_scanner, "_read_tail_lines", spy_read_tail)
-
-    scanner = agent_scanner.LocalAgentScanner(
-        claude_projects_dir=tmp_path / "claude",
-        codex_sessions_dir=codex_dir,
-        t3_providers_dir=tmp_path / "t3",
-    )
-
-    before_midnight = scanner.get_max_tracker_20w(now=late_night.timestamp())
-    assert before_midnight["codex"]["days"][-1][0] == 42
-    assert "2026-06-15" not in scanner._tracker_sealed_codex_days
-
-    # Late-night append to the existing file (does not change parent directory mtime).
-    _append_codex_log(day1_file, 93)
-    _bump_mtime(day1_file)
-
-    # First scan after midnight: 2026-06-15 is now yesterday and must be scanned one final time.
-    read_paths.clear()
-    after_midnight = datetime(2026, 6, 16, 0, 1, 0)
-    rollover_res = scanner.get_max_tracker_20w(now=after_midnight.timestamp())
-    assert str(day1_file) in read_paths
-    assert rollover_res["codex"]["days"][-2][0] == 93
-    assert "2026-06-15" in scanner._tracker_sealed_codex_days
-
-    # Next scan after TTL expires: 2026-06-15 is sealed, so zero tail reads occur.
-    read_paths.clear()
-    later = after_midnight + timedelta(seconds=agent_scanner.MAX_TRACKER_CACHE_TTL_SEC + 5)
-    steady_res = scanner.get_max_tracker_20w(now=later.timestamp())
-    assert read_paths == []
-    assert steady_res["codex"]["days"][-2][0] == 93
-
-
-def test_backfill_invalidates_sealed_past_day_and_reuses_unchanged_file_cache(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    codex_dir = tmp_path / "codex"
-    now_dt = datetime(2026, 6, 15, 12, 0, 0)
-    old_dt = now_dt - timedelta(days=10)
-    old_dir = _codex_day_dir(codex_dir, old_dt)
-    existing_file = old_dir / "existing.jsonl"
-    _write_codex_log(existing_file, 50)
-
-    read_paths: list[str] = []
-    orig_read_tail = agent_scanner._read_tail_lines
-
-    def spy_read_tail(path, max_bytes=agent_scanner.TAIL_BYTES, file_size=None):
-        read_paths.append(str(path))
-        return orig_read_tail(path, max_bytes=max_bytes, file_size=file_size)
-
-    monkeypatch.setattr(agent_scanner, "_read_tail_lines", spy_read_tail)
-
-    scanner = agent_scanner.LocalAgentScanner(
-        claude_projects_dir=tmp_path / "claude",
-        codex_sessions_dir=codex_dir,
-        t3_providers_dir=tmp_path / "t3",
-    )
-
-    first = scanner.get_max_tracker_20w(now=now_dt.timestamp())
-    assert first["codex"]["days"][-11][0] == 50
-
-    # Backfill a new file into the sealed past-day directory and ensure dir mtime advances.
-    read_paths.clear()
-    backfill_file = old_dir / "backfill.jsonl"
-    _write_codex_log(backfill_file, 96)
-    _bump_mtime(old_dir)
-
-    t2 = now_dt.timestamp() + agent_scanner.MAX_TRACKER_CACHE_TTL_SEC + 5.0
-    second = scanner.get_max_tracker_20w(now=t2)
-
-    # Only the new backfill file should be read; existing_file hits the per-file cache.
-    assert read_paths == [str(backfill_file)]
-    assert second["codex"]["days"][-11][0] == 96
-
-    # Delete the backfill file -> dir mtime changes, deleted file is pruned, peak drops back to 50.
-    read_paths.clear()
-    backfill_file.unlink()
-    _bump_mtime(old_dir, delta_ns=20_000_000)
-
-    t3 = t2 + agent_scanner.MAX_TRACKER_CACHE_TTL_SEC + 5.0
-    third = scanner.get_max_tracker_20w(now=t3)
-    assert read_paths == []
-    assert str(backfill_file) not in scanner._tracker_codex_file_cache
-    assert third["codex"]["days"][-11][0] == 50
-
-
-def test_claude_file_cache_tracks_and_prunes_deleted_files(tmp_path: Path) -> None:
-    claude_dir = tmp_path / "claude"
-    proj_dir = claude_dir / "proj-a"
-    proj_dir.mkdir(parents=True)
-
     now_dt = datetime(2026, 6, 15, 12, 0, 0)
     now_ts = now_dt.timestamp()
+    codex_dir = tmp_path / "codex_sessions"
 
-    f1 = proj_dir / "s1.jsonl"
-    f2 = proj_dir / "s2.jsonl"
-    f1.write_text('{"type": "assistant"}\n', encoding="utf-8")
-    f2.write_text('{"type": "assistant"}\n', encoding="utf-8")
-    os.utime(f1, (now_ts, now_ts))
-    os.utime(f2, (now_ts, now_ts))
+    day0 = now_dt.date()
+    day1 = day0 - timedelta(days=1)
+    day5 = day0 - timedelta(days=5)
 
-    scanner = agent_scanner.LocalAgentScanner(
-        claude_projects_dir=claude_dir,
-        codex_sessions_dir=tmp_path / "codex",
-        t3_providers_dir=tmp_path / "t3",
+    file_today = (
+        codex_dir / day0.strftime("%Y") / day0.strftime("%m") / day0.strftime("%d") / "sess_a.jsonl"
+    )
+    file_yesterday = (
+        codex_dir / day1.strftime("%Y") / day1.strftime("%m") / day1.strftime("%d") / "sess_b.jsonl"
+    )
+    file_no_limits = (
+        codex_dir / day5.strftime("%Y") / day5.strftime("%m") / day5.strftime("%d") / "sess_c.jsonl"
     )
 
-    res1 = scanner.get_max_tracker_20w(now=now_ts)
-    assert res1["claude"]["days"][-1] == [-1, 1]
-    assert set(scanner._tracker_claude_file_cache) == {str(f1), str(f2)}
+    _write_codex_session(file_today, used_percent=42.0)
+    _write_codex_session(file_yesterday, used_percent=85.0)
+    _write_codex_session(file_no_limits, used_percent=None)
 
-    # Delete f2 and refresh after TTL.
-    f2.unlink()
-    t2 = now_ts + agent_scanner.MAX_TRACKER_CACHE_TTL_SEC + 5.0
-    res2 = scanner.get_max_tracker_20w(now=t2)
-    assert res2["claude"]["days"][-1] == [-1, 1]
-    assert set(scanner._tracker_claude_file_cache) == {str(f1)}
+    scanner = agent_scanner.LocalAgentScanner(
+        claude_projects_dir=tmp_path / "claude_empty",
+        codex_sessions_dir=codex_dir,
+        t3_providers_dir=tmp_path / "t3_empty",
+    )
+
+    extract_calls: list[Path] = []
+    json_loads_calls: list[str] = []
+    orig_extract = agent_scanner._extract_codex_max_pct
+    orig_json_loads = agent_scanner.json.loads
+
+    def spy_extract(path: Path) -> int | None:
+        extract_calls.append(path)
+        return orig_extract(path)
+
+    def spy_json_loads(s: str, *args, **kwargs):
+        json_loads_calls.append(s)
+        return orig_json_loads(s, *args, **kwargs)
+
+    monkeypatch.setattr(agent_scanner, "_extract_codex_max_pct", spy_extract)
+    monkeypatch.setattr(agent_scanner.json, "loads", spy_json_loads)
+
+    # First scan: parses all 3 files (including the file with no rate_limits -> None).
+    res1 = scanner.get_max_tracker_20w(now=now_ts, use_cache=True)
+    assert len(extract_calls) == 3
+    assert len(json_loads_calls) == 2  # only the 2 files with "rate_limits" lines call json.loads
+    assert res1["codex"]["days"][-1] == [42, 1]
+    assert res1["codex"]["days"][-2] == [85, 2]
+    assert res1["codex"]["days"][-6] == [-1, 1]
+    assert len(scanner._codex_peak_cache) == 3
+    assert scanner._codex_peak_cache[str(file_no_limits)][2] is None
+
+    # Second scan after the 60s TTL expires: unchanged files must not be re-parsed.
+    extract_calls.clear()
+    json_loads_calls.clear()
+    after_ttl_ts = now_ts + agent_scanner.MAX_TRACKER_CACHE_TTL_SEC + 5.0
+    res2 = scanner.get_max_tracker_20w(now=after_ttl_ts, use_cache=True)
+    assert extract_calls == []
+    assert json_loads_calls == []
+    assert res2 == res1
+
+    # Modify file_today: only file_today should be invalidated and re-parsed.
+    _write_codex_session(file_today, used_percent=97.0)
+    st = file_today.stat()
+    os.utime(file_today, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+
+    extract_calls.clear()
+    json_loads_calls.clear()
+    after_mod_ts = after_ttl_ts + agent_scanner.MAX_TRACKER_CACHE_TTL_SEC + 5.0
+    res3 = scanner.get_max_tracker_20w(now=after_mod_ts, use_cache=True)
+    assert extract_calls == [file_today]
+    assert len(json_loads_calls) == 1
+    assert res3["codex"]["days"][-1] == [97, 2]
+    assert res3["codex"]["days"][-2] == [85, 2]
+    assert res3["codex"]["days"][-6] == [-1, 1]
+
+    # Deleting a file prunes its entry from _codex_peak_cache on the next refresh.
+    file_no_limits.unlink()
+    extract_calls.clear()
+    after_del_ts = after_mod_ts + agent_scanner.MAX_TRACKER_CACHE_TTL_SEC + 5.0
+    res4 = scanner.get_max_tracker_20w(now=after_del_ts, use_cache=True)
+    assert extract_calls == []
+    assert str(file_no_limits) not in scanner._codex_peak_cache
+    assert len(scanner._codex_peak_cache) == 2
+    assert res4["codex"]["days"][-6] == [-1, -1]
+
+
+def test_codex_peak_cache_handles_stat_oserror_mid_scan(tmp_path: Path, monkeypatch) -> None:
+    now_dt = datetime(2026, 6, 15, 12, 0, 0)
+    now_ts = now_dt.timestamp()
+    codex_dir = tmp_path / "codex_sessions"
+
+    day0 = now_dt.date()
+    day_dir = codex_dir / day0.strftime("%Y") / day0.strftime("%m") / day0.strftime("%d")
+    file_ok = day_dir / "ok.jsonl"
+    file_vanished = day_dir / "vanished.jsonl"
+    _write_codex_session(file_ok, used_percent=63.0)
+    _write_codex_session(file_vanished, used_percent=99.0)
+
+    orig_stat = Path.stat
+
+    def flaky_stat(self: Path, *args, **kwargs):
+        if self == file_vanished:
+            raise FileNotFoundError(str(self))
+        return orig_stat(self, *args, **kwargs)
+
+    # Note: Path.is_file() also calls stat() internally; simulate the race where
+    # is_file() succeeds and the subsequent entry.stat() raises OSError.
+    orig_is_file = Path.is_file
+
+    def flaky_is_file(self: Path, *args, **kwargs) -> bool:
+        if self == file_vanished:
+            return True
+        return orig_is_file(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_file", flaky_is_file)
+    monkeypatch.setattr(Path, "stat", flaky_stat)
+
+    scanner = agent_scanner.LocalAgentScanner(
+        claude_projects_dir=tmp_path / "claude_empty",
+        codex_sessions_dir=codex_dir,
+        t3_providers_dir=tmp_path / "t3_empty",
+    )
+
+    res = scanner.get_max_tracker_20w(now=now_ts, use_cache=True)
+    assert res["codex"]["days"][-1] == [63, 1]
+    assert str(file_ok) in scanner._codex_peak_cache
+    assert str(file_vanished) not in scanner._codex_peak_cache
