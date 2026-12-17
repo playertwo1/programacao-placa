@@ -16,15 +16,20 @@
 
 #define MAX_APS 20
 #define PORTAL_SSID "Programacao-Placa"
+#define CONNECT_TIMEOUT_MS 20000
 
 typedef enum { VIEW_HOME, VIEW_LIST, VIEW_PASS, VIEW_CONNECTING, VIEW_PORTAL } view_t;
 
 static lv_obj_t *s_panel, *s_list, *s_status;
 static lv_obj_t *s_home_ssid, *s_home_status;
-static lv_obj_t *s_pass_hint, *s_conn_msg;
+static lv_obj_t *s_pass_hint, *s_pass_ta, *s_pass_eye_lbl;
+static lv_obj_t *s_conn_msg, *s_conn_bar, *s_conn_cancel_btn;
 static lv_timer_t *s_poll;
 static char s_chosen[33];
 static bool s_chosen_secure;
+static bool s_chosen_known;
+static bool s_pass_visible;
+static uint32_t s_conn_start_ms;
 static view_t s_view = VIEW_HOME;
 
 static void build_home_view(void);
@@ -47,7 +52,11 @@ static void clear_view_refs(void)
     s_home_ssid = NULL;
     s_home_status = NULL;
     s_pass_hint = NULL;
+    s_pass_ta = NULL;
+    s_pass_eye_lbl = NULL;
     s_conn_msg = NULL;
+    s_conn_bar = NULL;
+    s_conn_cancel_btn = NULL;
 }
 
 static void set_label_if_changed(lv_obj_t *lbl, const char *text)
@@ -59,6 +68,7 @@ static void set_label_if_changed(lv_obj_t *lbl, const char *text)
 void wifi_ui_close(void)
 {
     nav_pop_back(nav_voltar);
+    if (s_view == VIEW_CONNECTING && net_new_state() == NET_NEW_TRYING) net_connect_cancel();
     if (portal_active()) portal_stop();
     stop_poll();
     clear_view_refs();
@@ -97,6 +107,7 @@ static void nav_voltar(void)
         wifi_ui_close();
         return;
     }
+    if (s_view == VIEW_CONNECTING && net_new_state() == NET_NEW_TRYING) net_connect_cancel();
     if (portal_active()) portal_stop();
     nav_push_back(nav_voltar);
     build_home_view();
@@ -122,6 +133,24 @@ static void on_retry_connect(lv_event_t *e)
     }
 }
 
+static void on_forget_network(lv_event_t *e)
+{
+    (void)e;
+    if (nav_gesture_consumed()) return;
+    net_forget_known(s_chosen);
+    s_chosen_known = false;
+    build_list_view(false);
+}
+
+static void on_connect_cancel(lv_event_t *e)
+{
+    (void)e;
+    if (nav_gesture_consumed()) return;
+    stop_poll();
+    net_connect_cancel();
+    build_list_view(false);
+}
+
 static void build_connect_failed_view(void)
 {
     stop_poll();
@@ -139,18 +168,35 @@ static void build_connect_failed_view(void)
     lv_obj_t *ico = ui_label(s_panel, &font_inter_20, COL_RED, LV_SYMBOL_WARNING);
     lv_obj_set_pos(ico, 24, 198);
 
-    lv_obj_t *msg = ui_label(s_panel, &font_inter_20, COL_RED,
-                             "Não foi possível conectar. Verifique a senha.");
+    const char *err_txt = s_chosen_known
+                              ? "Não foi possível conectar com a senha salva."
+                              : "Não foi possível conectar. Verifique a senha.";
+    lv_obj_t *msg = ui_label(s_panel, &font_inter_20, COL_RED, err_txt);
     lv_obj_set_width(msg, 396);
     lv_label_set_long_mode(msg, LV_LABEL_LONG_MODE_WRAP);
     lv_obj_set_pos(msg, 60, 198);
 
-    ui_button(s_panel, 432, 80, 14, COL_SURFACE, COL_DIVIDER, 1, &font_inter_24, COL_IVORY,
-              s_chosen_secure ? "Tentar senha" : "Tentar de novo", on_retry_connect, NULL);
-    lv_obj_set_pos(lv_obj_get_child(s_panel, -1), 24, 292);
-    ui_button(s_panel, 432, 80, 14, COL_SURFACE, COL_DIVIDER, 1, &font_inter_24, COL_AMBER,
-              "Configurar pelo celular", on_portal_open, NULL);
-    lv_obj_set_pos(lv_obj_get_child(s_panel, -1), 24, 376);
+    if (s_chosen_known) {
+        lv_obj_t *retry_btn = ui_button(s_panel, 208, 80, 14, COL_SURFACE, COL_DIVIDER, 1,
+                                        &font_inter_20, COL_IVORY,
+                                        s_chosen_secure ? "Nova senha" : "Tentar de novo",
+                                        on_retry_connect, NULL);
+        lv_obj_set_pos(retry_btn, 24, 292);
+        lv_obj_t *forget_btn = ui_button(s_panel, 208, 80, 14, COL_SURFACE, COL_RED, 1,
+                                         &font_inter_20, COL_RED, "Esquecer rede",
+                                         on_forget_network, NULL);
+        lv_obj_set_pos(forget_btn, 248, 292);
+    } else {
+        lv_obj_t *retry_btn = ui_button(s_panel, 432, 80, 14, COL_SURFACE, COL_DIVIDER, 1,
+                                        &font_inter_24, COL_IVORY,
+                                        s_chosen_secure ? "Tentar senha" : "Tentar de novo",
+                                        on_retry_connect, NULL);
+        lv_obj_set_pos(retry_btn, 24, 292);
+    }
+    lv_obj_t *portal_btn = ui_button(s_panel, 432, 80, 14, COL_SURFACE, COL_DIVIDER, 1,
+                                     &font_inter_24, COL_AMBER,
+                                     "Configurar pelo celular", on_portal_open, NULL);
+    lv_obj_set_pos(portal_btn, 24, 376);
 }
 
 static void on_connect_done(lv_timer_t *t)
@@ -161,6 +207,20 @@ static void on_connect_done(lv_timer_t *t)
     build_home_view();
 }
 
+static void update_connect_progress(uint32_t elapsed_ms)
+{
+    if (elapsed_ms > CONNECT_TIMEOUT_MS) elapsed_ms = CONNECT_TIMEOUT_MS;
+    int pct = (int)((elapsed_ms * 100U) / CONNECT_TIMEOUT_MS);
+    if (s_conn_bar) lv_bar_set_value(s_conn_bar, pct, LV_ANIM_OFF);
+    if (s_conn_msg) {
+        int rem_s = (int)((CONNECT_TIMEOUT_MS - elapsed_ms + 999U) / 1000U);
+        char msg[64];
+        snprintf(msg, sizeof(msg), "%s (%ds)",
+                 s_chosen_known ? "Conectando com senha salva..." : "Conectando...", rem_s);
+        set_label_if_changed(s_conn_msg, msg);
+    }
+}
+
 static void on_connect_poll(lv_timer_t *t)
 {
     (void)t;
@@ -169,13 +229,24 @@ static void on_connect_poll(lv_timer_t *t)
         return;
     }
     net_new_state_t st = net_new_state();
-    if (st == NET_NEW_TRYING) return;
+    if (st == NET_NEW_TRYING) {
+        uint32_t elapsed = lv_tick_elaps(s_conn_start_ms);
+        if (elapsed >= CONNECT_TIMEOUT_MS) {
+            net_connect_cancel();
+            build_connect_failed_view();
+            return;
+        }
+        update_connect_progress(elapsed);
+        return;
+    }
 
     stop_poll();
     if (st == NET_NEW_OK) {
         char ip[16] = "";
         net_ip(ip, sizeof(ip));
         set_label_if_changed(s_status, "Conectado");
+        if (s_conn_bar) lv_bar_set_value(s_conn_bar, 100, LV_ANIM_OFF);
+        if (s_conn_cancel_btn) lv_obj_add_flag(s_conn_cancel_btn, LV_OBJ_FLAG_HIDDEN);
         if (s_conn_msg) {
             char msg[64];
             if (ip[0]) snprintf(msg, sizeof(msg), "Conectado · %s", ip);
@@ -195,40 +266,91 @@ static void build_connecting_view(void)
     clear_view_refs();
     lv_obj_clean(s_panel);
     s_view = VIEW_CONNECTING;
+    s_conn_start_ms = lv_tick_get();
 
     cabecalho("Wi-Fi", "Conectando...");
 
     lv_obj_t *ssid_lbl = ui_label(s_panel, &font_inter_24, COL_IVORY, s_chosen);
     lv_obj_set_width(ssid_lbl, 432);
     lv_label_set_long_mode(ssid_lbl, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_pos(ssid_lbl, 24, 156);
+    lv_obj_set_pos(ssid_lbl, 24, 140);
 
-    s_conn_msg = ui_label(s_panel, &font_inter_20, COL_MUTED, "Conectando...");
+    s_conn_msg = ui_label(s_panel, &font_inter_20, COL_MUTED, "");
     lv_obj_set_width(s_conn_msg, 432);
     lv_label_set_long_mode(s_conn_msg, LV_LABEL_LONG_MODE_WRAP);
-    lv_obj_set_pos(s_conn_msg, 24, 198);
+    lv_obj_set_pos(s_conn_msg, 24, 180);
+
+    s_conn_bar = lv_bar_create(s_panel);
+    lv_obj_set_size(s_conn_bar, 432, 12);
+    lv_obj_set_pos(s_conn_bar, 24, 244);
+    lv_bar_set_range(s_conn_bar, 0, 100);
+    lv_obj_set_style_radius(s_conn_bar, 6, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_conn_bar, lv_color_hex(COL_SURFACE), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_conn_bar, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(s_conn_bar, 6, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(s_conn_bar, lv_color_hex(COL_AMBER), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(s_conn_bar, LV_OPA_COVER, LV_PART_INDICATOR);
+
+    update_connect_progress(0);
+
+    s_conn_cancel_btn = ui_button(s_panel, 432, 80, 14, COL_SURFACE, COL_DIVIDER, 1,
+                                  &font_inter_24, COL_IVORY, "Cancelar",
+                                  on_connect_cancel, NULL);
+    lv_obj_set_pos(s_conn_cancel_btn, 24, 376);
 
     s_poll = lv_timer_create(on_connect_poll, 300, NULL);
 }
 
 // ---------- senha ----------
 
+static void submit_password(void)
+{
+    if (!s_pass_ta) return;
+    const char *pass = lv_textarea_get_text(s_pass_ta);
+    size_t len = strlen(pass);
+    if (len < 8 || len > 63) {
+        if (s_pass_hint) {
+            lv_label_set_text(s_pass_hint, "Senha deve ter 8 a 63 caracteres");
+            lv_obj_set_style_text_color(s_pass_hint, lv_color_hex(COL_RED), 0);
+        }
+        return;
+    }
+    net_connect_new(s_chosen, pass);
+    build_connecting_view();
+}
+
+static void on_pass_toggle(lv_event_t *e)
+{
+    (void)e;
+    if (nav_gesture_consumed() || !s_pass_ta) return;
+    s_pass_visible = !s_pass_visible;
+    lv_textarea_set_password_mode(s_pass_ta, !s_pass_visible);
+    if (s_pass_eye_lbl) {
+        lv_label_set_text(s_pass_eye_lbl, s_pass_visible ? LV_SYMBOL_EYE_CLOSE : LV_SYMBOL_EYE_OPEN);
+        lv_obj_set_style_text_color(s_pass_eye_lbl,
+                                    lv_color_hex(s_pass_visible ? COL_AMBER : COL_IVORY), 0);
+    }
+}
+
+static void on_pass_submit(lv_event_t *e)
+{
+    (void)e;
+    if (nav_gesture_consumed()) return;
+    submit_password();
+}
+
+static void on_pass_back(lv_event_t *e)
+{
+    (void)e;
+    if (nav_gesture_consumed()) return;
+    build_list_view(false);
+}
+
 static void on_kb(lv_event_t *e)
 {
-    lv_obj_t *kb = lv_event_get_target(e);
     lv_event_code_t code = lv_event_get_code(e);
     if (code == LV_EVENT_READY) {
-        const char *pass = lv_textarea_get_text(lv_keyboard_get_textarea(kb));
-        size_t len = strlen(pass);
-        if (len < 8 || len > 63) {
-            if (s_pass_hint) {
-                lv_label_set_text(s_pass_hint, "Senha deve ter 8 a 63 caracteres");
-                lv_obj_set_style_text_color(s_pass_hint, lv_color_hex(COL_RED), 0);
-            }
-            return;
-        }
-        net_connect_new(s_chosen, pass);
-        build_connecting_view();
+        submit_password();
     } else if (code == LV_EVENT_CANCEL) {
         build_list_view(false);
     }
@@ -240,6 +362,7 @@ static void build_password_view(void)
     clear_view_refs();
     lv_obj_clean(s_panel);
     s_view = VIEW_PASS;
+    s_pass_visible = false;
 
     char title[64];
     snprintf(title, sizeof(title), "Senha de %.32s", s_chosen);
@@ -247,23 +370,42 @@ static void build_password_view(void)
     lv_obj_set_width(t, 432);
     lv_label_set_long_mode(t, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_style_text_align(t, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 24);
+    lv_obj_set_pos(t, 24, 12);
 
-    lv_obj_t *ta = lv_textarea_create(s_panel);
-    lv_textarea_set_one_line(ta, true);
-    lv_textarea_set_max_length(ta, 64);
-    lv_obj_set_width(ta, 420);
-    lv_obj_set_style_text_font(ta, &font_inter_20, 0);
-    lv_obj_align(ta, LV_ALIGN_TOP_MID, 0, 70);
-    lv_obj_add_state(ta, LV_STATE_FOCUSED);
+    s_pass_ta = lv_textarea_create(s_panel);
+    lv_textarea_set_one_line(s_pass_ta, true);
+    lv_textarea_set_password_mode(s_pass_ta, true);
+    lv_textarea_set_max_length(s_pass_ta, 64);
+    lv_obj_set_size(s_pass_ta, 368, 48);
+    lv_obj_set_style_text_font(s_pass_ta, &font_inter_20, 0);
+    lv_obj_set_pos(s_pass_ta, 24, 48);
+    lv_obj_add_state(s_pass_ta, LV_STATE_FOCUSED);
 
-    s_pass_hint = ui_label(s_panel, &font_inter_20, COL_MUTED, "OK conecta · X volta");
-    lv_obj_align(s_pass_hint, LV_ALIGN_TOP_MID, 0, 130);
+    lv_obj_t *eye_btn = ui_button(s_panel, 56, 48, 12, COL_SURFACE, COL_DIVIDER, 1,
+                                  &font_inter_20, COL_IVORY, LV_SYMBOL_EYE_OPEN,
+                                  on_pass_toggle, NULL);
+    lv_obj_set_pos(eye_btn, 400, 48);
+    s_pass_eye_lbl = lv_obj_get_child(eye_btn, 0);
+
+    s_pass_hint = ui_label(s_panel, &font_inter_20, COL_MUTED, "8 a 63 caracteres");
+    lv_obj_set_width(s_pass_hint, 432);
+    lv_obj_set_style_text_align(s_pass_hint, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(s_pass_hint, 24, 100);
+
+    lv_obj_t *back_btn = ui_button(s_panel, 208, 48, 12, COL_SURFACE, COL_DIVIDER, 1,
+                                   &font_inter_20, COL_IVORY, LV_SYMBOL_LEFT " Voltar",
+                                   on_pass_back, NULL);
+    lv_obj_set_pos(back_btn, 24, 128);
+
+    lv_obj_t *conn_btn = ui_button(s_panel, 208, 48, 12, COL_SURFACE, COL_AMBER, 1,
+                                   &font_inter_20, COL_AMBER, "Conectar",
+                                   on_pass_submit, NULL);
+    lv_obj_set_pos(conn_btn, 248, 128);
 
     lv_obj_t *kb = lv_keyboard_create(s_panel);
     lv_obj_set_size(kb, 480, 290);
     lv_obj_align(kb, LV_ALIGN_BOTTOM_MID, 0, 0);
-    lv_keyboard_set_textarea(kb, ta);
+    lv_keyboard_set_textarea(kb, s_pass_ta);
     lv_obj_add_event_cb(kb, on_kb, LV_EVENT_READY, NULL);
     lv_obj_add_event_cb(kb, on_kb, LV_EVENT_CANCEL, NULL);
 }
@@ -276,6 +418,14 @@ static void on_ap(lv_event_t *e)
     const net_ap_t *rede = lv_event_get_user_data(e);
     strlcpy(s_chosen, rede->ssid, sizeof(s_chosen));
     s_chosen_secure = rede->secure;
+    s_chosen_known = rede->known;
+    if (rede->known) {
+        if (net_connect_known(s_chosen)) {
+            build_connecting_view();
+            return;
+        }
+        s_chosen_known = false;
+    }
     if (!rede->secure) {
         net_connect_new(s_chosen, "");
         build_connecting_view();
@@ -303,8 +453,8 @@ static bool populate_list(void)
     for (int i = 0; i < n; i++) {
         char line[128];
         const char *bars = redes[i].rssi > -60 ? "forte" : redes[i].rssi > -75 ? "médio" : "fraco";
-        snprintf(line, sizeof(line), "%.32s%s  (%.7s · %s)",
-                 redes[i].ssid, redes[i].known ? " *" : "", bars,
+        snprintf(line, sizeof(line), "%.32s\n%s · %s",
+                 redes[i].ssid, bars,
                  redes[i].secure ? "protegida" : "aberta");
         net_ap_t *rede = lv_malloc(sizeof(*rede));
         if (!rede) break;
@@ -314,6 +464,18 @@ static bool populate_list(void)
         lv_obj_set_style_bg_color(b, lv_color_black(), 0);
         lv_obj_set_style_text_color(b, lv_color_hex(COL_IVORY), 0);
         lv_obj_set_style_min_height(b, 80, 0);  // alvo de toque confortável
+        if (redes[i].known) {
+            lv_obj_t *badge = ui_label(b, &font_inter_20, COL_AMBER, "Salva");
+            lv_obj_set_flex_grow(badge, 0);
+            lv_obj_set_style_bg_color(badge, lv_color_hex(COL_SURFACE), 0);
+            lv_obj_set_style_bg_opa(badge, LV_OPA_COVER, 0);
+            lv_obj_set_style_border_width(badge, 1, 0);
+            lv_obj_set_style_border_color(badge, lv_color_hex(COL_AMBER), 0);
+            lv_obj_set_style_border_opa(badge, LV_OPA_COVER, 0);
+            lv_obj_set_style_radius(badge, 8, 0);
+            lv_obj_set_style_pad_hor(badge, 10, 0);
+            lv_obj_set_style_pad_ver(badge, 4, 0);
+        }
         lv_obj_add_event_cb(b, on_ap, LV_EVENT_CLICKED, rede);
         lv_obj_add_event_cb(b, liberar_rede, LV_EVENT_DELETE, rede);
     }

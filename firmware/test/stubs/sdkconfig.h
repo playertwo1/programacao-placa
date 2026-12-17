@@ -5,6 +5,8 @@
 #define CONFIG_MQTT_BROKER_URI ""
 #define CONFIG_MQTT_USER ""
 #define CONFIG_MQTT_PASS ""
+#define CONFIG_WIFI_SSID ""
+#define CONFIG_WIFI_PASSWORD ""
 
 static inline size_t test_strlcpy(char *d, const char *s, size_t n)
 {

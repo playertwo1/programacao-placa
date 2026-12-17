@@ -28,6 +28,12 @@ int net_scan_results(net_ap_t *out, int max);
 
 // Conecta a uma rede nova; ela só é guardada depois de conectar.
 void net_connect_new(const char *ssid, const char *password);
+// Conecta usando a senha já guardada na NVS para esse SSID. Devolve false se não existir.
+bool net_connect_known(const char *ssid);
+// Remove uma rede guardada da NVS (e limpa a marcação na última busca). Devolve true se removida.
+bool net_forget_known(const char *ssid);
+// Cancela uma tentativa de conexão iniciada pela tela.
+void net_connect_cancel(void);
 
 typedef enum { NET_NEW_NONE, NET_NEW_TRYING, NET_NEW_OK, NET_NEW_FAILED } net_new_state_t;
 net_new_state_t net_new_state(void);

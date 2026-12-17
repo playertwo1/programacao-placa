@@ -45,6 +45,8 @@ bool net_time_synced(void) { return true; }
 void net_ip(char *b, size_t l) { snprintf(b, l, "192.168.0.50"); }
 void net_ssid(char *b, size_t l) { snprintf(b, l, "CasaSim"); }
 void net_scan(void) {}
+static bool s_sim_known_casa = true;
+static net_new_state_t s_sim_new_state = NET_NEW_NONE;
 int net_scan_results(net_ap_t *o, int max)
 {
     static const char *n[] = {"CasaSim", "Vizinho 5G", "Cafe Aberto"};
@@ -52,12 +54,25 @@ int net_scan_results(net_ap_t *o, int max)
     for (int i = 0; i < c; i++) {
         memset(&o[i], 0, sizeof o[i]);
         snprintf(o[i].ssid, sizeof o[i].ssid, "%s", n[i]);
-        o[i].rssi = -45 - 15 * i; o[i].secure = i != 2; o[i].known = i == 0;
+        o[i].rssi = -45 - 15 * i; o[i].secure = i != 2; o[i].known = (i == 0 && s_sim_known_casa);
     }
     return c;
 }
-void net_connect_new(const char *s, const char *p) { (void)s; (void)p; }
-net_new_state_t net_new_state(void) { return NET_NEW_NONE; }
+void net_connect_new(const char *s, const char *p) { (void)s; (void)p; s_sim_new_state = NET_NEW_TRYING; }
+bool net_connect_known(const char *s)
+{
+    if (!s || strcmp(s, "CasaSim") != 0 || !s_sim_known_casa) return false;
+    s_sim_new_state = NET_NEW_TRYING;
+    return true;
+}
+bool net_forget_known(const char *s)
+{
+    if (!s || strcmp(s, "CasaSim") != 0 || !s_sim_known_casa) return false;
+    s_sim_known_casa = false;
+    return true;
+}
+void net_connect_cancel(void) { s_sim_new_state = NET_NEW_NONE; }
+net_new_state_t net_new_state(void) { return s_sim_new_state; }
 bool net_ap_start(const char *s, const char *p) { (void)s; (void)p; return false; }
 void net_ap_stop(void) {}
 bool net_ap_active(void) { return false; }
