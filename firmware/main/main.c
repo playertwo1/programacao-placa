@@ -22,7 +22,6 @@
 #include "cJSON.h"
 #include "battery.h"
 #include "notif_ui.h"
-#include "extras.h"
 #include "fonts.h"
 #include "harness.h"
 #include "historico_agentes.h"
@@ -657,6 +656,43 @@ static void *cjson_malloc_psram(size_t n)
     return p ? p : malloc(n);
 }
 
+// Remove credenciais legadas do módulo extras (Home Assistant) e a chave b_key do hub.
+static void limpar_nvs_legado(void)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open("extras", NVS_READONLY, &h);
+    if (err == ESP_OK) {
+        nvs_close(h);
+        if (nvs_open("extras", NVS_READWRITE, &h) == ESP_OK) {
+            err = nvs_erase_all(h);
+            if (err == ESP_OK) {
+                nvs_commit(h);
+            } else if (err != ESP_ERR_NVS_NOT_FOUND) {
+                ESP_LOGW(TAG, "falha ao limpar NVS legado (extras): %s", esp_err_to_name(err));
+            }
+            nvs_close(h);
+        }
+    } else if (err != ESP_ERR_NVS_NOT_FOUND) {
+        ESP_LOGW(TAG, "falha ao abrir NVS legado (extras): %s", esp_err_to_name(err));
+    }
+
+    err = nvs_open("hub", NVS_READONLY, &h);
+    if (err == ESP_OK) {
+        nvs_close(h);
+        if (nvs_open("hub", NVS_READWRITE, &h) == ESP_OK) {
+            err = nvs_erase_key(h, "b_key");
+            if (err == ESP_OK) {
+                nvs_commit(h);
+            } else if (err != ESP_ERR_NVS_NOT_FOUND) {
+                ESP_LOGW(TAG, "falha ao apagar chave legada b_key: %s", esp_err_to_name(err));
+            }
+            nvs_close(h);
+        }
+    } else if (err != ESP_ERR_NVS_NOT_FOUND) {
+        ESP_LOGW(TAG, "falha ao abrir NVS hub para limpeza: %s", esp_err_to_name(err));
+    }
+}
+
 void app_main(void)
 {
     // cJSON na PSRAM: com SPIRAM_MALLOC_ALWAYSINTERNAL=2048 todo no pequeno cairia na RAM interna.
@@ -669,6 +705,7 @@ void app_main(void)
         err = nvs_flash_init();
     }
     ESP_ERROR_CHECK(err);
+    limpar_nvs_legado();
     persist_init();
     produto_ganchos_registrar();
 
@@ -736,7 +773,6 @@ void app_main(void)
 
     net_start();
     mqtt_link_start();
-    extras_init();
     hub_init();
     clawd_iniciar();  // Clawd na tela inicial, reagindo aos agentes do Lumen
 

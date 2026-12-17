@@ -33,26 +33,6 @@ menu "Rede Wi-Fi"
 
 endmenu
 
-menu "Assistente (assinatura ChatGPT)"
-
-    config CHATGPT_REFRESH_TOKEN
-        string "Token de renovação do ChatGPT"
-        default ""
-        help
-            Preenchido por tools/chatgpt_oauth/provisionar.py. Vazio = assistente desligado.
-            Fica em sdkconfig, fora do git. Depois do primeiro uso a placa guarda o token
-            renovado na NVS e usa aquele.
-
-    config CHATGPT_ACCOUNT_ID
-        string "Conta do ChatGPT (account id)"
-        default ""
-
-    config CHATGPT_MODEL
-        string "Modelo"
-        default "gpt-6-luna"
-
-endmenu
-
 menu "Hub (PC / Relay / Casa)"
 
     config HUB_USAGE_URL

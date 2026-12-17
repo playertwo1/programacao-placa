@@ -106,8 +106,6 @@ const char *portal_code(void) { return "000000"; }
 
 // ---- tempo / clima ----
 void weather_start(void) {}
-bool weather_set_city_sync(const char *c, char *o, size_t l) { (void)c; snprintf(o, l, "24°C, nublado"); return true; }
-void weather_request_city(const char *c) { (void)c; }
 bool weather_summary_idle(char *b, size_t l) { snprintf(b, l, "24°"); return true; }
 void weather_format_for_prompt(char *b, size_t l) { snprintf(b, l, "24°C, nublado"); }
 void weather_get_city(char *b, size_t l) { snprintf(b, l, "São Paulo"); }

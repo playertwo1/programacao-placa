@@ -11,12 +11,10 @@
 #include "esp_timer.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
-#include "extras.h"
 #include "hub.h"
 #include "mqtt_link.h"
 #include "net.h"
 #include "sdkconfig.h"
-#include "weather.h"
 
 static const char *TAG = "portal";
 
@@ -319,15 +317,11 @@ static esp_err_t handle_get_root(httpd_req_t *req)
     }
     s_last_req_us = esp_timer_get_time();
     char ssid[33] = {0}, ssid_esc[128] = {0};
-    char ha_url[128] = {0}, ha_esc[256] = {0};
     net_ssid(ssid, sizeof(ssid));
     html_escape(ssid, ssid_esc, sizeof(ssid_esc));
-    extras_get_ha_url(ha_url, sizeof(ha_url));
-    html_escape(ha_url, ha_esc, sizeof(ha_esc));
 
     static const char *badge_saved = "<span class=\"saved\">Salvo na placa</span>";
     const char *wifi_saved = net_configured() ? badge_saved : "";
-    const char *ha_saved = extras_has_ha_token() ? badge_saved : "";
 
     char u_url[128] = {0}, b_url[128] = {0}, r_url[128] = {0};
     char u_esc[256] = {0}, b_esc[256] = {0}, r_esc[256] = {0};
@@ -468,12 +462,6 @@ static esp_err_t handle_get_root(httpd_req_t *req)
     if (n > 0 && n < PORTAL_HTML_BUF_SIZE) {
         n += snprintf(
             html + n, (size_t)(PORTAL_HTML_BUF_SIZE - n),
-            "<label for=\"ha_url\">Home Assistant</label>"
-            "<input id=\"ha_url\" name=\"ha_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://homeassistant.local:8123\" aria-describedby=\"hint-ha_url\">"
-            "<p id=\"hint-ha_url\" class=\"hint\">https:// ou http:// local.</p>"
-            "<div class=\"lbl\"><label for=\"ha_token\">Token do Home Assistant</label>%s</div>"
-            "<input id=\"ha_token\" name=\"ha_token\" type=\"password\" maxlength=\"255\" aria-describedby=\"hint-ha_token\">"
-            "<p id=\"hint-ha_token\" class=\"hint\">Deixe vazio para manter.</p>"
             "</details>"
             "<button id=\"btn\" type=\"submit\">Salvar</button>"
             "</form></main>"
@@ -548,8 +536,7 @@ static esp_err_t handle_get_root(httpd_req_t *req)
             "['usage_url',0,'Tokenserver: use https:// ou http:// só com endereço da rede local'],"
             "['bridge_url',0,'Ponte Lumen: use https:// ou http:// só com endereço da rede local'],"
             "['relay_url',2,'Relay precisa começar com https://'],"
-            "['mqtt_uri',1,'Servidor MQTT precisa começar com mqtts://'],"
-            "['ha_url',0,'Home Assistant: use https:// ou http:// só com endereço da rede local']"
+            "['mqtt_uri',1,'Servidor MQTT precisa começar com mqtts://']"
             "];"
             "for(var i=0;i<cs.length;i++){"
             "var el=f.elements[cs[i][0]];"
@@ -635,8 +622,7 @@ static esp_err_t handle_get_root(httpd_req_t *req)
             "});"
             "})();"
             "</script>"
-            "</body></html>",
-            ha_esc, ha_saved);
+            "</body></html>");
     }
 
     httpd_resp_set_type(req, "text/html; charset=utf-8");
@@ -692,7 +678,6 @@ static esp_err_t handle_post_save(httpd_req_t *req)
     struct {
         char ssid[65];
         char pass[65];
-        char city[65];
         char m_uri[128];
         char m_user[64];
         char m_pass[96];
@@ -700,14 +685,11 @@ static esp_err_t handle_post_save(httpd_req_t *req)
         char b_url[128];
         char r_url[128];
         char r_key[128];
-        char ha_url[128];
-        char ha_tok[256];
         char code[16];
         char c_m_uri[128];
         char c_u_url[128];
         char c_b_url[128];
         char c_r_url[128];
-        char c_ha_url[128];
     } *campos = heap_caps_calloc(1, sizeof(*campos), MALLOC_CAP_SPIRAM);
     if (!campos) {
         free(body);
@@ -716,7 +698,7 @@ static esp_err_t handle_post_save(httpd_req_t *req)
         return ESP_OK;
     }
 
-    bool has_hub_fields = false, has_ha_fields = false, has_mqtt = false;
+    bool has_hub_fields = false, has_mqtt = false;
     char *saveptr = NULL;
     for (char *pair = strtok_r(body, "&", &saveptr);
          pair != NULL;
@@ -731,7 +713,6 @@ static esp_err_t handle_post_save(httpd_req_t *req)
 
         if (strcmp(key, "ssid") == 0) strlcpy(campos->ssid, val, sizeof(campos->ssid));
         else if (strcmp(key, "pass") == 0) strlcpy(campos->pass, val, sizeof(campos->pass));
-        else if (strcmp(key, "city") == 0) strlcpy(campos->city, val, sizeof(campos->city));
         else if (strcmp(key, "mqtt_uri") == 0) { strlcpy(campos->m_uri, val, sizeof(campos->m_uri)); has_mqtt = true; }
         else if (strcmp(key, "mqtt_user") == 0) strlcpy(campos->m_user, val, sizeof(campos->m_user));
         else if (strcmp(key, "mqtt_pass") == 0) strlcpy(campos->m_pass, val, sizeof(campos->m_pass));
@@ -739,8 +720,6 @@ static esp_err_t handle_post_save(httpd_req_t *req)
         else if (strcmp(key, "bridge_url") == 0) { strlcpy(campos->b_url, val, sizeof(campos->b_url)); has_hub_fields = true; }
         else if (strcmp(key, "relay_url") == 0) { strlcpy(campos->r_url, val, sizeof(campos->r_url)); has_hub_fields = true; }
         else if (strcmp(key, "relay_key") == 0) { strlcpy(campos->r_key, val, sizeof(campos->r_key)); has_hub_fields = true; }
-        else if (strcmp(key, "ha_url") == 0) { strlcpy(campos->ha_url, val, sizeof(campos->ha_url)); has_ha_fields = true; }
-        else if (strcmp(key, "ha_token") == 0) { strlcpy(campos->ha_tok, val, sizeof(campos->ha_tok)); has_ha_fields = true; }
         else if (strcmp(key, "code") == 0) strlcpy(campos->code, val, sizeof(campos->code));
     }
 
@@ -761,7 +740,6 @@ static esp_err_t handle_post_save(httpd_req_t *req)
     }
 
     // So valida o que mudou: valores antigos ja guardados nao travam o salvar.
-    extras_get_ha_url(campos->c_ha_url, sizeof(campos->c_ha_url));
     mqtt_link_get_broker(campos->c_m_uri, sizeof(campos->c_m_uri), NULL, 0);
     hub_get_urls(campos->c_u_url, sizeof(campos->c_u_url), campos->c_b_url, sizeof(campos->c_b_url),
                  campos->c_r_url, sizeof(campos->c_r_url));
@@ -779,9 +757,6 @@ static esp_err_t handle_post_save(httpd_req_t *req)
     } else if (strcmp(campos->u_url, campos->c_u_url) && !url_valida(campos->u_url, 0)) {
         bad = "Tokenserver: use https:// ou http:// só com endereço da rede local";
         bad_field = "usage_url";
-    } else if (strcmp(campos->ha_url, campos->c_ha_url) && !url_valida(campos->ha_url, 0)) {
-        bad = "Home Assistant: use https:// ou http:// só com endereço da rede local";
-        bad_field = "ha_url";
     }
     if (bad) {
         free(body);
@@ -790,13 +765,9 @@ static esp_err_t handle_post_save(httpd_req_t *req)
         return ESP_OK;
     }
 
-    if (campos->city[0]) weather_request_city(campos->city);
     if (has_mqtt) mqtt_link_set_broker(campos->m_uri[0] ? campos->m_uri : NULL, campos->m_user, campos->m_pass);  // uri/senha vazias mantem as atuais
     if (has_hub_fields) {
         hub_set_urls(campos->u_url, campos->b_url, campos->r_url, campos->r_key[0] ? campos->r_key : NULL);
-    }
-    if (has_ha_fields) {
-        extras_set_ha(campos->ha_url, campos->ha_tok[0] ? campos->ha_tok : NULL);
     }
     char cur_ssid[33] = "";
     net_ssid(cur_ssid, sizeof(cur_ssid));

@@ -28,7 +28,6 @@
 #include "nvs.h"
 #include <dirent.h>
 #include <sys/stat.h>
-#include "extras.h"
 #include "fonts.h"
 #include "hub.h"
 #include "historico_agentes.h"
@@ -746,21 +745,6 @@ static void handle_line(const char *line)
         bool ok = hub_run_self_test(rep, sizeof(rep));
         usj_printf("%s hub test %s min_int=%u\n", ok ? "OK" : "ERR", rep,
                    (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
-    } else if (strcmp(line, "extras test") == 0) {
-        char *w = heap_caps_calloc(1, 512, MALLOC_CAP_SPIRAM);
-        char hrep[160] = "";
-        bool wok = w && extras_web_search("Brasil", w, 512);
-        bool hok = extras_home_control("ligar", "Luz da sala", hrep, sizeof(hrep));
-        int prev_c = bento_get_character();
-        bento_set_character(1);
-        bool cok = (bento_get_character() == 1);
-        bento_set_character(prev_c);
-        usj_printf("%s extras test web=%d home=%d char=%d web_len=%d min_int=%u\n",
-                   (wok && hok && cok) ? "OK" : "ERR",
-                   wok ? 1 : 0, hok ? 1 : 0, cok ? 1 : 0,
-                   w ? (int)strlen(w) : 0,
-                   (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
-        free(w);
     } else if (strncmp(line, "remind_past ", 12) == 0) {
         time_t now = time(NULL);
         bool ok = (now > 1700000000) && tasks_add_timed(line + 12, (int64_t)now - 300);
