@@ -979,6 +979,7 @@ class LocalAgentScanner:
         self._tracker_cached_at = 0.0
         self._tracker_cached_payload: dict[str, Any] | None = None
         self._parse_cache: ParseCache = {}
+        self._codex_peak_cache: dict[str, tuple[int, int, int | None]] = {}
 
     def get_agent_status_v2(
         self,
@@ -1104,6 +1105,10 @@ class LocalAgentScanner:
                 and (now_ts - self._tracker_cached_at) < MAX_TRACKER_CACHE_TTL_SEC
             ):
                 return self._tracker_cached_payload
+            codex_peak_snapshot = dict(self._codex_peak_cache)
+
+        codex_peak_updates: dict[str, tuple[int, int, int | None]] = {}
+        seen_codex_keys: set[str] = set()
 
         today = datetime.fromtimestamp(now_ts).date()
         claude_counts = [0] * MAX_TRACKER_DAYS
@@ -1144,8 +1149,23 @@ class LocalAgentScanner:
                     for entry in day_dir.iterdir():
                         if not entry.is_file() or entry.suffix != ".jsonl":
                             continue
+                        try:
+                            st = entry.stat()
+                        except OSError:
+                            continue
                         codex_counts[idx] += 1
-                        pct = _extract_codex_max_pct(entry)
+                        cache_key = str(entry)
+                        seen_codex_keys.add(cache_key)
+                        cached = codex_peak_snapshot.get(cache_key)
+                        if (
+                            cached is not None
+                            and cached[0] == st.st_mtime_ns
+                            and cached[1] == st.st_size
+                        ):
+                            pct = cached[2]
+                        else:
+                            pct = _extract_codex_max_pct(entry)
+                            codex_peak_updates[cache_key] = (st.st_mtime_ns, st.st_size, pct)
                         if pct is not None and pct > codex_peaks[idx]:
                             codex_peaks[idx] = pct
                 except OSError:
@@ -1189,6 +1209,10 @@ class LocalAgentScanner:
             "codex": codex_pack,
         }
         with self._lock:
+            for k in list(self._codex_peak_cache):
+                if k not in seen_codex_keys:
+                    del self._codex_peak_cache[k]
+            self._codex_peak_cache.update(codex_peak_updates)
             if use_cache:
                 self._tracker_cached_at = now_ts
                 self._tracker_cached_payload = payload
