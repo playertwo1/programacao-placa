@@ -896,10 +896,6 @@ def _default_pairing_key_candidates(
     return candidates
 
 
-def _default_pairing_key_paths() -> list[Path]:
-    return [path for _, path in _default_pairing_key_candidates()]
-
-
 def _pairing_file_candidates(
     key_file: Path | None = None,
     local_state_path: Path | None = None,

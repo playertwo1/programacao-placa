@@ -13,7 +13,6 @@
 #include "esp_timer.h"
 #include "http_util.h"
 #include "persist.h"
-#include "util.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
@@ -30,7 +29,6 @@
 static const char *TAG = "weather";
 
 static SemaphoreHandle_t s_lock;
-static SemaphoreHandle_t s_fetch_lock;
 static persist_debounce_t s_save_db;
 static TaskHandle_t s_task;
 
@@ -45,9 +43,6 @@ static int s_cur_temp = 0;
 static int s_cur_code = -1;
 static int s_tom_temp_max = 0;
 static int s_tom_code = -1;
-
-static char s_pending_city[CITY_MAX];
-static bool s_has_pending_city = false;
 
 static const char *wmo_to_pt(int code)
 {
@@ -156,18 +151,10 @@ static void nvs_load(void)
     nvs_close(h);
 }
 
-static bool ai_is_idle(void)
-{
-    return true;
-}
-
-static void wait_net_and_ai_idle(void)
+static void wait_net(void)
 {
     while (!net_connected()) {
         (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(5000));
-    }
-    while (!ai_is_idle()) {
-        vTaskDelay(pdMS_TO_TICKS(500));
     }
 }
 
@@ -217,50 +204,6 @@ static void try_geoip(void)
         }
     }
     cJSON_Delete(root);
-}
-
-static bool geocode_city(const char *city_name)
-{
-    if (!city_name || !city_name[0]) return false;
-
-    char encoded[CITY_MAX * 3];
-    url_encode(city_name, encoded, sizeof(encoded));
-
-    char url[320];
-    snprintf(url, sizeof(url),
-             "https://geocoding-api.open-meteo.com/v1/search?name=%s&count=1&language=pt&format=json",
-             encoded);
-
-    char *body = http_get_psram(url, 8000);
-    if (!body) return false;
-
-    cJSON *root = cJSON_Parse(body);
-    free(body);
-    if (!root) return false;
-
-    bool ok = false;
-    const cJSON *results = cJSON_GetObjectItemCaseSensitive(root, "results");
-    if (cJSON_IsArray(results) && cJSON_GetArraySize(results) > 0) {
-        const cJSON *first = cJSON_GetArrayItem(results, 0);
-        const cJSON *j_name = cJSON_GetObjectItemCaseSensitive(first, "name");
-        double lat = 0.0, lon = 0.0;
-        if (cJSON_IsString(j_name) && j_name->valuestring && j_name->valuestring[0] &&
-            json_as_double(cJSON_GetObjectItemCaseSensitive(first, "latitude"), &lat) &&
-            json_as_double(cJSON_GetObjectItemCaseSensitive(first, "longitude"), &lon) &&
-            valid_coords(lat, lon)) {
-            xSemaphoreTake(s_lock, portMAX_DELAY);
-            strlcpy(s_city, j_name->valuestring, sizeof(s_city));
-            s_lat = lat;
-            s_lon = lon;
-            s_custom = true;
-            xSemaphoreGive(s_lock);
-            schedule_save();
-            ok = true;
-            ESP_LOGI(TAG, "Cidade definida: %s (%.4f, %.4f)", j_name->valuestring, lat, lon);
-        }
-    }
-    cJSON_Delete(root);
-    return ok;
 }
 
 static bool fetch_forecast(void)
@@ -320,50 +263,21 @@ static void weather_task(void *arg)
 {
     (void)arg;
     for (;;) {
-        wait_net_and_ai_idle();
+        wait_net();
 
-        char pending[CITY_MAX] = {0};
-        bool do_pending = false;
         bool do_geoip = false;
 
         xSemaphoreTake(s_lock, portMAX_DELAY);
-        if (s_has_pending_city) {
-            strlcpy(pending, s_pending_city, sizeof(pending));
-            s_has_pending_city = false;
-            do_pending = true;
-        } else if (!s_custom && !s_geo_tried) {
+        if (!s_custom && !s_geo_tried) {
             s_geo_tried = true;
             do_geoip = true;
         }
         xSemaphoreGive(s_lock);
 
-        /* nunca espera rede/IA com o fetch_lock: weather_set_city_sync roda na IA */
-        wait_net_and_ai_idle();
-        bool ok = false;
-        if (xSemaphoreTake(s_fetch_lock, pdMS_TO_TICKS(30000)) == pdTRUE) {
-            if (do_pending) {
-                (void)geocode_city(pending);
-            } else if (do_geoip) {
-                try_geoip();
-            }
-            ok = fetch_forecast();
-            xSemaphoreGive(s_fetch_lock);
-        } else {
-            // lock ocupado pela IA: devolve o pedido para a proxima volta
-            xSemaphoreTake(s_lock, portMAX_DELAY);
-            if (do_pending && !s_has_pending_city) {
-                strlcpy(s_pending_city, pending, sizeof(s_pending_city));
-                s_has_pending_city = true;
-            }
-            if (do_geoip) s_geo_tried = false;
-            xSemaphoreGive(s_lock);
+        if (do_geoip) {
+            try_geoip();
         }
-
-        bool more_pending = false;
-        xSemaphoreTake(s_lock, portMAX_DELAY);
-        more_pending = s_has_pending_city;
-        xSemaphoreGive(s_lock);
-        if (more_pending) continue;
+        bool ok = fetch_forecast();
 
         uint32_t wait_ms = ok ? REFRESH_OK_MS : REFRESH_RETRY_MS;
         (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms));
@@ -374,7 +288,6 @@ void weather_start(void)
 {
     if (s_task) return;
     if (!s_lock) s_lock = xSemaphoreCreateMutex();
-    if (!s_fetch_lock) s_fetch_lock = xSemaphoreCreateMutex();
     persist_debounce_init(&s_save_db, "weather_save", on_save_timer);
 
     nvs_load();
@@ -386,35 +299,6 @@ void weather_start(void)
         ESP_LOGE(TAG, "falha ao criar task weather");
         s_task = NULL;
     }
-}
-
-bool weather_set_city_sync(const char *city_name, char *out_summary, size_t len)
-{
-    if (out_summary && len > 0) out_summary[0] = '\0';
-    if (!s_lock || !s_fetch_lock || !city_name || !city_name[0]) return false;
-    if (!net_connected()) return false;
-
-    if (xSemaphoreTake(s_fetch_lock, pdMS_TO_TICKS(30000)) != pdTRUE) return false;
-    bool ok = geocode_city(city_name);
-    if (ok && net_connected()) {
-        ok = fetch_forecast();
-    }
-    xSemaphoreGive(s_fetch_lock);
-
-    if (ok && out_summary && len > 0) {
-        weather_summary_idle(out_summary, len);
-    }
-    return ok;
-}
-
-void weather_request_city(const char *city_name)
-{
-    if (!s_lock || !city_name || !city_name[0]) return;
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    strlcpy(s_pending_city, city_name, sizeof(s_pending_city));
-    s_has_pending_city = true;
-    xSemaphoreGive(s_lock);
-    if (s_task) xTaskNotifyGive(s_task);
 }
 
 bool weather_summary_idle(char *buf, size_t len)
