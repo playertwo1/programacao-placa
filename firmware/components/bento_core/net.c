@@ -69,7 +69,8 @@ static void known_save(void)
     nvs_handle_t h;
     if (nvs_open("wifi", NVS_READWRITE, &h) != ESP_OK) return;
     xSemaphoreTake(s_known_mtx, portMAX_DELAY);  // known_add roda na tarefa de eventos
-    nvs_set_blob(h, "known", s_known, s_known_n * sizeof(known_t));
+    if (s_known_n == 0) nvs_erase_key(h, "known");
+    else nvs_set_blob(h, "known", s_known, s_known_n * sizeof(known_t));
     xSemaphoreGive(s_known_mtx);
     nvs_commit(h);
     nvs_close(h);
@@ -95,6 +96,20 @@ static const known_t *known_find(const char *ssid)
         if (strcmp(s_known[i].ssid, ssid) == 0) return &s_known[i];
     }
     return NULL;
+}
+
+static bool known_copy(const char *ssid, known_t *out)
+{
+    if (!ssid || !ssid[0] || !s_known_mtx) return false;
+    bool found = false;
+    xSemaphoreTake(s_known_mtx, portMAX_DELAY);
+    const known_t *k = known_find(ssid);
+    if (k) {
+        if (out) *out = *k;
+        found = true;
+    }
+    xSemaphoreGive(s_known_mtx);
+    return found;
 }
 
 // ---------- conexão ----------
@@ -157,7 +172,7 @@ static void on_scan_done(void)
         strlcpy(s_scan[out].ssid, ssid, sizeof(s_scan[out].ssid));
         s_scan[out].rssi = recs[i].rssi;
         s_scan[out].secure = recs[i].authmode != WIFI_AUTH_OPEN;
-        s_scan[out].known = known_find(ssid) != NULL;
+        s_scan[out].known = known_copy(ssid, NULL);
         out++;
     }
     s_scan_n = out;
@@ -166,10 +181,13 @@ static void on_scan_done(void)
 
     // Sem conexão: escolhe a rede conhecida de melhor sinal (a lista vem ordenada por sinal).
     if (!s_connected && s_new_state != NET_NEW_TRYING) {
-        const known_t *best = NULL;
-        for (int i = 0; i < n && !best; i++) best = known_find((const char *)recs[i].ssid);
-        if (best) connect_to(best->ssid, best->pass);
-        else if (s_known_n) {
+        known_t best = {0};
+        bool found = false;
+        for (int i = 0; i < n && !found; i++) found = known_copy((const char *)recs[i].ssid, &best);
+        if (found) {
+            connect_to(best.ssid, best.pass);
+            memset(&best, 0, sizeof(best));
+        } else if (s_known_n) {
             ESP_LOGW(TAG, "nenhuma rede conhecida ao alcance");
             esp_timer_start_once(s_rescan, ++s_fail_n >= SLOW_AFTER ? RESCAN_SLOW_US : RESCAN_US);
         }
@@ -204,6 +222,7 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         if (s_new_state == NET_NEW_TRYING) {
             if (is_auth_failure(d->reason) || ++s_tries >= RETRIES) {
                 ESP_LOGW(TAG, "rede nova não conectou");
+                memset(&s_new, 0, sizeof(s_new));
                 s_new_state = NET_NEW_FAILED;
                 s_cur_ssid[0] = '\0';
                 start_scan(false);  // volta às redes guardadas
@@ -236,6 +255,7 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         ESP_LOGI(TAG, "conectado a \"%s\"", s_cur_ssid);
         if (s_new_state == NET_NEW_TRYING) {
             known_add(s_new.ssid, s_new.pass);
+            memset(&s_new, 0, sizeof(s_new));
             s_new_state = NET_NEW_OK;
         }
     }
@@ -339,6 +359,64 @@ void net_connect_new(const char *ssid, const char *password)
     s_fail_n = 0;
     esp_timer_stop(s_rescan);
     connect_to(s_new.ssid, s_new.pass);
+}
+
+bool net_connect_known(const char *ssid)
+{
+    known_t k = {0};
+    if (!known_copy(ssid, &k)) return false;
+    net_connect_new(k.ssid, k.pass);
+    memset(&k, 0, sizeof(k));
+    return true;
+}
+
+bool net_forget_known(const char *ssid)
+{
+    if (!ssid || !ssid[0] || !s_known_mtx) return false;
+    bool removed = false;
+    xSemaphoreTake(s_known_mtx, portMAX_DELAY);
+    for (int i = 0; i < s_known_n; i++) {
+        if (strcmp(s_known[i].ssid, ssid) == 0) {
+            if (i < s_known_n - 1) {
+                memmove(&s_known[i], &s_known[i + 1], (s_known_n - i - 1) * sizeof(known_t));
+            }
+            s_known_n--;
+            memset(&s_known[s_known_n], 0, sizeof(known_t));
+            removed = true;
+            break;
+        }
+    }
+    xSemaphoreGive(s_known_mtx);
+    if (!removed) return false;
+
+    persist_debounce_kick(&s_known_db);
+
+    if (s_lock) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        for (int i = 0; i < s_scan_n; i++) {
+            if (strcmp(s_scan[i].ssid, ssid) == 0) s_scan[i].known = false;
+        }
+        xSemaphoreGive(s_lock);
+    }
+
+    if (s_started && strcmp(s_cur_ssid, ssid) == 0) {
+        s_cur_ssid[0] = '\0';
+        esp_wifi_disconnect();
+    }
+    ESP_LOGI(TAG, "rede removida: \"%s\"", ssid);
+    return true;
+}
+
+void net_connect_cancel(void)
+{
+    bool was_trying = (s_new_state == NET_NEW_TRYING);
+    s_new_state = NET_NEW_NONE;
+    memset(&s_new, 0, sizeof(s_new));
+    if (!was_trying) return;
+    if (s_dhcp) esp_timer_stop(s_dhcp);
+    s_cur_ssid[0] = '\0';
+    if (s_started) esp_wifi_disconnect();
+    ESP_LOGI(TAG, "conexão cancelada");
 }
 
 net_new_state_t net_new_state(void) { return s_new_state; }

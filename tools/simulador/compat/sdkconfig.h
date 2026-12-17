@@ -6,9 +6,6 @@
 #endif
 #define CONFIG_WIFI_SSID ""
 #define CONFIG_WIFI_PASSWORD ""
-#define CONFIG_CHATGPT_REFRESH_TOKEN ""
-#define CONFIG_CHATGPT_ACCOUNT_ID ""
-#define CONFIG_CHATGPT_MODEL "gpt-6-luna"
 #define CONFIG_HUB_USAGE_URL ""
 #define CONFIG_HUB_BRIDGE_URL ""
 #define CONFIG_HUB_RELAY_URL ""

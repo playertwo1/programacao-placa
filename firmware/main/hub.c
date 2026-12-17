@@ -92,7 +92,6 @@ typedef hub_agenda_ev_t agenda_ev_t;
 
 static EXT_RAM_BSS_ATTR char s_usage_url[128];
 static EXT_RAM_BSS_ATTR char s_bridge_url[128];
-static EXT_RAM_BSS_ATTR char s_bridge_key[80];
 static EXT_RAM_BSS_ATTR char s_relay_url[128];
 static EXT_RAM_BSS_ATTR char s_relay_key[128];
 
@@ -292,13 +291,12 @@ static lv_obj_t *s_pair_panel = NULL;
 static void on_save_timer(void)
 {
     struct {
-        char u[128], b[128], bk[80], r[128], rk[128];
+        char u[128], b[128], r[128], rk[128];
     } *urls = heap_caps_malloc(sizeof(*urls), MALLOC_CAP_SPIRAM);
     if (!urls) return;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     strlcpy(urls->u, s_usage_url, sizeof(urls->u));
     strlcpy(urls->b, s_bridge_url, sizeof(urls->b));
-    strlcpy(urls->bk, s_bridge_key, sizeof(urls->bk));
     strlcpy(urls->r, s_relay_url, sizeof(urls->r));
     strlcpy(urls->rk, s_relay_key, sizeof(urls->rk));
     xSemaphoreGive(s_lock);
@@ -307,7 +305,6 @@ static void on_save_timer(void)
     if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
         nvs_set_str(h, "u_url", urls->u);
         nvs_set_str(h, "b_url", urls->b);
-        nvs_set_str(h, "b_key", urls->bk);
         nvs_set_str(h, "r_url", urls->r);
         nvs_set_str(h, "r_key", urls->rk);
         nvs_commit(h);
@@ -1311,7 +1308,6 @@ void hub_init(void)
     if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
         size_t l = sizeof(s_usage_url);  nvs_get_str(h, "u_url", s_usage_url, &l);
         l = sizeof(s_bridge_url);        nvs_get_str(h, "b_url", s_bridge_url, &l);
-        l = sizeof(s_bridge_key);        nvs_get_str(h, "b_key", s_bridge_key, &l);
         l = sizeof(s_relay_url);         nvs_get_str(h, "r_url", s_relay_url, &l);
         l = sizeof(s_relay_key);         nvs_get_str(h, "r_key", s_relay_key, &l);
         nvs_close(h);
@@ -3412,11 +3408,10 @@ bool hub_run_self_test(char *report, size_t len)
         httpd_register_uri_handler(s_test_srv, &uris[i]);
     }
 
-    char prev_u[128], prev_b[128], prev_bk[80], prev_r[128], prev_rk[128];
+    char prev_u[128], prev_b[128], prev_r[128], prev_rk[128];
     xSemaphoreTake(s_lock, portMAX_DELAY);
     strlcpy(prev_u, s_usage_url, sizeof(prev_u));
     strlcpy(prev_b, s_bridge_url, sizeof(prev_b));
-    strlcpy(prev_bk, s_bridge_key, sizeof(prev_bk));
     strlcpy(prev_r, s_relay_url, sizeof(prev_r));
     strlcpy(prev_rk, s_relay_key, sizeof(prev_rk));
     strlcpy(s_usage_url, "http://127.0.0.1:18737/api/tokens", sizeof(s_usage_url));
@@ -3451,7 +3446,6 @@ bool hub_run_self_test(char *report, size_t len)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     strlcpy(s_usage_url, prev_u, sizeof(s_usage_url));
     strlcpy(s_bridge_url, prev_b, sizeof(s_bridge_url));
-    strlcpy(s_bridge_key, prev_bk, sizeof(s_bridge_key));
     strlcpy(s_relay_url, prev_r, sizeof(s_relay_url));
     strlcpy(s_relay_key, prev_rk, sizeof(s_relay_key));
     reset_usage_locked();

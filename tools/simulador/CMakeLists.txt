@@ -20,7 +20,7 @@ target_link_libraries(lvgl PUBLIC PkgConfig::SDL2)
 
 # Telas e lógica reais do firmware Programação (Clawd).
 set(CORE_C ui_common.c nav.c settings_ui.c tasks_ui.c alarms.c descanso_eco.c notif_ui.c util.c produto.c troca.c agenda_ui.c)
-set(MAIN_C main.c extras.c wifi_ui.c produto_ganchos.c
+set(MAIN_C main.c wifi_ui.c produto_ganchos.c
            hub.c clawd.c clawd_quadros.c historico_agentes.c)
 list(TRANSFORM CORE_C PREPEND ${CORE}/)
 list(TRANSFORM MAIN_C PREPEND ${FW}/)
