@@ -1031,6 +1031,8 @@ internal sealed class PairingDialog : Form
     private readonly string _pairingSource;
     private readonly string? _initialKeyHint;
     private readonly Action<string> _setClipboardText;
+    private readonly Func<bool> _clipboardContainsText;
+    private readonly Func<string> _clipboardGetText;
     private readonly List<Font> _ownedFonts = new();
     private readonly Dictionary<Button, System.Windows.Forms.Timer> _feedbackTimers = new();
 
@@ -1040,6 +1042,7 @@ internal sealed class PairingDialog : Form
     private readonly ComboBox _cmbAdapters;
     private readonly LinkLabel _lnkManualIp;
     private readonly TextBox _txtManualIp;
+    private readonly Label _lblManualIpError;
     private readonly TextBox _txtTokenUrl;
     private readonly TextBox _txtBridgeUrl;
     private readonly Button _btnCopyToken;
@@ -1051,6 +1054,8 @@ internal sealed class PairingDialog : Form
     private readonly Button _btnPaste;
     private readonly Button _btnToggleKey;
     private readonly Label _lblValidation;
+    private readonly TableLayoutPanel _saveErrorBanner;
+    private readonly Label _lblSaveError;
     private readonly Button _btnCancel;
     private readonly Button _btnSave;
 
@@ -1066,8 +1071,10 @@ internal sealed class PairingDialog : Form
     internal static readonly Color BgControl = Color.FromArgb(0x20, 0x1F, 0x1E);
     internal static readonly Color BgControlHover = Color.FromArgb(0x2B, 0x2A, 0x29);
     internal static readonly Color BgWarningTint = Color.FromArgb(0x2F, 0x26, 0x1A);
+    internal static readonly Color BgErrorTint = Color.FromArgb(0x31, 0x26, 0x24);
     internal static readonly Color BorderColor = Color.FromArgb(0x51, 0x45, 0x36);
     internal static readonly Color BorderAmber = Color.FromArgb(0xB4, 0x53, 0x09);
+    internal static readonly Color BorderError = Color.FromArgb(0x66, 0x42, 0x3D);
     internal static readonly Color TextPrimary = Color.FromArgb(0xE6, 0xE2, 0xDF);
     internal static readonly Color TextMuted = Color.FromArgb(0xD5, 0xC4, 0xB1);
     internal static readonly Color WarningTextColor = Color.FromArgb(0xFD, 0xE6, 0x8A);
@@ -1084,9 +1091,17 @@ internal sealed class PairingDialog : Form
 
     internal const string CopySuccessMessage = "✓ Copiado para a área de transferência";
     internal const string CopyErrorMessage = "Não foi possível copiar para a área de transferência. Tente novamente ou selecione a URL manualmente.";
+    internal const string InvalidManualIpMessage = "Informe um endereço IPv4 válido da sua rede local (ex.: 192.168.1.42).";
+    internal const string ClipboardNoTextMessage = "A área de transferência não contém texto para colar.";
+    internal const string ClipboardEmptyMessage = "A área de transferência está vazia.";
+    internal const string ClipboardReadErrorMessage = "Não foi possível ler a área de transferência do Windows. Use Ctrl+V diretamente no campo da chave.";
 
     internal TableLayoutPanel RootLayout => _rootLayout;
     internal FlowLayoutPanel CopyActionsFlow => _copyActionsFlow;
+    internal ComboBox AdaptersComboBox => _cmbAdapters;
+    internal LinkLabel ManualIpLink => _lnkManualIp;
+    internal TextBox ManualIpTextBox => _txtManualIp;
+    internal Label ManualIpErrorLabel => _lblManualIpError;
     internal TextBox TokenUrlTextBox => _txtTokenUrl;
     internal TextBox BridgeUrlTextBox => _txtBridgeUrl;
     internal Button CopyTokenButton => _btnCopyToken;
@@ -1094,8 +1109,11 @@ internal sealed class PairingDialog : Form
     internal Button CopyBothButton => _btnCopyBoth;
     internal Label CopyFeedbackLabel => _lblCopyFeedback;
     internal TextBox KeyTextBox => _txtKey;
+    internal Button PasteButton => _btnPaste;
     internal Button ToggleKeyButton => _btnToggleKey;
     internal Label ValidationLabel => _lblValidation;
+    internal TableLayoutPanel SaveErrorBanner => _saveErrorBanner;
+    internal Label SaveErrorLabel => _lblSaveError;
     internal Button CancelActionButton => _btnCancel;
     internal Button SaveButton => _btnSave;
     internal IReadOnlyList<Font> OwnedFonts => _ownedFonts;
@@ -1112,7 +1130,9 @@ internal sealed class PairingDialog : Form
         Icon? appIcon = null,
         Action<string>? clipboardSetter = null,
         string pairingSource = "none",
-        IReadOnlyList<string>? shadowedSources = null)
+        IReadOnlyList<string>? shadowedSources = null,
+        Func<bool>? clipboardContainsText = null,
+        Func<string>? clipboardGetter = null)
         : this(
             BuildSingleAdapterList(lanIp),
             new TraySettings { SelectedIp = string.IsNullOrWhiteSpace(lanIp) ? "127.0.0.1" : lanIp.Trim() },
@@ -1125,7 +1145,9 @@ internal sealed class PairingDialog : Form
             appIcon: appIcon,
             clipboardSetter: clipboardSetter,
             pairingSource: pairingSource,
-            shadowedSources: shadowedSources)
+            shadowedSources: shadowedSources,
+            clipboardContainsText: clipboardContainsText,
+            clipboardGetter: clipboardGetter)
     {
     }
 
@@ -1141,7 +1163,9 @@ internal sealed class PairingDialog : Form
         Icon? appIcon = null,
         Action<string>? clipboardSetter = null,
         string pairingSource = "none",
-        IReadOnlyList<string>? shadowedSources = null)
+        IReadOnlyList<string>? shadowedSources = null,
+        Func<bool>? clipboardContainsText = null,
+        Func<string>? clipboardGetter = null)
     {
         _ = shadowedSources;
         _adapters = adapters;
@@ -1153,6 +1177,8 @@ internal sealed class PairingDialog : Form
         _pairingPath = pairingPath;
         _http = httpClient;
         _setClipboardText = clipboardSetter ?? Clipboard.SetText;
+        _clipboardContainsText = clipboardContainsText ?? Clipboard.ContainsText;
+        _clipboardGetText = clipboardGetter ?? Clipboard.GetText;
 
         UpdatedSettings = new TraySettings
         {
@@ -1336,6 +1362,17 @@ internal sealed class PairingDialog : Form
         };
         _txtManualIp.TextChanged += (_, _) => OnManualIpChanged();
 
+        _lblManualIpError = new Label
+        {
+            Text = string.Empty,
+            Font = labelFont,
+            ForeColor = ErrorColor,
+            AutoSize = true,
+            Dock = DockStyle.Fill,
+            Visible = false,
+            Margin = new Padding(0, 0, 0, 10)
+        };
+
         var lblToken = new Label
         {
             Text = "Tokenserver URL",
@@ -1410,10 +1447,10 @@ internal sealed class PairingDialog : Form
             Margin = new Padding(0, 0, 0, 6)
         };
 
+        var bannerIconFont = TrackFont(new Font("Segoe UI", 11f, FontStyle.Bold));
         TableLayoutPanel? warningBanner = null;
         if (overrideWarning is not null)
         {
-            var warnIconFont = TrackFont(new Font("Segoe UI", 11f, FontStyle.Bold));
             warningBanner = new TableLayoutPanel
             {
                 Dock = DockStyle.Fill,
@@ -1437,7 +1474,7 @@ internal sealed class PairingDialog : Form
             var lblWarnIcon = new Label
             {
                 Text = "⚠",
-                Font = warnIconFont,
+                Font = bannerIconFont,
                 ForeColor = AccentAmber,
                 AutoSize = true,
                 Margin = new Padding(0, 0, 8, 0),
@@ -1519,6 +1556,50 @@ internal sealed class PairingDialog : Form
             Margin = Padding.Empty
         };
 
+        _saveErrorBanner = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 2,
+            RowCount = 1,
+            BackColor = BgErrorTint,
+            Padding = new Padding(10, 8, 10, 8),
+            Margin = new Padding(0, 14, 0, 0),
+            Visible = false
+        };
+        _saveErrorBanner.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        _saveErrorBanner.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        _saveErrorBanner.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        _saveErrorBanner.Paint += (_, e) =>
+        {
+            using var pen = new Pen(BorderError, 1f);
+            e.Graphics.DrawRectangle(pen, 0, 0, _saveErrorBanner.Width - 1, _saveErrorBanner.Height - 1);
+        };
+
+        var lblSaveErrIcon = new Label
+        {
+            Text = "⚠",
+            Font = bannerIconFont,
+            ForeColor = ErrorColor,
+            AutoSize = true,
+            Margin = new Padding(0, 0, 8, 0),
+            BackColor = Color.Transparent
+        };
+        _lblSaveError = new Label
+        {
+            Text = string.Empty,
+            Font = labelFont,
+            ForeColor = ErrorColor,
+            AutoSize = true,
+            Dock = DockStyle.Fill,
+            MaximumSize = new Size(460, 0),
+            Margin = Padding.Empty,
+            BackColor = Color.Transparent
+        };
+        _saveErrorBanner.Controls.Add(lblSaveErrIcon, 0, 0);
+        _saveErrorBanner.Controls.Add(_lblSaveError, 1, 0);
+
         int bodyRow = 0;
         void AddBodyRow(Control control)
         {
@@ -1531,6 +1612,7 @@ internal sealed class PairingDialog : Form
         AddBodyRow(adapterHeader);
         AddBodyRow(_cmbAdapters);
         AddBodyRow(_txtManualIp);
+        AddBodyRow(_lblManualIpError);
         AddBodyRow(lblToken);
         AddBodyRow(tokenRow);
         AddBodyRow(lblBridge);
@@ -1545,6 +1627,7 @@ internal sealed class PairingDialog : Form
         AddBodyRow(_lblHelp);
         AddBodyRow(keyRow);
         AddBodyRow(_lblValidation);
+        AddBodyRow(_saveErrorBanner);
 
         // 3. Docked Footer Bar
         var footerPanel = new TableLayoutPanel
@@ -1637,13 +1720,15 @@ internal sealed class PairingDialog : Form
         ApplyDpiWrappingWidths();
     }
 
-    private void ApplyDpiWrappingWidths()
+    internal void ApplyDpiWrappingWidths()
     {
         int contentWidth = LogicalToDeviceUnits(512);
         MinimumSize = new Size(LogicalToDeviceUnits(560), 0);
+        _lblManualIpError.MaximumSize = new Size(contentWidth, 0);
         _lblHelp.MaximumSize = new Size(contentWidth, 0);
         _lblValidation.MaximumSize = new Size(contentWidth, 0);
         _lblCopyFeedback.MaximumSize = new Size(LogicalToDeviceUnits(340), 0);
+        _lblSaveError.MaximumSize = new Size(LogicalToDeviceUnits(460), 0);
     }
 
     private void PopulateAdapters()
@@ -1676,12 +1761,13 @@ internal sealed class PairingDialog : Form
         _cmbAdapters.SelectedIndex = selectedIdx;
     }
 
-    private void ToggleManualIpMode()
+    internal void ToggleManualIpMode()
     {
         _useManualIp = !_useManualIp;
         _cmbAdapters.Visible = !_useManualIp;
         _txtManualIp.Visible = _useManualIp;
         _lnkManualIp.Text = _useManualIp ? "Usar adaptador detectado" : "Usar IP manual";
+        HideSaveError();
 
         if (_useManualIp)
         {
@@ -1695,7 +1781,7 @@ internal sealed class PairingDialog : Form
         }
         else
         {
-            HideCopyFeedback();
+            HideManualIpError();
             OnAdapterSelectionChanged();
         }
         PerformLayout();
@@ -1710,6 +1796,7 @@ internal sealed class PairingDialog : Form
             UpdatedSettings.UseManualIp = false;
             UpdatedSettings.SelectedIp = adapter.IpAddress;
             PersistSettingsQuietly();
+            HideSaveError();
             RefreshLanUrlsDisplay();
             UpdateSaveButtonEnabled();
         }
@@ -1718,6 +1805,7 @@ internal sealed class PairingDialog : Form
     private void OnManualIpChanged()
     {
         if (!_useManualIp) return;
+        HideSaveError();
         string candidate = _txtManualIp.Text.Trim();
         if (LanSelector.IsValidIpv4(candidate))
         {
@@ -1725,12 +1813,12 @@ internal sealed class PairingDialog : Form
             UpdatedSettings.UseManualIp = true;
             UpdatedSettings.ManualIp = candidate;
             PersistSettingsQuietly();
-            HideCopyFeedback();
+            HideManualIpError();
             RefreshLanUrlsDisplay();
         }
         else
         {
-            ShowCopyFeedback("Informe um endereço IPv4 válido da sua rede local (ex.: 192.168.1.42).", isError: true);
+            ShowManualIpError(InvalidManualIpMessage);
         }
         UpdateSaveButtonEnabled();
     }
@@ -1837,27 +1925,34 @@ internal sealed class PairingDialog : Form
         _btnToggleKey.Text = _isKeyVisible ? "Ocultar" : "Mostrar";
     }
 
-    private void PasteKeyFromClipboard()
+    internal void PasteKeyFromClipboard()
     {
         try
         {
-            if (!Clipboard.ContainsText())
+            if (!_clipboardContainsText())
             {
-                ShowCopyFeedback("A área de transferência não contém texto para colar.", isError: true);
+                ShowValidationError(ClipboardNoTextMessage);
                 return;
             }
-            string text = Clipboard.GetText();
+            string text = _clipboardGetText();
             if (string.IsNullOrWhiteSpace(text))
             {
-                ShowCopyFeedback("A área de transferência está vazia.", isError: true);
+                ShowValidationError(ClipboardEmptyMessage);
                 return;
             }
-            HideCopyFeedback();
-            _txtKey.Text = text.Trim();
+            string trimmed = text.Trim();
+            if (string.Equals(_txtKey.Text, trimmed, StringComparison.Ordinal))
+            {
+                ValidateInput();
+            }
+            else
+            {
+                _txtKey.Text = trimmed;
+            }
         }
         catch
         {
-            ShowCopyFeedback("Não foi possível ler a área de transferência do Windows. Use Ctrl+V diretamente no campo da chave.", isError: true);
+            ShowValidationError(ClipboardReadErrorMessage);
         }
     }
 
@@ -1913,10 +2008,47 @@ internal sealed class PairingDialog : Form
         _lblCopyFeedback.Visible = true;
     }
 
-    private void HideCopyFeedback()
+    private void ShowManualIpError(string message)
     {
-        _lblCopyFeedback.Text = string.Empty;
-        _lblCopyFeedback.Visible = false;
+        _txtManualIp.Margin = new Padding(0, 0, 0, 4);
+        _lblManualIpError.Text = message;
+        _lblManualIpError.ForeColor = ErrorColor;
+        _lblManualIpError.Visible = true;
+        PerformLayout();
+    }
+
+    private void HideManualIpError()
+    {
+        _txtManualIp.Margin = new Padding(0, 0, 0, 10);
+        _lblManualIpError.Text = string.Empty;
+        _lblManualIpError.Visible = false;
+        PerformLayout();
+    }
+
+    private void ShowValidationError(string message)
+    {
+        _lblValidation.Text = message;
+        _lblValidation.ForeColor = ErrorColor;
+        PerformLayout();
+    }
+
+    private void ShowSaveError(string message)
+    {
+        _lblSaveError.Text = message;
+        _lblSaveError.ForeColor = ErrorColor;
+        _saveErrorBanner.Visible = true;
+        PerformLayout();
+    }
+
+    private void HideSaveError()
+    {
+        if (!_saveErrorBanner.Visible && string.IsNullOrEmpty(_lblSaveError.Text))
+        {
+            return;
+        }
+        _lblSaveError.Text = string.Empty;
+        _saveErrorBanner.Visible = false;
+        PerformLayout();
     }
 
     private void ApplySaveButtonStyle(bool enabled)
@@ -1967,6 +2099,7 @@ internal sealed class PairingDialog : Form
 
     private void ValidateInput()
     {
+        HideSaveError();
         var result = PairingHelpers.EvaluatePairingInput(_txtKey.Text);
         _validatedKey = result.ValidatedKey;
         _lblValidation.Text = result.Message;
@@ -1985,7 +2118,7 @@ internal sealed class PairingDialog : Form
         ApplySaveButtonStyle(!_saving && !string.IsNullOrEmpty(_validatedKey) && manualIpValid);
     }
 
-    private async Task SaveKeyAsync()
+    internal async Task SaveKeyAsync()
     {
         if (_saving || string.IsNullOrEmpty(_validatedKey))
         {
@@ -1997,7 +2130,7 @@ internal sealed class PairingDialog : Form
         UpdateSaveButtonEnabled();
         _btnSave.Text = _http is not null ? "Verificando..." : "Salvando...";
         _btnCancel.Enabled = false;
-        HideCopyFeedback();
+        HideSaveError();
 
         string expectedHint = PairingHelpers.FormatKeyHint(_validatedKey);
 
@@ -2013,7 +2146,7 @@ internal sealed class PairingDialog : Form
             _btnSave.Text = defaultSaveText;
             _btnCancel.Enabled = true;
             UpdateSaveButtonEnabled();
-            ShowCopyFeedback("Não foi possível salvar o arquivo pairing.json. Verifique as permissões da pasta de dados.", isError: true);
+            ShowSaveError("Não foi possível salvar o arquivo pairing.json. Verifique as permissões da pasta de dados.");
             return;
         }
 
@@ -2049,7 +2182,7 @@ internal sealed class PairingDialog : Form
             _btnSave.Text = defaultSaveText;
             _btnCancel.Enabled = true;
             UpdateSaveButtonEnabled();
-            ShowCopyFeedback($"Chave {expectedHint} salva em disco, mas o servidor local não respondeu em 127.0.0.1:{_port}. Verifique se o servidor está ativo e tente novamente.", isError: true);
+            ShowSaveError($"Chave {expectedHint} salva em disco, mas o servidor local não respondeu em 127.0.0.1:{_port}. Verifique se o servidor está ativo e tente novamente.");
             return;
         }
 
@@ -2060,7 +2193,7 @@ internal sealed class PairingDialog : Form
             _btnCancel.Enabled = true;
             UpdateSaveButtonEnabled();
             string loadedInfo = string.IsNullOrWhiteSpace(localPing.KeyHint) ? "nenhuma chave carregada" : $"chave ativa {localPing.KeyHint}";
-            ShowCopyFeedback($"Chave {expectedHint} salva, mas o servidor reportou {loadedInfo}. Reinicie o servidor ou verifique variáveis de ambiente.", isError: true);
+            ShowSaveError($"Chave {expectedHint} salva, mas o servidor reportou {loadedInfo}. Reinicie o servidor ou verifique variáveis de ambiente.");
             return;
         }
 
@@ -2074,7 +2207,7 @@ internal sealed class PairingDialog : Form
                 _btnSave.Text = defaultSaveText;
                 _btnCancel.Enabled = true;
                 UpdateSaveButtonEnabled();
-                ShowCopyFeedback($"Chave {expectedHint} ativa no PC, mas {_currentLanIp}:{_port} não respondeu na rede local. Escolha outro adaptador ou verifique o Firewall do Windows.", isError: true);
+                ShowSaveError($"Chave {expectedHint} ativa no PC, mas {_currentLanIp}:{_port} não respondeu na rede local. Escolha outro adaptador ou verifique o Firewall do Windows.");
                 return;
             }
         }
