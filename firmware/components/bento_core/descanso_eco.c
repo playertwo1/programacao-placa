@@ -342,10 +342,8 @@ static lv_obj_t *painel_ajustes(const char *titulo, const char *sub, lv_obj_t **
     lv_obj_t *p = ui_panel_fullscreen(lv_layer_top());
     lv_obj_set_scrollable(p, false);
     lv_obj_set_clickable(p, true);
-    lv_obj_set_pos(ui_label(p, &font_inter_36, COL_IVORY, titulo), 24, 31);
-    *sub_label = ui_label(p, &font_inter_20, COL_MUTED, sub);
-    lv_obj_set_pos(*sub_label, 24, 81);
-    ui_divider(p, 24, 114, 432);
+    lv_obj_t *s = ui_header(p, titulo, sub, COL_MUTED, true);
+    if (sub_label) *sub_label = s;
     return p;
 }
 

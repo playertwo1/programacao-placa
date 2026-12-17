@@ -11,10 +11,12 @@
 #include "esp_timer.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "extras.h"
 #include "hub.h"
 #include "mqtt_link.h"
 #include "net.h"
 #include "sdkconfig.h"
+#include "weather.h"
 
 static const char *TAG = "portal";
 
@@ -23,7 +25,7 @@ static httpd_handle_t s_srv;
 // Sessao do portal: senha do AP, codigo de acesso e controle de inatividade.
 #define PORTAL_IDLE_US (5LL * 60 * 1000000)
 #define CODE_MAX_FAILS 5
-#define PORTAL_HTML_BUF_SIZE 16384
+#define PORTAL_HTML_BUF_SIZE 32768
 #define PORTAL_BODY_MAX_LEN 4096
 static char s_ap_pass[9];
 static char s_code[7];
@@ -86,8 +88,12 @@ static bool origem_ok(httpd_req_t *req)
 static bool codigo_ok(const char *c)
 {
     if (s_fails >= CODE_MAX_FAILS) return false;
-    unsigned diff = strlen(c) == 6 ? 0 : 1;
-    for (int i = 0; i < 6; i++) diff |= (unsigned char)(c[i] ^ s_code[i]);
+    size_t len = c ? strlen(c) : 0;
+    unsigned diff = len == 6 ? 0 : 1;
+    for (int i = 0; i < 6; i++) {
+        unsigned char ch = (size_t)i < len ? (unsigned char)c[i] : 0;
+        diff |= (unsigned char)(ch ^ (unsigned char)s_code[i]);
+    }
     if (diff) { s_fails++; return false; }
     return true;
 }
@@ -242,10 +248,25 @@ static void send_save_error(httpd_req_t *req, bool as_json, const char *status,
         return;
     }
 
-    char m_esc[256] = {0};
-    char html[1280];
-    html_escape(msg ? msg : "Erro ao salvar.", m_esc, sizeof(m_esc));
-    snprintf(html, sizeof(html),
+    if (status) httpd_resp_set_status(req, status);
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+
+    struct {
+        char m_esc[256];
+        char html[1280];
+    } *err_buf = heap_caps_malloc(sizeof(*err_buf), MALLOC_CAP_SPIRAM);
+    if (!err_buf) {
+        static const char fallback_html[] =
+            "<!DOCTYPE html><html lang=\"pt-BR\"><head><meta charset=\"utf-8\">"
+            "<title>Erro ao salvar</title></head><body><main>"
+            "<h1>Não foi possível salvar</h1><a href=\"/\">Voltar</a>"
+            "</main></body></html>";
+        httpd_resp_send(req, fallback_html, HTTPD_RESP_USE_STRLEN);
+        return;
+    }
+    err_buf->m_esc[0] = '\0';
+    html_escape(msg ? msg : "Erro ao salvar.", err_buf->m_esc, sizeof(err_buf->m_esc));
+    snprintf(err_buf->html, sizeof(err_buf->html),
              "<!DOCTYPE html><html lang=\"pt-BR\"><head>"
              "<meta charset=\"utf-8\">"
              "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
@@ -263,10 +284,9 @@ static void send_save_error(httpd_req_t *req, bool as_json, const char *status,
              "<div class=\"err\" role=\"alert\"><h1>Não foi possível salvar</h1><p>%s</p><p class=\"rem\">Tentativas restantes: %d de %d</p></div>"
              "<a href=\"/\">Voltar</a>"
              "</main></body></html>",
-             m_esc, remaining_attempts(), CODE_MAX_FAILS);
-    if (status) httpd_resp_set_status(req, status);
-    httpd_resp_set_type(req, "text/html; charset=utf-8");
-    httpd_resp_send(req, html, HTTPD_RESP_USE_STRLEN);
+             err_buf->m_esc, remaining_attempts(), CODE_MAX_FAILS);
+    httpd_resp_send(req, err_buf->html, HTTPD_RESP_USE_STRLEN);
+    free(err_buf);
 }
 
 static esp_err_t handle_get_status(httpd_req_t *req)
@@ -317,11 +337,15 @@ static esp_err_t handle_get_root(httpd_req_t *req)
     }
     s_last_req_us = esp_timer_get_time();
     char ssid[33] = {0}, ssid_esc[128] = {0};
+    char ha_url[128] = {0}, ha_esc[256] = {0};
     net_ssid(ssid, sizeof(ssid));
     html_escape(ssid, ssid_esc, sizeof(ssid_esc));
+    extras_get_ha_url(ha_url, sizeof(ha_url));
+    html_escape(ha_url, ha_esc, sizeof(ha_esc));
 
     static const char *badge_saved = "<span class=\"saved\">Salvo na placa</span>";
     const char *wifi_saved = net_configured() ? badge_saved : "";
+    const char *ha_saved = extras_has_ha_token() ? badge_saved : "";
 
     char u_url[128] = {0}, b_url[128] = {0}, r_url[128] = {0};
     char u_esc[256] = {0}, b_esc[256] = {0}, r_esc[256] = {0};
@@ -342,7 +366,9 @@ static esp_err_t handle_get_root(httpd_req_t *req)
         return ESP_OK;
     }
 
-    int n = snprintf(
+    int n = 0;
+    bool html_ok = true;
+    int w = snprintf(
         html, PORTAL_HTML_BUF_SIZE,
         "<!DOCTYPE html><html lang=\"pt-BR\"><head>"
         "<meta charset=\"utf-8\">"
@@ -413,10 +439,16 @@ static esp_err_t handle_get_root(httpd_req_t *req)
         "<input id=\"pass\" name=\"pass\" type=\"password\" maxlength=\"64\" aria-describedby=\"hint-pass\">"
         "<p id=\"hint-pass\" class=\"hint\">Deixe vazio para manter.</p>",
         ssid_esc, wifi_saved);
+    if (w < 0 || w >= PORTAL_HTML_BUF_SIZE) {
+        html_ok = false;
+    } else {
+        n += w;
+    }
 
-    if (n > 0 && n < PORTAL_HTML_BUF_SIZE) {
-        n += snprintf(
-            html + n, (size_t)(PORTAL_HTML_BUF_SIZE - n),
+    if (html_ok) {
+        int rem = PORTAL_HTML_BUF_SIZE - n;
+        w = snprintf(
+            html + n, (size_t)rem,
             "<label for=\"usage_url\">Tokenserver do PC</label>"
             "<input id=\"usage_url\" name=\"usage_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://192.168.1.10:8737/api/tokens\" aria-describedby=\"hint-usage_url\">"
             "<p id=\"hint-usage_url\" class=\"hint\">https:// ou http:// local.</p>"
@@ -433,16 +465,28 @@ static esp_err_t handle_get_root(httpd_req_t *req)
             "</div>"
             "</div>",
             u_esc, b_esc);
+        if (w < 0 || w >= rem) {
+            html_ok = false;
+        } else {
+            n += w;
+        }
     }
-    if (n > 0 && n < PORTAL_HTML_BUF_SIZE) {
-        n += snprintf(
-            html + n, (size_t)(PORTAL_HTML_BUF_SIZE - n),
+    if (html_ok) {
+        int rem = PORTAL_HTML_BUF_SIZE - n;
+        w = snprintf(
+            html + n, (size_t)rem,
             "</section>"
             "<details id=\"adv\"><summary>Integrações opcionais</summary>");
+        if (w < 0 || w >= rem) {
+            html_ok = false;
+        } else {
+            n += w;
+        }
     }
-    if (n > 0 && n < PORTAL_HTML_BUF_SIZE) {
-        n += snprintf(
-            html + n, (size_t)(PORTAL_HTML_BUF_SIZE - n),
+    if (html_ok) {
+        int rem = PORTAL_HTML_BUF_SIZE - n;
+        w = snprintf(
+            html + n, (size_t)rem,
             "<label for=\"relay_url\">Relay Cloudflare</label>"
             "<input id=\"relay_url\" name=\"relay_url\" maxlength=\"127\" value=\"%s\" placeholder=\"https://seu-relay.workers.dev\" aria-describedby=\"hint-relay_url\">"
             "<p id=\"hint-relay_url\" class=\"hint\">Apenas https://.</p>"
@@ -458,10 +502,22 @@ static esp_err_t handle_get_root(httpd_req_t *req)
             "<input id=\"mqtt_pass\" name=\"mqtt_pass\" type=\"password\" maxlength=\"95\" aria-describedby=\"hint-mqtt_pass\">"
             "<p id=\"hint-mqtt_pass\" class=\"hint\">Deixe vazio para manter.</p>",
             r_esc, relay_saved, m_uri_esc, m_user_esc, mqtt_saved);
+        if (w < 0 || w >= rem) {
+            html_ok = false;
+        } else {
+            n += w;
+        }
     }
-    if (n > 0 && n < PORTAL_HTML_BUF_SIZE) {
-        n += snprintf(
-            html + n, (size_t)(PORTAL_HTML_BUF_SIZE - n),
+    if (html_ok) {
+        int rem = PORTAL_HTML_BUF_SIZE - n;
+        w = snprintf(
+            html + n, (size_t)rem,
+            "<label for=\"ha_url\">Home Assistant</label>"
+            "<input id=\"ha_url\" name=\"ha_url\" maxlength=\"127\" value=\"%s\" placeholder=\"http://homeassistant.local:8123\" aria-describedby=\"hint-ha_url\">"
+            "<p id=\"hint-ha_url\" class=\"hint\">https:// ou http:// local.</p>"
+            "<div class=\"lbl\"><label for=\"ha_token\">Token do Home Assistant</label>%s</div>"
+            "<input id=\"ha_token\" name=\"ha_token\" type=\"password\" maxlength=\"255\" aria-describedby=\"hint-ha_token\">"
+            "<p id=\"hint-ha_token\" class=\"hint\">Deixe vazio para manter.</p>"
             "</details>"
             "<button id=\"btn\" type=\"submit\">Salvar</button>"
             "</form></main>"
@@ -536,7 +592,8 @@ static esp_err_t handle_get_root(httpd_req_t *req)
             "['usage_url',0,'Tokenserver: use https:// ou http:// só com endereço da rede local'],"
             "['bridge_url',0,'Ponte Lumen: use https:// ou http:// só com endereço da rede local'],"
             "['relay_url',2,'Relay precisa começar com https://'],"
-            "['mqtt_uri',1,'Servidor MQTT precisa começar com mqtts://']"
+            "['mqtt_uri',1,'Servidor MQTT precisa começar com mqtts://'],"
+            "['ha_url',0,'Home Assistant: use https:// ou http:// só com endereço da rede local']"
             "];"
             "for(var i=0;i<cs.length;i++){"
             "var el=f.elements[cs[i][0]];"
@@ -622,11 +679,17 @@ static esp_err_t handle_get_root(httpd_req_t *req)
             "});"
             "})();"
             "</script>"
-            "</body></html>");
+            "</body></html>",
+            ha_esc, ha_saved);
+        if (w < 0 || w >= rem) {
+            html_ok = false;
+        } else {
+            n += w;
+        }
     }
 
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    if (n > 0 && n < PORTAL_HTML_BUF_SIZE) {
+    if (html_ok && n > 0 && n < PORTAL_HTML_BUF_SIZE) {
         httpd_resp_send(req, html, n);
     } else {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Erro HTML");
@@ -678,6 +741,7 @@ static esp_err_t handle_post_save(httpd_req_t *req)
     struct {
         char ssid[65];
         char pass[65];
+        char city[65];
         char m_uri[128];
         char m_user[64];
         char m_pass[96];
@@ -685,11 +749,14 @@ static esp_err_t handle_post_save(httpd_req_t *req)
         char b_url[128];
         char r_url[128];
         char r_key[128];
+        char ha_url[128];
+        char ha_tok[256];
         char code[16];
         char c_m_uri[128];
         char c_u_url[128];
         char c_b_url[128];
         char c_r_url[128];
+        char c_ha_url[128];
     } *campos = heap_caps_calloc(1, sizeof(*campos), MALLOC_CAP_SPIRAM);
     if (!campos) {
         free(body);
@@ -698,7 +765,7 @@ static esp_err_t handle_post_save(httpd_req_t *req)
         return ESP_OK;
     }
 
-    bool has_hub_fields = false, has_mqtt = false;
+    bool has_hub_fields = false, has_ha_fields = false, has_mqtt = false;
     char *saveptr = NULL;
     for (char *pair = strtok_r(body, "&", &saveptr);
          pair != NULL;
@@ -713,6 +780,7 @@ static esp_err_t handle_post_save(httpd_req_t *req)
 
         if (strcmp(key, "ssid") == 0) strlcpy(campos->ssid, val, sizeof(campos->ssid));
         else if (strcmp(key, "pass") == 0) strlcpy(campos->pass, val, sizeof(campos->pass));
+        else if (strcmp(key, "city") == 0) strlcpy(campos->city, val, sizeof(campos->city));
         else if (strcmp(key, "mqtt_uri") == 0) { strlcpy(campos->m_uri, val, sizeof(campos->m_uri)); has_mqtt = true; }
         else if (strcmp(key, "mqtt_user") == 0) strlcpy(campos->m_user, val, sizeof(campos->m_user));
         else if (strcmp(key, "mqtt_pass") == 0) strlcpy(campos->m_pass, val, sizeof(campos->m_pass));
@@ -720,6 +788,8 @@ static esp_err_t handle_post_save(httpd_req_t *req)
         else if (strcmp(key, "bridge_url") == 0) { strlcpy(campos->b_url, val, sizeof(campos->b_url)); has_hub_fields = true; }
         else if (strcmp(key, "relay_url") == 0) { strlcpy(campos->r_url, val, sizeof(campos->r_url)); has_hub_fields = true; }
         else if (strcmp(key, "relay_key") == 0) { strlcpy(campos->r_key, val, sizeof(campos->r_key)); has_hub_fields = true; }
+        else if (strcmp(key, "ha_url") == 0) { strlcpy(campos->ha_url, val, sizeof(campos->ha_url)); has_ha_fields = true; }
+        else if (strcmp(key, "ha_token") == 0) { strlcpy(campos->ha_tok, val, sizeof(campos->ha_tok)); has_ha_fields = true; }
         else if (strcmp(key, "code") == 0) strlcpy(campos->code, val, sizeof(campos->code));
     }
 
@@ -740,6 +810,7 @@ static esp_err_t handle_post_save(httpd_req_t *req)
     }
 
     // So valida o que mudou: valores antigos ja guardados nao travam o salvar.
+    extras_get_ha_url(campos->c_ha_url, sizeof(campos->c_ha_url));
     mqtt_link_get_broker(campos->c_m_uri, sizeof(campos->c_m_uri), NULL, 0);
     hub_get_urls(campos->c_u_url, sizeof(campos->c_u_url), campos->c_b_url, sizeof(campos->c_b_url),
                  campos->c_r_url, sizeof(campos->c_r_url));
@@ -757,6 +828,9 @@ static esp_err_t handle_post_save(httpd_req_t *req)
     } else if (strcmp(campos->u_url, campos->c_u_url) && !url_valida(campos->u_url, 0)) {
         bad = "Tokenserver: use https:// ou http:// só com endereço da rede local";
         bad_field = "usage_url";
+    } else if (strcmp(campos->ha_url, campos->c_ha_url) && !url_valida(campos->ha_url, 0)) {
+        bad = "Home Assistant: use https:// ou http:// só com endereço da rede local";
+        bad_field = "ha_url";
     }
     if (bad) {
         free(body);
@@ -765,9 +839,13 @@ static esp_err_t handle_post_save(httpd_req_t *req)
         return ESP_OK;
     }
 
+    if (campos->city[0]) weather_request_city(campos->city);
     if (has_mqtt) mqtt_link_set_broker(campos->m_uri[0] ? campos->m_uri : NULL, campos->m_user, campos->m_pass);  // uri/senha vazias mantem as atuais
     if (has_hub_fields) {
         hub_set_urls(campos->u_url, campos->b_url, campos->r_url, campos->r_key[0] ? campos->r_key : NULL);
+    }
+    if (has_ha_fields) {
+        extras_set_ha(campos->ha_url, campos->ha_tok[0] ? campos->ha_tok : NULL);
     }
     char cur_ssid[33] = "";
     net_ssid(cur_ssid, sizeof(cur_ssid));
@@ -787,7 +865,7 @@ static esp_err_t handle_post_save(httpd_req_t *req)
         return ESP_OK;
     }
 
-    static const char *resp_html_ok =
+    static const char resp_html_tpl[] =
         "<!DOCTYPE html><html lang=\"pt-BR\"><head>"
         "<meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
@@ -801,38 +879,40 @@ static esp_err_t handle_post_save(httpd_req_t *req)
         "a:focus-visible{outline:2px solid #F3EEE6;outline-offset:2px;}"
         "</style></head><body><main>"
         "<h1>Configurações salvas na placa!</h1>"
-        "<a href=\"/\">Voltar</a>"
-        "</main></body></html>";
-    static const char *resp_html_wifi =
-        "<!DOCTYPE html><html lang=\"pt-BR\"><head>"
-        "<meta charset=\"utf-8\">"
-        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-        "<title>Configurações salvas - Programação Placa</title>"
-        "<style>"
-        ":root{color-scheme:dark;}"
-        "body{margin:0;padding:24px;background:#000;color:#F3EEE6;font-family:system-ui,sans-serif;text-align:center;}"
-        "h1{font-size:20px;margin:0 0 8px;font-weight:700;}"
-        "a{display:inline-block;margin-top:16px;padding:10px 18px;border-radius:8px;"
-        "background:#E99A3D;color:#000;text-decoration:none;font-weight:700;}"
-        "a:focus-visible{outline:2px solid #F3EEE6;outline-offset:2px;}"
-        "</style></head><body><main>"
-        "<h1>Configurações salvas na placa!</h1>"
-        "<p>Conectando ao Wi-Fi...</p>"
+        "%s"
         "<a href=\"/\">Voltar</a>"
         "</main></body></html>";
 
+    const char *wifi_msg = wifi_connecting ? "<p>Conectando ao Wi-Fi...</p>" : "";
+    size_t html_cap = sizeof(resp_html_tpl) + strlen(wifi_msg);
+    char *resp_html = heap_caps_malloc(html_cap, MALLOC_CAP_SPIRAM);
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    httpd_resp_send(req, wifi_connecting ? resp_html_wifi : resp_html_ok, HTTPD_RESP_USE_STRLEN);
+    if (resp_html) {
+        int n = snprintf(resp_html, html_cap, resp_html_tpl, wifi_msg);
+        if (n > 0 && (size_t)n < html_cap) {
+            httpd_resp_send(req, resp_html, n);
+        } else {
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Erro HTML");
+        }
+        free(resp_html);
+    } else {
+        static const char fallback_ok[] =
+            "<!DOCTYPE html><html lang=\"pt-BR\"><head><meta charset=\"utf-8\">"
+            "<title>Configurações salvas</title></head><body><main>"
+            "<h1>Configurações salvas na placa!</h1><a href=\"/\">Voltar</a>"
+            "</main></body></html>";
+        httpd_resp_send(req, fallback_ok, HTTPD_RESP_USE_STRLEN);
+    }
     return ESP_OK;
 }
 
 static esp_err_t handle_post_pairing_key(httpd_req_t *req)
 {
-    s_last_req_us = esp_timer_get_time();
     if (!origem_ok(req)) {
         send_save_error(req, true, "403 Forbidden", "", "Acesso negado.");
         return ESP_OK;
     }
+    s_last_req_us = esp_timer_get_time();
     if (s_fails >= CODE_MAX_FAILS) {
         send_save_error(req, true, "403 Forbidden", "code",
                         "Muitas tentativas. Reabra o portal na placa.");

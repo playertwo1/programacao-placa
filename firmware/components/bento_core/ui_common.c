@@ -61,7 +61,8 @@ lv_obj_t *ui_button(lv_obj_t *pai, int largura, int altura, int raio,
 
 static void on_header_back(lv_event_t *e)
 {
-    (void)e;
+    lv_obj_t *btn = lv_event_get_target(e);
+    if (btn && lv_obj_has_state(btn, LV_STATE_DISABLED)) return;
     if (nav_gesture_consumed()) return;
     nav_back();
 }
@@ -73,6 +74,7 @@ lv_obj_t *ui_back_button(lv_obj_t *pai)
                               on_header_back, NULL);
     lv_obj_set_pos(btn, 24, 32);
     lv_obj_set_ext_click_area(btn, 8);
+    lv_obj_set_style_opa(btn, LV_OPA_40, LV_STATE_DISABLED);
     return btn;
 }
 
