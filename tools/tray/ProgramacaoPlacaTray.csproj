@@ -9,6 +9,7 @@
     <ApplicationIcon>assets\clawd.ico</ApplicationIcon>
     <AssemblyName>ProgramacaoPlacaTray</AssemblyName>
     <RootNamespace>ProgramacaoPlacaTray</RootNamespace>
+    <Version>1.2.0</Version>
     <PublishSingleFile>true</PublishSingleFile>
     <SelfContained>false</SelfContained>
   </PropertyGroup>

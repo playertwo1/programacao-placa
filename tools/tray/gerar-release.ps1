@@ -1,7 +1,7 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 $repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $tray = $PSScriptRoot
-$version = if ($args.Count -gt 0) { $args[0] } else { "1.1.0" }
+$version = if ($args.Count -gt 0) { $args[0] } else { "1.2.0" }
 $stage = Join-Path $tray ("release-stage-$version-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
 $payloadRoot = Join-Path $stage "payload"
 $output = Join-Path $tray "release"

@@ -1722,7 +1722,7 @@ internal sealed class PairingDialog : Form
 
     internal void ApplyDpiWrappingWidths()
     {
-        int contentWidth = LogicalToDeviceUnits(512);
+        int contentWidth = LogicalToDeviceUnits(496);
         MinimumSize = new Size(LogicalToDeviceUnits(560), 0);
         _lblManualIpError.MaximumSize = new Size(contentWidth, 0);
         _lblHelp.MaximumSize = new Size(contentWidth, 0);
