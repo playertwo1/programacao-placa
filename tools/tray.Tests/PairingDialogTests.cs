@@ -534,7 +534,7 @@ public sealed class PairingDialogTests
                 dialog.ApplyDpiWrappingWidths();
                 dialog.PerformLayout();
 
-                Assert.Equal(dialog.LogicalToDeviceUnits(512), dialog.ManualIpErrorLabel.MaximumSize.Width);
+                Assert.Equal(dialog.LogicalToDeviceUnits(496), dialog.ManualIpErrorLabel.MaximumSize.Width);
                 Assert.Equal(dialog.LogicalToDeviceUnits(460), dialog.SaveErrorLabel.MaximumSize.Width);
                 Assert.Equal(dialog.LogicalToDeviceUnits(340), dialog.CopyFeedbackLabel.MaximumSize.Width);
                 AssertNoOverlappingSiblingControls(dialog.RootLayout);
@@ -546,7 +546,7 @@ public sealed class PairingDialogTests
                 dialog.ApplyDpiWrappingWidths();
                 dialog.PerformLayout();
 
-                Assert.Equal(dialog.LogicalToDeviceUnits(512), dialog.ManualIpErrorLabel.MaximumSize.Width);
+                Assert.Equal(dialog.LogicalToDeviceUnits(496), dialog.ManualIpErrorLabel.MaximumSize.Width);
                 AssertNoOverlappingSiblingControls(dialog.RootLayout);
             }
             finally
